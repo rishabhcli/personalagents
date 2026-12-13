@@ -1,0 +1,27 @@
+# secrets
+.env
+.env.local
+.env.*.local
+.claude/settings.local.json
+
+# private credit links, participant-only promo codes, personal calendar invite (repo is public)
+context/builderbase/*PRIVATE*
+context/builderbase/credits-*
+context/reference/*.ics
+
+# python / node
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+node_modules/
+
+# bench + run artifacts
+vendor/
+jobs/
+runs/
+*.mp4
+egress-denials*.log
+
+.DS_Store

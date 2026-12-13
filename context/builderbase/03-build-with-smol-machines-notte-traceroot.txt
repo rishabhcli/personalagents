@@ -1,0 +1,53 @@
+personal agents hackathon                    Build with smol machines, Notte & traceroot       BUILDERBASE
+
+
+
+   03    /      STACK SETUP
+
+
+
+Build with smol machines,
+Notte & traceroot
+Run the agent in a sandbox, let it work through a browser and keep a trace of what happened.
+Show all three in the same demo.
+
+1. Connect the three tools
+SMOL MACHINES          Start an isolated microVM. Run your agent inside it, using test accounts and
+                       simulated payments. Set up your machine
+
+NOTTE                  Connect your agent to a Notte browser. Have it navigate your test site, perform an
+                       action and verify the result on screen. Connect the browser
+
+TRACEROOT              Follow the onboarding steps in the traceroot UI or CLI to instrument your agent.
+                       Set TRACEROOT_API_KEY in your environment to trace browser actions and agent
+                       decisions. Notte integration · smol machines integration
+
+
+2. Get started with a working example
+Smoke test: check the full stack
+
+Choose SmolVM in the example README, run the task through Notte Hosted MCP and look for the score
+and trace in traceroot Evaluations.
+
+Bayline: pay rent in a sandbox
+
+Run the agent in a smol machine and use Notte to navigate simulated services. Replay the trace in
+traceroot to see how the agent picked the recipient and verified the payment.
+
+3. Show the judges one complete run
+BEFORE THE RUN         Show the sandbox and the user’s rules, including any spending cap.
+
+DURING THE RUN         Let the agent drive the browser. Show the outcome, such as a receipt.
+
+AFTER THE RUN          Replay a key decision in the trace. Explain what failed before, what you changed
+                       and how you verified the fix.
+
+
+  Keep keys out of your repo and recordings. See 04 Credits for offers and 05 Self-improvement &
+  Evaluation for ways to measure progress.
+
+
+
+
+SUN DEC 13, 2026   ·   09:00–19:30 PST   ·    FRONTIER TOWER, SAN FRANCISCO                           03 / 05
+

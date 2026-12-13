@@ -1,0 +1,55 @@
+personal agents hackathon                          The Challenge and the Stack               BUILDERBASE
+
+
+
+     02    /    WHAT YOU BUILD
+
+
+
+the challenge and the stack
+Build a personal agent that completes a real chore. Show it working live and explain how
+you improved it.
+
+     Set up your own demo environment. Use test accounts and simulated payments only. Show the
+     agent doing the work live, not just a recording.
+
+
+Choose a chore
+PAY A BILL              Verify the payee, amount and spending limit. Show the receipt.
+
+CANCEL A MEMBERSHIP     Confirm the subscription and verify that renewal is off.
+
+DISPUTE A CHARGE        Identify the charge and show proof that the dispute was filed.
+
+
+Use all three tools in the demo
+SMOL MACHINES           Run your agent in an isolated microVM. Setup guide
+
+NOTTE                   Have the agent drive a real browser. Browser docs
+
+TRACEROOT               Record the run and replay it for judges. Tracing docs
+
+OTHER TOOLS             Photon for messaging, Primitive for email, OpenAI for models. See guide 04.
+
+
+What judges score
+01    ·   30%           Real chore, done end to end. Complete it live without help.
+
+02    ·   25%           Self-improvement & evaluation. Show improvement or benchmark work. At
+                        15:45 PT, 6 held-out tasks join the 14 public tasks. See guide 05.
+
+03    ·   20%           Trust and spending limits. Enforce a hard cap and show the trace.
+
+04    ·   15%           Stack and house rules. Show all three tools in one replayable run.
+
+05    ·   10%           Taste and fun. Make the agent useful, polished and fun to watch.
+
+
+     Submit on BuilderBase by 17:00. Pitch in your room. The top three teams per room advance to the
+     six-team final at 18:30.
+
+
+
+
+SUN DEC 13, 2026    ·   09:00–19:30 PST   ·   FRONTIER TOWER, SAN FRANCISCO                      02 / 05
+

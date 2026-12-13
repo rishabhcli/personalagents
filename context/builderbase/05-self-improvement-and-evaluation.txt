@@ -1,0 +1,60 @@
+personal agents hackathon                                  Self-improvement & Evaluation                        BUILDERBASE
+
+
+   05      /   JUDGING CRITERION 02 · 25% OF YOUR SCORE
+
+
+
+Self-improvement & Evaluation
+The more thoroughly you evaluate your agent and show what you learned, the better.
+
+01 · BUILD                 Build your own eval. Define success, run the same cases before and after a fix, and show
+                           how much your agent improved.
+
+02 · RUN                   Run personal-agent-bench. Report your score and show how your agent completed tasks
+                           while following the user’s rules.
+
+03 · IMPROVE               Improve a verifier. Show a task or grading flaw with a concrete example, or propose a better
+                           check and explain what it catches.
+
+04 · DESIGN                Design a new task. Propose a realistic chore the benchmark misses. Describe the user’s rules
+                           and how you’d verify success.
+
+
+  15:45 PT · 6 held-out tasks released. We’ll add 6 unseen tasks to the 14 public tasks in personal-agent-bench,
+  75 minutes before code freeze. Test how well your agent generalizes. For criterion 02 (25%), report public and
+  held-out scores separately in the Bench result field.
+
+
+Benchmark setup · 02 / 03 / 04
+If you want to try 02, 03 or 04, start with the official example. Start Docker, install uv and Git, then install Harbor and
+traceroot-harbor together.
+
+  uv tool install --python 3.12 "harbor==0.27.0" \
+    --with "git+https://github.com/traceroot-ai/traceroot-harbor.git" \
+    --with-executables-from traceroot-harbor
+  harbor plugins list
+
+Confirm that traceroot is listed. Set TRACEROOT_API_KEY from your workspace and ANTHROPIC_API_KEY for the Claude
+Code example in your shell. Never commit keys.
+
+  git clone https://github.com/traceroot-ai/personal-agent-bench
+  cd personal-agent-bench
+  make image
+  harbor run -p tasks -i pay-rent \
+    -a claude-code -m anthropic/claude-sonnet-5-5 \
+    -k 1 --plugin traceroot
+
+This example runs Claude Code. To test your own agent, use its Harbor adapter and model instead. Keep the task and
+plugin fixed. Review the score and trace in Evaluations.
+
+  At submission: Use the optional Bench result field for a score, bug report or proposed task. Show your evidence
+  in the pitch.
+
+Further reading
+Design your own evals · An agent evaluation framework you can trust
+Build tasks and verifiers · From production traces to RL environments
+
+
+SUN DEC 13, 2026       ·     09:00–19:30 PST     ·    FRONTIER TOWER, SAN FRANCISCO                                   05 / 05
+

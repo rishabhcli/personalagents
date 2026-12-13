@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "notte": {
+      "type": "http",
+      "url": "https://api.notte.cc/mcp",
+      "headers": { "Authorization": "Bearer ${NOTTE_API_KEY}" }
+    },
+    "notte-docs": {
+      "type": "http",
+      "url": "https://docs.notte.cc/mcp"
+    },
+    "traceroot": {
+      "type": "http",
+      "url": "https://mcp.traceroot.ai/mcp",
+      "headers": { "Authorization": "Bearer ${TRACEROOT_API_KEY}" }
+    },
+    "smol": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "smolmachines-mcp@1.40.5"],
+      "env": { "SMOL_TARGET": "${SMOL_TARGET:-local}" }
+    },
+    "photon": {
+      "type": "http",
+      "url": "https://mcp.photon.codes/mcp"
+    }
+  }
+}

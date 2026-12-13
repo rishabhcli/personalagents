@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "enableAllProjectMcpServers": true,
+  "permissions": {
+    "allow": [
+      "Bash(uv run:*)",
+      "Bash(uv sync:*)",
+      "Bash(uv add:*)",
+      "Bash(make:*)",
+      "Bash(harbor run:*)",
+      "Bash(harbor plugins list:*)",
+      "Bash(traceroot-harbor:*)",
+      "Bash(traceroot traces:*)",
+      "Bash(traceroot signals:*)",
+      "Bash(traceroot findings:*)",
+      "Bash(smolvm machine:*)",
+      "Bash(notte:*)",
+      "Bash(primitive emails:*)",
+      "Bash(docker ps:*)",
+      "Bash(docker images:*)",
+      "Bash(docker logs:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "mcp__notte-docs",
+      "mcp__traceroot"
+    ],
+    "deny": [
+      "Read(./.env)",
+      "Read(./context/builderbase/*PRIVATE*)",
+      "Bash(cat .env:*)",
+      "Bash(git add .env:*)",
+      "Bash(git push --force:*)"
+    ]
+  }
+}

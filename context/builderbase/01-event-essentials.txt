@@ -1,0 +1,53 @@
+personal agents hackathon                             Event Essentials                       BUILDERBASE
+
+
+
+
+   01      /    START HERE
+
+
+
+event essentials
+Sunday, December 13 · Frontier Tower, 995 Market St, San Francisco
+
+
+GET CONNECTED          Join FrontierTower Wi-Fi. Ask the check-in team for the password. Bring your
+                       laptop and charger.
+
+SIGN IN                Open BuilderBase with your application email. No invite? Sign in and open
+                       Overview. Register on the YC event page if you haven’t already.
+
+GET HELP               Open a BuilderBase ticket or ask in Discord in #personal-agents-hackathon,
+                       not #general.
+
+PHOTOS & VIDEO         The hosts and venue will record the event, including demos. Tell a host if you
+                       prefer not to be on camera.
+
+
+Agenda · Pacific time
+09:00                  Doors open, check-in, coffee and team matching.
+
+10:00 / 10:30          Kickoff and stack walkthrough at 10:00. Hacking starts at 10:30.
+
+13:00                  Lunch.
+
+17:00                  Code freeze. Submit on BuilderBase by 17:00.
+
+ROUND 1                Pitch live in your assigned room. The top three teams from each of the two rooms
+                       advance.
+
+18:30                  Six finalists demo live on stage.
+
+19:15 / 19:30          Judges deliberate, then awards and drinks. Event ends at 19:30.
+
+
+
+  Before submitting: Include your project name, one-line description, GitHub repo, tools,
+  containment details and a demo video or live URL. A link is required, but a video is not. Add a
+  benchmark result or finding if you have one.
+
+
+
+
+SUN DEC 13, 2026   ·   09:00–19:30 PST   ·   FRONTIER TOWER, SAN FRANCISCO                          01 / 05
+
