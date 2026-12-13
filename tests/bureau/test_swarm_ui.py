@@ -323,7 +323,9 @@ def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
         expect(page.locator("#team details")).to_have_count(3)
         expect(page.locator("#team button:visible")).to_have_count(3)
         page.locator("#team summary").first.click()
-        expect(page.locator("#team details[open] button b")).to_have_text(["Sources", "Scope", "Recency", "Matches", "Coverage", "Criteria"])
+        expect(page.locator("#team details[open] button b")).to_have_text(
+            ["Sources", "Scope", "Recency", "Matches", "Coverage", "Criteria"]
+        )
         expect(page.locator(".h-bee[data-parent=Sources] b")).to_have_text(["Scope", "Recency"])
         assert not page.locator("form,input,textarea,a[target=_blank],[contenteditable=true]").count()
         for width in (1280, 390):
@@ -331,4 +333,54 @@ def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
             expect(page.locator(".h-queen")).to_be_in_viewport()
             expect(page.locator(".h-bee").last).to_be_in_viewport()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        browser.close()
+
+
+def test_cloud_browser_stays_beside_the_hive_and_verified_links_open_in_report():
+    import json
+
+    run = "personal-" + "a" * 24
+    req = {"id": 1, "run_id": run, "status": "running"}
+    snapshot = {"type": "snapshot", "requests": [req, {"id": 2, "run_id": "newer", "status": "done"}]}
+    view = {
+        "run": {"id": run, "status": "running", "mode": "personal"},
+        "agents": [{"id": "lead", "tier": "lead", "role": "lead", "status": "working", "job": "Planning"}],
+        "steps": [{"job": "Browser", "text": "Checking public pull requests.", "status": "working"}],
+        "browsers": [{"live": True, "page": 1, "total": 2, "frame": 1, "viewer_url": "https://invalid.test"}],
+    }
+    url = "https://github.com/org/repo/pull/32"
+    markdown = f"- [ ] **Check the status** · [org/repo#32]({url})  \n- [ ] **View** · [org/wrong#32]({url})"
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = p.chromium.launch()
+        page = browser.new_page(reduced_motion="reduce")
+        errors = []
+        page.on("pageerror", lambda e: errors.append(e))
+        page.route("http://local.test/?*", lambda r: r.fulfill(path=UI / "live.html"))
+        page.route("http://local.test/hive/*", lambda r: r.fulfill(path=UI / "hive" / r.request.url.split("/")[-1]))
+        page.route(
+            "http://local.test/api/events",
+            lambda r: r.fulfill(content_type="text/event-stream", body="data: " + json.dumps(snapshot) + "\n\n"),
+        )
+        page.route("http://local.test/api/runs/*", lambda r: r.fulfill(json=view))
+        page.route("http://local.test/api/personal/*/browser?*", lambda r: r.fulfill(path=UI / "hive" / "star.webp"))
+        page.route("http://local.test/api/personal/*/report", lambda r: r.fulfill(json={"report": markdown}))
+        page.goto("http://local.test/?run=" + run + "#report")
+        expect(page.locator("#notes #reasoning")).to_contain_text("Checking public")
+        expect(page.locator("#notes #browser strong")).to_contain_text("Live")
+        src = f"/api/personal/{run}/browser?frame="
+        expect(page.locator("#browser img")).to_have_attribute("src", src + "1")
+        assert not page.locator("iframe,.h-home span,.h-dock:visible").count()
+        expect(page.locator(".h-queen")).to_be_in_viewport()
+        view["browsers"][0].update(frame=2, page=2)
+        expect(page.locator("#browser img")).to_have_attribute("src", src + "2")
+        view["browsers"][0].update(live=False, captures={"1": 1, "2": 2})
+        view["has_result"] = True
+        expect(page.locator("#browser strong")).to_contain_text("Verified pages")
+        page.get_by_role("button", name="Page 1").click()
+        expect(page.locator("#browser img")).to_have_attribute("src", src + "1")
+        expect(page.locator("#report article a")).to_have_count(1)
+        expect(page.locator("#report article a")).to_have_attribute("href", url)
+        assert not errors
         browser.close()

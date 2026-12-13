@@ -32,6 +32,7 @@ query BureauWork($filter: String!, $after: String, $details: Boolean!) {
       ... on PullRequest {
         number title state updatedAt repository { nameWithOwner visibility } author { login }
         isDraft reviewDecision mergeStateStatus
+        closingIssuesReferences(first: 25) { nodes { number repository { nameWithOwner } } }
         bodyText @include(if: $details)
         comments(last: 1) @include(if: $details) { nodes { bodyText createdAt } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
@@ -90,6 +91,23 @@ class Work:
     public: bool = False
     description: str = ""
     last_comment: str = ""
+    closes: tuple[str, ...] = ()
+
+    @property
+    def open_risk(self) -> str:
+        """Extract the actual paragraph reporting an unresolved finding, preserving its context."""
+        return next(
+            (
+                line
+                for line in self.last_comment.splitlines()
+                if re.search(
+                    r"(?i)\b(?:open risk|still (?:fails|broken|blocked)|remaining (?:issue|risk|bug)|"
+                    r"unresolved (?:issue|bug)|found (?:while|during) testing|regression found)\b",
+                    line,
+                )
+            ),
+            "",
+        )
 
     @property
     def blocking(self) -> bool:
@@ -142,6 +160,11 @@ def _work(node: dict, role: str, login: str) -> Work:
     commits = [] if issue else node["commits"]["nodes"]
     rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
     comments = (node.get("comments") or {}).get("nodes") or []
+
+    def paragraphs(text, limit):
+        return "\n".join(filter(None, (clean(line, 2800) for line in (text or "").splitlines())))[:limit]
+
+    linked = (node.get("closingIssuesReferences") or {}).get("nodes") or []
     return Work(
         repo,
         node["number"],
@@ -153,8 +176,9 @@ def _work(node: dict, role: str, login: str) -> Work:
         rollup["state"] if rollup else "",
         bool(node.get("isDraft")),
         node["repository"].get("visibility") == "PUBLIC",
-        clean(node.get("bodyText") or "", 4000),
-        clean(comments[-1].get("bodyText") or "", 1000) if comments else "",
+        paragraphs(node.get("bodyText"), 16000),
+        paragraphs(comments[-1].get("bodyText"), 6000) if comments else "",
+        tuple(f"{issue['repository']['nameWithOwner']}#{issue['number']}" for issue in linked),
     )
 
 
@@ -162,7 +186,7 @@ def _group(role: str, grant: dict) -> list[Work]:
     items = {}
     variables = {
         "filter": f"is:open {_FILTERS[role]} sort:updated-desc",
-        "details": role.startswith("assigned") or role == "review",
+        "details": role != "my issue",
     }
     for _ in range(20):  # GitHub search caps each query at 1,000 results.
         result = json.loads(

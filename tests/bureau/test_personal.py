@@ -376,3 +376,111 @@ def test_unverified_review_gets_one_bounded_retry(tmp_path):
     assert agent["calls"] == 2 and agent["status"] == "done"
     assert asyncio.run(team._finish("queue", {})) is None
     assert agent["calls"] == 4 and agent["status"] == "failed"
+
+
+def test_phone_prioritizes_a_newer_linked_risk_without_copying_it_to_activity(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    issue = github.Work("org/private", 8, "Export is blocked", "assigned issue", now - timedelta(days=4))
+    pr = github.Work(
+        "org/private",
+        12,
+        "CSV export",
+        "my PR",
+        now,
+        review="REVIEW_REQUIRED",
+        description="Export (#8)\nQA confirmed the export works.",
+        last_comment="The original bug is fixed.\nFound while testing: duplicate rows appear after a retry. Open risk.",
+        closes=(issue.ref,),
+    )
+    monkeypatch.setattr(github, "open_work", lambda: [issue, pr])
+    monkeypatch.setattr(reports, "_context", lambda items: [])
+
+    def local(cmd, *, data, timeout):
+        assert cmd[-1] == "--ticket" and "duplicate rows" in data
+        return json.dumps({"reason": "New finding.", "action": "Verify retries produce a single row."})
+
+    monkeypatch.setattr(reports, "run_local", local)
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+
+    async def run():
+        service = Service(
+            ServiceConfig(personal=True, db_path=":memory:"), photon=SimpleNamespace(send=send, connected=True)
+        )
+        req = await service.submit("imessage", "1234", "What's worth doing on GitHub tomorrow?", external_id="test")
+        await service.run_one(req)
+        assert len(sent) == 1
+        message = sent[0]
+        assert "Duplicate rows" in message and "regression test" in message
+        assert "QA confirmed the export works" in message
+        assert message.index(pr.url) < message.index(issue.url)
+        assert "Full report" not in message and "Partial review" not in message
+        job = service.personal_jobs[req["run_id"]]
+        assert not job.phone_reply and job.counts.confirmed_retests == job.counts.linked_pr_risks == 1
+        assert job.result.read_text().count("- [ ]") == 2
+        public = json.dumps(
+            [job.view(req["run_id"]), service.store.list(), service.store.replies(), service.replies_sent]
+        )
+        for private in ("org/private", "CSV export", "Duplicate rows", "single row", "https://github.com/"):
+            assert private not in public
+        service.store.close()
+
+    asyncio.run(run())
+
+
+def test_untrusted_ticket_cannot_supply_links_or_invent_a_setting(monkeypatch):
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC)
+    item = github.Work("org/repo", 8, "Fix delay", "assigned issue", now, description="The preview is slow.")
+    for action in (
+        "See https://untrusted.test.",
+        "Change EXTRA_TIMEOUT to 6.",
+        "Check the `madeUp` flag.",
+        "Truncated",
+    ):
+        monkeypatch.setattr(
+            reports, "run_local", lambda *a, action=action, **kw: json.dumps({"reason": "Slow.", "action": action})
+        )
+        assert reports.recommended_step(item, now.date()) == reports._action(item, now.date())
+
+
+def test_stream_only_keeps_verified_frames_and_serves_versions_locally(monkeypatch):
+    from datetime import UTC, datetime
+
+    from personalagents.bureau.personal import public_check
+
+    pr = github.Work("org/project", 2, "New page", "my PR", datetime.now(UTC), public=True)
+    monkeypatch.setattr(github, "open_work", lambda: [pr])
+    monkeypatch.setattr(reports, "_context", lambda items: [])
+    service = Service(ServiceConfig(personal=True, db_path=":memory:"))
+    run = "personal-" + "f" * 24
+    job = service.personal_jobs[run] = live.Job("Review GitHub", run)
+    versions = []
+
+    async def stream(items, progress, frame):
+        progress(0, 1)
+        frame(b"loading")
+        frame(b"ready", verified=True)
+        frame(b"extra")
+        return [pr]
+
+    def snapshot():
+        if job.browsing:
+            versions.append(job.view(run)["browsers"][0]["frame"])
+
+    monkeypatch.setattr(public_check, "check", stream)
+    with TestClient(create_app(service), base_url="http://127.0.0.1:8800", client=("127.0.0.1", 55555)) as client:
+        assert asyncio.run(job.execute(snapshot))["status"] == "done"
+        assert versions[:5] == [0, 0, 1, 2, 3]
+        assert job.frames == {2: b"ready"} and job.captures == {1: 2}
+        assert not job.view(run)["browsers"][0]["live"]
+        url = f"/api/personal/{run}/browser?frame="
+        assert client.get(url + "1").status_code == 404
+        assert client.get(url + "2", headers={"sec-fetch-site": "cross-site"}).status_code == 403
+        result = client.get(url + "2")
+        assert result.content == b"ready" and result.headers["cache-control"] == "no-store"

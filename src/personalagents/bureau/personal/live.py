@@ -1,4 +1,4 @@
-"""Private jobs. Only fixed status messages and aggregate counts may leave the Mac."""
+"""Private jobs. Send GitHub recommendations to the owner separately from aggregate review data."""
 
 import asyncio
 import contextlib
@@ -252,9 +252,16 @@ class Job:
         if items:
             first = next(iter(reports._priorities(items, notes, now.date()).values()))[0]
             if first.description or first.last_comment:
-                step("Triage", "Reading the top ticket and checking for a more recent update.")
+                step("Triage", "Comparing assignments with linked PRs, retest results and the latest comments.")
                 recommendation = await asyncio.to_thread(reports.recommended_step, first, now.date())
-                step("Triage", "Checked the top ticket against the latest GitHub activity.", "done")
+                if reports.linked_assignment(first, items) and first.open_risk:
+                    step(
+                        "Triage",
+                        "A newer pull request addresses an assignment. Its latest update flags an open risk.",
+                        "done",
+                    )
+                else:
+                    step("Triage", "Checked the top ticket against the latest GitHub activity.", "done")
         lines = reports.checklist(items, notes, now, recommendation)
         if checked:
             lines += [
@@ -271,6 +278,7 @@ class Job:
             raise PersonalError("Checklist coverage could not be verified.")
         self.result = save_report("github", "\n".join(lines) + "\n", run_id=self.run_id)
         step("Verifier", "Verified one entry for every open item.", "done")
+        linked = [(i, issue) for i in items if i.closes and (issue := reports.linked_assignment(i, items))]
         self.counts = Counts(
             len(notes),
             len(items),
@@ -286,6 +294,8 @@ class Job:
             older_items=sum(reports.older(x, now.date()) for x in items),
             older_failing_ci=sum(reports.older(x, now.date()) and x.checks in {"FAILURE", "ERROR"} for x in items),
             draft_conflicts=sum(x.draft and x.merge == "DIRTY" for x in items),
+            linked_pr_risks=sum(bool(i.open_risk) for i, _ in linked),
+            confirmed_retests=len({issue.ref for i, issue in linked if reports._confirmation(i, issue)}),
             assigned_blockers=sum(x.role.startswith("assigned") and x.blocking for x in items),
             recent_failing_ci=sum(not reports.older(x, now.date()) and x.checks in {"FAILURE", "ERROR"} for x in items),
             recent_conflicts=sum(not reports.older(x, now.date()) and x.merge == "DIRTY" for x in items),

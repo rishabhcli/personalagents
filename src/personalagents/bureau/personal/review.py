@@ -37,6 +37,8 @@ class Counts:
     older_failing_ci: int = 0
     draft_conflicts: int = 0
     assigned_blockers: int = 0
+    linked_pr_risks: int = 0
+    confirmed_retests: int = 0
     recent_failing_ci: int = 0
     recent_conflicts: int = 0
     non_draft_conflicts: int = 0
@@ -56,6 +58,9 @@ SCOPES = {
     "exactly once in the saved checklist. Sources count related notes, which affect ranking only. "
     "Public checks independently sample public PR pages in Notte and do not establish checklist coverage. "
     "Failing CI means a pull request's own build or tests failed. It never means a triage check failed. "
+    "An assigned blocker describes the original issue. A linked PR may already address it. "
+    "Confirmed retests count linked assignments with a reported successful retest. When a linked PR flags "
+    "an open risk, prioritize testing that new finding before revisiting the original failure. "
     "Older means untouched for more than 90 days. Older failing CI counts the subset of PRs with failing CI "
     "that are older. Draft conflicts are drafts with merge conflicts. Prioritize direct assignments and review "
     "requests. Check relevance before investing time in stale failures. Never suggest rerunning "
@@ -186,7 +191,7 @@ CROSS_CHECKS = {
     "GitHub": {
         "Assignments": (
             "Blockers",
-            "Which assigned issues explicitly report blocked work? Explain the impact on priority.",
+            "Compare the original blockers with linked PR risks and confirmed retests. What still needs attention?",
         ),
         "Reviews": ("Changes", "Separate incoming review requests from changes requested on your own work."),
         "Builds": (
@@ -488,6 +493,8 @@ class Team:
                 "older_failing_ci",
                 "draft_conflicts",
                 "assigned_blockers",
+                "linked_pr_risks",
+                "confirmed_retests",
                 "recent_failing_ci",
                 "recent_conflicts",
                 "non_draft_conflicts",
