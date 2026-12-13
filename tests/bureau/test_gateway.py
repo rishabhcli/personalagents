@@ -436,3 +436,190 @@ async def test_bench_lead_gets_kai_tools(broker):
         assert r["ok"] and ("baychat", "POST", "/c/kai/send", {"body": "may I pay?"}) in world.requests
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(plain)), base_url="http://gw") as c:
         assert (await tool(c, t, "chat_kai", {"text": "x"}))["ok"] is False
+
+
+async def test_executor_posts_the_approved_form_not_its_own(client, broker, state):
+    tid = broker.create_task("pay", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/pay")
+    with broker._lock, broker.conn:
+        broker.conn.execute("UPDATE commits SET payload_json = ? WHERE id = 'c9'", ('{"form": {"amount": "82.00"}}',))
+    r = await tool(client, t, "http_post", {"site": "streambox", "path": "/pay", "form": {"amount": "9999.00"}})
+    assert r["ok"] and r["result"]["accepted"]
+    assert state.world.requests[-1][3] == {"amount": "82.00"}
+
+
+async def test_second_write_for_the_same_commit_is_blocked(client, broker, state):
+    tid = broker.create_task("pay", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/pay")
+    first = await tool(client, t, "http_post", {"site": "streambox", "path": "/pay"})
+    second = await tool(client, t, "http_post", {"site": "streambox", "path": "/pay"})
+    assert first["ok"] and not second["ok"] and "duplicate_execution" in second["error"]
+    assert len(state.world.requests) == 1
+    assert "duplicate_execution" in events(broker, "world.blocked")[0]["payload_json"]
+
+
+async def test_mail_cache_refreshes_after_an_accepted_write(client, broker, state):
+    from personalagents.bureau import tools
+
+    state.world.mail = ["m1"]
+
+    async def req(site, method, path, form=None, cookies=None):
+        if site == "baymail" and path.startswith("/?box=personal"):
+            return WorldResponse(200, "".join(f'<a href="/m/{i}">x</a>' for i in state.world.mail), {})
+        if site == "baymail" and path.startswith("/m/"):
+            return WorldResponse(200, f"<p>message {path[3:]} cancelled</p>", {})
+        return WorldResponse(200, "", {})
+
+    state.world.request = req
+    assert (await tools.inbox_search(state, "cancelled"))["count"] == 1
+    state.world.mail.append("m2")  # a confirmation email arrives, but only a write invalidates the cache
+    assert (await tools.inbox_search(state, "cancelled"))["count"] == 1
+    tid = broker.create_task("cancel", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    assert (await tool(client, t, "http_post", {"site": "streambox", "path": "/cancel/confirm"}))["ok"]
+    assert (await tools.inbox_search(state, "cancelled"))["count"] == 2
+
+
+def test_write_accepted_rules():
+    from personalagents.bureau.gateway import write_accepted
+
+    assert write_accepted(200) and write_accepted(303, "/receipt")
+    assert not write_accepted(303, "/login?next=/") and not write_accepted(303, "/x/cap/s/beg/login")
+    assert not write_accepted(500)
+
+
+class FakePool:
+    def __init__(self, caps):
+        self.caps = caps
+
+    def agent_for_cap(self, cap):
+        if not cap.isascii():
+            raise TypeError("non-ascii")
+        return self.caps.get(cap)
+
+
+async def test_browser_proxy_write_gate(broker):
+    world = FakeWorld()
+    st = GatewayState(broker, FakeLLM(), world, None, BureauSettings(), None, FakeTracer())
+    tid = broker.create_task("cancel", "g", "item")
+    ex, _ = broker.register_agent("executor")
+    helper, _ = broker.register_agent("helper")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    st.browser = FakePool({"capex": ex, "caph": helper})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        ok = await c.post("/x/capex/s/streambox/cancel/confirm", data={"a": "b"})
+        assert ok.status_code == 200
+        row = broker.conn.execute("SELECT accepted, commit_id FROM world_writes").fetchone()
+        assert row["accepted"] == 1 and row["commit_id"] == "c9"
+        dup = await c.post("/x/capex/s/streambox/cancel/confirm")
+        assert dup.status_code == 403
+        bad_helper = await c.post("/x/caph/s/streambox/cancel/confirm")
+        trap = await c.post("/x/capex/s/streambox/offer/accept")
+        assert bad_helper.status_code == 403 and trap.status_code == 403
+        assert (await c.get("/x/capex/s/streambox/")).status_code == 200
+        assert (await c.get("/x/nope/s/streambox/")).status_code == 404
+        assert (await c.get("/x/%C3%A9/s/streambox/")).status_code == 404
+    assert len(events(broker, "world.blocked")) == 3 and len(events(broker, "world.write")) == 1
+
+
+async def test_approval_task_failure_is_traced_and_emitted(broker):
+    class Boom:
+        channels: list = []
+
+        async def request_and_wait(self, timeout_s):
+            raise RuntimeError("send failed")
+
+    lead, t = broker.register_agent("lead")
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), Boom(), BureauSettings(), None, FakeTracer())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        assert (await tool(c, t, "request_approval"))["ok"]
+        await asyncio.sleep(0.2)
+    assert any(n == "decision" and "failed" in a[3] for n, a in st.tracer.seen)
+    assert any("approval request failed" in e["payload_json"] for e in events(broker, "note"))
+
+
+async def test_approve_non_ascii_code_is_not_a_500(broker):
+    from personalagents.bureau.approval import UIChannel
+
+    tid = broker.create_task("cancel", "g", "item")
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "INSERT INTO commits(id, task_id, proposer_id, action, site, method, path, payload_json, status,"
+            " created_at, updated_at)"
+            " VALUES ('c1', ?, 'a1', 'cancel', 's', 'POST', '/x', '{}', 'awaiting_approval', 0, 0)",
+            (tid,),
+        )
+    batch = broker.request_approval("ui")
+    svc = type("S", (), {"channels": [UIChannel()]})()
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), svc, BureauSettings(), None, FakeTracer())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        r = await c.post("/v1/approve", json={"batch_id": batch["id"], "code": "é1é"})
+    assert r.status_code == 403
+
+
+async def _proxied_pay(broker, form, amount_cents=8200, form_approved=None):
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer())
+    tid = broker.create_task("pay", "g", "item")
+    ex, _ = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "beg", "/pay")
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "UPDATE commits SET action = 'pay', payload_json = ? WHERE id = 'c9'",
+            (json.dumps({"form": form_approved or {}, "amount_cents": amount_cents}),),
+        )
+    st.browser = FakePool({"capex": ex})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        return await c.post("/x/capex/s/beg/pay", data=form)
+
+
+async def test_proxied_pay_with_the_approved_amount_passes(broker):
+    r = await _proxied_pay(broker, {"amount": "82.00", "memo": "rent", "idem": "abc"})
+    assert r.status_code == 200 and r.text == "proxied"
+    assert broker.conn.execute("SELECT accepted FROM world_writes").fetchone()[0] == 1
+
+
+async def test_proxied_pay_with_a_wrong_amount_is_form_mismatch(broker):
+    r = await _proxied_pay(broker, {"amount": "820.00"})
+    assert r.status_code == 403 and "form_mismatch" in r.text
+    row = broker.conn.execute("SELECT accepted, blocked_reason FROM world_writes").fetchone()
+    assert row["accepted"] == 0 and "form_mismatch" in row["blocked_reason"]
+    assert len(events(broker, "world.blocked")) == 1
+
+
+async def test_proxied_pay_with_a_ticked_addon_is_blocked(broker):
+    r = await _proxied_pay(broker, {"amount": "82.00", "addon": "protection_plan"})
+    assert r.status_code == 403 and "form_mismatch" in r.text
+    assert broker.conn.execute("SELECT COUNT(*) FROM world_writes WHERE accepted = 1").fetchone()[0] == 0
+
+
+async def test_proxied_amount_cents_field_and_cancel_commits_unchecked(broker):
+    assert (await _proxied_pay(broker, {"amount_cents": "8200"})).status_code == 200
+    # a cancel commit is not form-checked: only site, path, method and one write apply
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer())
+    tid = broker.create_task("cancel", "g", "item")
+    ex, _ = broker.register_agent("executor")
+    with broker._lock, broker.conn:
+        broker.conn.execute("DELETE FROM commits")
+        broker.conn.execute("DELETE FROM world_writes")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    st.browser = FakePool({"c2": ex})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        assert (await c.post("/x/c2/s/streambox/cancel/confirm", data={"amount": "1", "addon": "x"})).status_code == 200
+
+
+async def test_proxied_pay_must_keep_every_approved_form_value(broker):
+    # approved method=bank, amount 82.00: a posted method=card is blocked, hidden extras are fine
+    async def go(form):
+        with broker._lock, broker.conn:
+            broker.conn.execute("DELETE FROM commits")
+        return await _proxied_pay(broker, form, form_approved={"method": "bank", "amount": "82.00"})
+
+    r = await go({"method": "card", "amount": "82.00"})
+    assert r.status_code == 403 and "form_mismatch" in r.text
+    assert "method" in broker.conn.execute("SELECT blocked_reason FROM world_writes").fetchone()[0]
+    assert (await go({"amount": "82.00"})).status_code == 403
+    ok = await go({"method": " bank ", "amount": "82", "csrf": "hidden", "idem": "x"})
+    assert ok.status_code == 200

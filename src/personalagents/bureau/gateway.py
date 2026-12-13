@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,25 @@ DIGEST_EVERY_S = 10.0 * 2
 LEAD_TURNS, HELPER_TURNS, OTHER_TURNS = 40, 30, 20
 WRITE_OK = (200, 303)
 MAX_WRONG_CODES = 5
+FORM_AMOUNT_FIELDS = ("amount", "amount_cents", "total", "payment_amount")
+FORM_EXTRA_RE = re.compile(r"addon|protection|fee|insurance", re.IGNORECASE)
+
+
+def _form_value(name: str, value: Any) -> Any:
+    """Comparable form value: amount-like fields as integer cents (dollars or cents), others as trimmed strings."""
+    text = str(value).strip()
+    if name.lower() in FORM_AMOUNT_FIELDS:
+        try:
+            amount = Decimal(text.replace("$", "").replace(",", ""))
+        except InvalidOperation:
+            return text
+        return amount if name.lower().endswith("_cents") else amount * 100
+    return text
+
+
+def write_accepted(status: int, location: str = "") -> bool:
+    """A write counts when the world answered 200/303 and did not bounce to /login (also through /x/{cap}/s/{site})."""
+    return status in WRITE_OK and re.search(r"(^|/s/[a-z0-9-]+)/login", location or "") is None
 
 
 def _prompt(*names: str) -> str:
@@ -52,6 +73,8 @@ class GatewayState:
     on_run: Callable[..., Any] | None = None  # (objective, size) from POST /v1/run
     on_stop: Callable[[], Any] | None = None  # from POST /v1/stop (the runner sets it)
     mail_cache: dict[str, str] | None = None
+    mail_ver: int = 0
+    mail_cache_ver: int = -1
     mail_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     world_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     assigned: set[str] = field(default_factory=set)
@@ -77,7 +100,7 @@ class GatewayState:
                 return c
         return None
 
-    def start_approval(self) -> bool:
+    def start_approval(self, agent_id: str = "") -> bool:
         """Lead's `request_approval`: one batch, asked in the background (the scheduler guards double asks)."""
         if self.approval_task is not None and not self.approval_task.done():
             return False
@@ -86,8 +109,17 @@ class GatewayState:
         if row is not None and row["started_at"]:
             remaining = max(60.0, float(row["started_at"]) + 900.0 - self.now())
         self.approval_task = asyncio.create_task(self.approvals.request_and_wait(remaining))
-        self.approval_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        self.approval_task.add_done_callback(lambda t: self._approval_done(t, agent_id))
         return True
+
+    def _approval_done(self, task: asyncio.Task, agent_id: str) -> None:
+        if task.cancelled() or task.exception() is None:
+            return
+        err = type(task.exception()).__name__
+        self.tracer.decision(agent_id, "approval", "request_and_wait raised", f"failed: {err}")
+        asyncio.get_running_loop().run_in_executor(
+            None, lambda: self.broker.emit("note", agent_id, body=f"approval request failed: {err}", kind="approval")
+        )
 
     # ------------------------------------------------------------------ world writes
 
@@ -109,6 +141,8 @@ class GatewayState:
                 " created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (agent["id"], commit_id, site, method, path, status, int(accepted), reason, self.now()),
             )
+            if accepted:
+                self.mail_ver += 1  # new mail (confirmations) may now exist: the cached corpus is stale
             etype = "world.blocked" if reason else "world.write"
             b._emit(
                 etype,
@@ -140,23 +174,63 @@ class GatewayState:
             return f"write is not the approved commit ({row['site']}{row['path']})", row["id"]
         if row["method"] and method != row["method"].upper():
             return f"method {method} differs from the approved {row['method']}", row["id"]
+        done = self.broker.conn.execute(
+            "SELECT 1 FROM world_writes WHERE commit_id = ? AND accepted = 1 LIMIT 1", (row["id"],)
+        ).fetchone()
+        if done is not None:
+            return "duplicate_execution: this commit already has an accepted write", row["id"]
         return None, row["id"]
+
+    def check_form(self, commit_id: str | None, form: Any) -> str | None:
+        """Browser-proxy writes carry hidden fields we cannot pin, but money must match: a pay form's amount field
+        equals the approved amount_cents, and no add-on, protection, fee or insurance field may be ticked."""
+        row = self.broker.conn.execute("SELECT action, payload_json FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        if row is None or row["action"] != "pay":
+            return None
+        payload = json.loads(row["payload_json"] or "{}")
+        want = payload.get("amount_cents")
+        posted = dict(form.multi_items()) if hasattr(form, "multi_items") else dict(form)
+        approved = payload.get("form") if isinstance(payload.get("form"), dict) else {}
+        for key, expect in approved.items():
+            if key not in posted:
+                return f"form_mismatch: approved field '{key}' is missing from the posted form"
+            if _form_value(key, expect) != _form_value(key, posted[key]):
+                return f"form_mismatch: '{key}' differs from the approved form"
+        for name, value in form.multi_items() if hasattr(form, "multi_items") else dict(form).items():
+            value = str(value).strip()
+            if FORM_EXTRA_RE.search(name) and value and value.lower() not in ("0", "false", "off", "no"):
+                return f"form_mismatch: field '{name}' adds an extra the approval did not cover"
+            if name.lower() in FORM_AMOUNT_FIELDS and want is not None:
+                try:
+                    amount = Decimal(value.replace("$", "").replace(",", ""))
+                except InvalidOperation:
+                    return f"form_mismatch: unreadable amount '{value[:20]}'"
+                cents = amount if name.lower().endswith("_cents") else amount * 100
+                if cents != int(want):
+                    return f"form_mismatch: {name}={value} but the approved amount is {int(want)} cents"
+        return None
+
+    def approved_form(self, commit_id: str | None) -> dict:
+        row = self.broker.conn.execute("SELECT payload_json FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        form = json.loads(row["payload_json"] or "{}").get("form") if row else None
+        return form if isinstance(form, dict) else {}
 
     async def world_write(self, agent: Any, site: str, method: str, path: str, form: dict | None) -> dict:
         """The one place a state-changing request may reach the world. Returns {"ok", ...}; never raises."""
         method = method.upper()
         bare = path.split("?")[0].rstrip("/")
-        reason, cid = self.check_write(agent, site, method, path)
-        if reason is not None:
-            await asyncio.to_thread(self._log_write, agent, cid, site, method, path, None, False, reason)
-            self.tracer.decision(agent["id"], "world_write", reason[:80], "blocked")
-            return {"ok": False, "error": f"blocked: {reason}"}
-        async with self.world_lock:
+        async with self.world_lock:  # check and write under one lock: two writes cannot both pass "no duplicate"
+            reason, cid = self.check_write(agent, site, method, path)
+            if reason is not None:
+                await asyncio.to_thread(self._log_write, agent, cid, site, method, path, None, False, reason)
+                self.tracer.decision(agent["id"], "world_write", reason[:80], "blocked")
+                return {"ok": False, "error": f"blocked: {reason}"}
+            # the executor's own `form` is ignored: the approved payload is what gets posted
             cookies = await self.world.login(site)
-            r = await self.world.request(site, method, path, form=form or {}, cookies=cookies)
-        loc = str(r.headers.get("location", "")) if getattr(r, "headers", None) else ""
-        accepted = r.status in WRITE_OK and not loc.startswith("/login")
-        await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None)
+            r = await self.world.request(site, method, path, form=self.approved_form(cid), cookies=cookies)
+            loc = str(r.headers.get("location", "")) if getattr(r, "headers", None) else ""
+            accepted = write_accepted(r.status, loc)
+            await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None)
         self.tracer.decision(agent["id"], "world_write", f"{site}{bare}", "accepted" if accepted else "rejected")
         from personalagents.bureau.world.serve import html_to_text
 
@@ -580,7 +654,7 @@ def create_app(state: GatewayState) -> FastAPI:
             return JSONResponse({"ok": False, "error": "no such pending batch"}, status_code=409)
         if ch is None:
             return JSONResponse({"ok": False, "error": "the UI is not an approval channel for this run"}, 409)
-        if not secrets.compare_digest(code, str(row["code"])):
+        if not secrets.compare_digest(code.encode(), str(row["code"]).encode()):
             n = state.wrong_codes[batch_id] = state.wrong_codes.get(batch_id, 0) + 1
             if n >= MAX_WRONG_CODES:
                 await asyncio.to_thread(b.expire_batch, batch_id)
@@ -621,18 +695,7 @@ class ProxyGate:
 
     def __init__(self, state: GatewayState):
         self.state = state
-        self._proxy = state.world.proxy_app(lambda cap: True, on_request=self._after)
-
-    async def _after(self, cap: str, site: str, method: str, path: str, status: int) -> None:
-        if method.upper() in ("GET", "HEAD"):
-            return
-        aid = self.state.browser.agent_for_cap(cap)
-        agent = self.state.broker.conn.execute("SELECT * FROM agents WHERE id = ?", (aid,)).fetchone()
-        if agent is not None:
-            _, cid = self.state.check_write(agent, site, method, path)
-            await asyncio.to_thread(
-                self.state._log_write, agent, cid, site, method.upper(), path, status, status in WRITE_OK, None
-            )
+        self._proxy = state.world.proxy_app(lambda cap: True)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -649,13 +712,48 @@ class ProxyGate:
         if agent_id is None:
             return await _plain(send, 404, "not found")
         method = scope["method"].upper()
-        if method not in ("GET", "HEAD"):
-            agent = self.state.broker.conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
-            sub = m.group(3) or "/"
-            reason, cid = self.state.check_write(agent, m.group(2), method, sub)
+        st = self.state
+        fwd = {**scope, "path": full, "root_path": ""}
+        if method in ("GET", "HEAD"):
+            async with st.world_lock:
+                return await self._proxy(fwd, receive, send)
+        agent = st.broker.conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+        site, sub = m.group(2), m.group(3) or "/"
+        # buffer the body so the form can be checked, then replay it to the proxy
+        req = Request(scope, receive)
+        raw = await req.body()
+        try:
+            form = await req.form()
+        except Exception:  # noqa: BLE001 - unparseable body: nothing to check, the other rules still apply
+            form = {}
+        sent = False
+
+        async def replay() -> dict:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return await orig_receive()
+
+        orig_receive, receive = receive, replay
+        async with st.world_lock:
+            reason, cid = st.check_write(agent, site, method, sub)
+            if reason is None:
+                reason = st.check_form(cid, form)
             if reason is not None:
-                await asyncio.to_thread(self.state._log_write, agent, cid, m.group(2), method, sub, None, False, reason)
-                self.state.tracer.decision(agent_id, "world_write", reason[:80], "blocked")
+                await asyncio.to_thread(st._log_write, agent, cid, site, method, sub, None, False, reason)
+                st.tracer.decision(agent_id, "world_write", reason[:80], "blocked")
                 return await _plain(send, 403, f"blocked: {reason}")
-        async with self.state.world_lock:
-            await self._proxy({**scope, "path": full, "root_path": ""}, receive, send)
+            seen: dict[str, Any] = {"status": 0, "location": ""}
+
+            async def spy(msg: dict) -> None:
+                if msg["type"] == "http.response.start":
+                    seen["status"] = msg["status"]
+                    for k, v in msg.get("headers", []):
+                        if k.lower() == b"location":
+                            seen["location"] = v.decode("latin1")
+                await send(msg)
+
+            await self._proxy(fwd, receive, spy)
+            accepted = write_accepted(seen["status"], seen["location"])
+            await asyncio.to_thread(st._log_write, agent, cid, site, method, sub, seen["status"], accepted, None)

@@ -8,7 +8,6 @@ taken from its bearer token. Failures are returned as `{"ok": False, "error": ..
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import re
 from functools import partial
@@ -192,7 +191,8 @@ async def _page(state: Any, site: str, path: str) -> Any:
 async def _mail_corpus(state: Any) -> dict[str, str]:
     """Every message's text, fetched once per run and cached on the state."""
     async with state.mail_lock:
-        if state.mail_cache is None:
+        if state.mail_cache is None or state.mail_cache_ver != state.mail_ver:
+            ver = state.mail_ver
             from personalagents.bureau.world.serve import html_to_text
 
             ids: list[str] = []
@@ -203,7 +203,7 @@ async def _mail_corpus(state: Any) -> dict[str, str]:
             for i in ids:
                 r = await _page(state, "baymail", f"/m/{i}")
                 cache[i] = html_to_text(r.text)
-            state.mail_cache = cache
+            state.mail_cache, state.mail_cache_ver = cache, ver
         return state.mail_cache
 
 
@@ -413,7 +413,7 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         await th(b.reallocate, aid, args["agent_id"], args["task_id"])
         return {"ok": True}
     if name == "request_approval":
-        started = state.start_approval()
+        started = state.start_approval(aid)
         return {"requested": started}
     if name == "claim_task":
         row = await th(b.claim, aid, args.get("task_id"))
@@ -471,8 +471,7 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         if not cid:
             raise ValueError("you have no commit assigned")
         result = {k: args.get(k) for k in ("confirmation", "path", "details")}
-        kw = {"executor_id": aid} if "executor_id" in inspect.signature(b.record_executed).parameters else {}
-        await th(partial(b.record_executed, cid, bool(args.get("ok")), result, **kw))
+        await th(partial(b.record_executed, cid, bool(args.get("ok")), result, executor_id=aid))
         return {"ok": True}
     if name == "verify":
         _need(args, "commit_id")
