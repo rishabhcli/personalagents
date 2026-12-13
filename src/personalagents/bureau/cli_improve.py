@@ -33,6 +33,11 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
         metavar="RUN_FILE",
         help="saved traceroot eval runs (.traceroot/eval/runs/*.json) to beat; the first gates regressions",
     )
+    p.add_argument(
+        "--loop",
+        choices=["sync", "run"],
+        help="create or update the traceroot Loop that audits Bureau traces; run also queues a run now",
+    )
     p.set_defaults(func=_improve)
 
 
@@ -60,6 +65,11 @@ def _improve(a: argparse.Namespace) -> int:
         out = bill_eval.promote(a.promote, a.baseline, Path(a.out))
         print(json.dumps(out, indent=2))
         return 0 if out["status"] == "promoted" else 1
+    if a.loop:
+        from . import trace_loop
+
+        print(json.dumps(trace_loop.ensure_loop(queue=a.loop == "run"), indent=2))
+        return 0
     if not a.run:
         print("need --run RUN_ID or --compare A B")
         return 2
