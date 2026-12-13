@@ -299,3 +299,37 @@ def test_v1_migration_idempotent():
     db.init(c)
     assert tuple(c.execute("SELECT title,phase FROM tasks").fetchone()) == ("existing", "investigate")
     assert c.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_a_failed_llm_call_can_be_retried_with_the_same_request_id(sw):
+    """The VM retries a 5xx with the same request ID. A provider error left the request admitted with no result,
+    so the retry got 409 'request already admitted' and the agent died (13 Dec comparison, lead and worker)."""
+    _, _, tid, aid, token = setup(sw)
+
+    class FlakyLLM:
+        calls = 0
+
+        async def chat(self, agent_id, role, messages, tools):
+            FlakyLLM.calls += 1
+            if FlakyLLM.calls == 1:
+                raise RuntimeError("provider hiccup")
+            return {"role": "assistant", "content": "ok", "tool_calls": None}
+
+    state = GatewayState(sw.b, FlakyLLM(), sw.b.world, None, sw.s, None, Tracer.from_settings(sw.s))
+    team = sw.agent(aid)["team_id"]
+    used = sw.row("SELECT used FROM teams WHERE id=?", team)[0]
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(state)),
+            base_url="http://test",
+            headers={"Authorization": "Bearer " + token},
+        ) as c:
+            data = dict(task_id=tid, epoch=1, request_id="turn-1", messages=[{"role": "user", "content": "go"}])
+            assert (await c.post("/v1/llm", json=data)).status_code == 502
+            retry = await c.post("/v1/llm", json=data)
+            assert retry.status_code == 200, retry.text
+            assert retry.json()["message"]["content"] == "ok"
+
+    asyncio.run(run())
+    assert sw.row("SELECT used FROM teams WHERE id=?", team)[0] == used + 1, "a failed call must not use the allowance"

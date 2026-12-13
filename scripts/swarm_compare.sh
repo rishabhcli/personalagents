@@ -27,7 +27,8 @@ for seed in $seeds; do
       --approval auto --eval --no-receipt --seed "$seed" --deadline 150 --run-dir "$d" --objective "$goal" \
       > "$d/output.log" 2>&1
     echo "  exit $?"
-    dirs+=("$d")
+    # A run that died before it started (for example a tunnel refusal) has no run record to audit.
+    grep -q "^run_id:" "$d/output.log" && dirs+=("$d") || echo "  not started: $(grep -m1 -E 'Error|SystemExit' "$d/output.log" | cut -c1-160)"
   done
 done
 uv run --no-sync python -m personalagents.bureau.swarm_report --scope pilot "${dirs[@]}" > "$out/report.json"

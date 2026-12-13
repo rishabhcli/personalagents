@@ -746,6 +746,16 @@ def create_app(state: GatewayState) -> FastAPI:
             b.conn.execute("INSERT INTO requests VALUES(?,?,?,?,NULL)", (*key, fingerprint))
         return key, None
 
+    def release(key, team_id=None):
+        """Drop a failed model call's admission and its team charge, so the VM's retry (same ID) runs again."""
+        if key:
+            with b._lock, b.conn:
+                b.conn.execute(
+                    "DELETE FROM requests WHERE agent_id=? AND epoch=? AND request_id=? AND result IS NULL", key
+                )
+                if team_id:
+                    b.conn.execute("UPDATE teams SET used=used-1 WHERE id=? AND used>0", (team_id,))
+
     def remember(key, result, *, persist=False):
         if key:
             if persist:
@@ -787,6 +797,7 @@ def create_app(state: GatewayState) -> FastAPI:
         except BudgetExceeded:
             return JSONResponse({"error": "budget"}, status_code=402)
         except Exception as e:  # noqa: BLE001
+            release(key, agent["team_id"])
             return JSONResponse({"error": f"llm: {type(e).__name__}"}, status_code=502)
         dt = time.perf_counter() - t0
         model, effort = getattr(state.llm, "last_route", {}).get(
