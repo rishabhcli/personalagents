@@ -24,7 +24,7 @@ log = logging.getLogger("bureau.scheduler")
 TICK_S = 0.5
 APPROVAL_LEAD_S = 60.0  # ask for approval at the latest this long before the deadline
 APPROVAL_RETRY_S = 10.0  # after a failed send, wait this long before asking again
-CLOSE_HOLD_S = 3.0  # all work final for this long before the objective is marked verified
+CLOSE_HOLD_S = 15.0  # default: all work final and the lead idle for this long before the root is verified
 TERMINAL = ("done", "failed", "killed")
 
 
@@ -38,6 +38,8 @@ class Scheduler:
         gateway_url: str,
         now: Callable[[], float] = time.time,
         budget_exceeded: Callable[[], bool] | None = None,
+        close_hold_s: float = CLOSE_HOLD_S,
+        run_id: str | None = None,
     ):
         self.broker = broker
         self.sandbox = sandbox
@@ -46,7 +48,8 @@ class Scheduler:
         self.gateway_url = gateway_url
         self.now = now
         self.budget_exceeded = budget_exceeded
-        self.run_id: str | None = None
+        self.close_hold_s = close_hold_s
+        self.run_id: str | None = run_id
         self.root_id: str | None = None
         self.lead_id: str | None = None
         self.started_at = 0.0
@@ -100,6 +103,7 @@ class Scheduler:
         if self.budget_exceeded is not None and self.budget_exceeded():
             self.stop("budget")
         self.broker.reap_expired()
+        self._reap_dead()
         await self._spawn_helpers()
         await self._spawn_for_commits("approved", "executor", self._executor_for)
         await self._spawn_for_commits("executed", "verifier", self._verifier_for)
@@ -168,11 +172,25 @@ class Scheduler:
             vm = await self.sandbox.spawn(agent_id, token, self.gateway_url)
         except Exception as e:
             log.warning("spawn %s %s failed: %s", role, agent_id, type(e).__name__)
-            self._set_agent(agent_id, status="failed")
+            self.broker.kill_agent(agent_id)  # reopens its tasks now, not at lease expiry
             return agent_id
         self._set_agent(agent_id, vm=vm)
         b.emit("agent.spawned", agent_id=agent_id, role=role, vm=vm, commit_id=commit_id, parent_id=parent_id)
         return agent_id
+
+    async def kill_agent(self, agent_id: str) -> None:
+        """Stop an agent's sandbox and reopen whatever it held immediately."""
+        await self.sandbox.kill(agent_id)
+        self.broker.kill_agent(agent_id)
+
+    def _reap_dead(self) -> None:
+        """Agents whose process died without finishing (host sandbox only): reopen their tasks at once."""
+        exit_code = getattr(self.sandbox, "exit_code", None)
+        if exit_code is None:
+            return
+        for (aid,) in self._rows("SELECT id FROM agents WHERE status IN ('starting', 'idle', 'working')"):
+            if exit_code(aid) is not None:
+                self.broker.kill_agent(aid)
 
     def _set_agent(self, agent_id: str, **cols: Any) -> None:
         cols["updated_at"] = self.now()
@@ -195,18 +213,33 @@ class Scheduler:
             and not self._count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'")
         )
 
+    def _lead_busy(self) -> bool:
+        """The lead is mid-assignment: starting/working, or it made an LLM call after its last finish."""
+        if self.lead_id is None:
+            return False
+        st = self._rows("SELECT status FROM agents WHERE id = ?", (self.lead_id,))
+        if st and st[0][0] in ("starting", "working", "idle"):
+            return True
+        last = lambda t: self._count(  # noqa: E731
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE type = ? AND agent_id = ?", (t, self.lead_id)
+        )
+        last_finish = self._count(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE type = 'agent.status' AND agent_id = ?", (self.lead_id,)
+        )
+        return last("llm.call") > last_finish
+
     def _maybe_close_root(self) -> None:
         """Nothing else marks the objective verified: do it once every task and commit has reached a final state
         and stayed there for CLOSE_HOLD_S (the lead may still be about to delegate a second wave)."""
         if self.root_id is None:
             return
-        if not self._all_work_finished():
+        if not self._all_work_finished() or self._lead_busy():
             self._quiet_since = None
             return
         if self._quiet_since is None:
             self._quiet_since = self.now()
             return
-        if self.now() - self._quiet_since < CLOSE_HOLD_S:
+        if self.now() - self._quiet_since < self.close_hold_s:
             return
         with self.broker._lock, self.broker.conn:
             self.broker._set_task(self.root_id, "verified")
@@ -257,7 +290,7 @@ class Scheduler:
     def _start_run(self, objective: str, rules: dict) -> str:
         b = self.broker
         n = self._count("SELECT COUNT(*) FROM runs") + 1
-        run_id = f"run{n}"
+        run_id = self.run_id or f"run{n}"
         with b._lock, b.conn:
             b.conn.execute(
                 "INSERT INTO runs(id, objective, mode, started_at, status, config_json) VALUES (?, ?, ?, ?, ?, ?)",

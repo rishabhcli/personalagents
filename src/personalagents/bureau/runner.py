@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -46,7 +46,43 @@ class AutoChannel:
         await asyncio.Event().wait()
 
 
-def make_ledger(broker: Any):
+def local_midnight(ts: float) -> float:
+    t = time.localtime(ts)
+    return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+class DayLedger:
+    """OpenAI spend across runs. This db's rows count directly; runs in other dbs are appended to
+    `<dir>/spend-<YYYY-MM-DD>.json` at run end, so the day ceiling holds across separate run directories."""
+
+    def __init__(self, spend_dir: str | Path, db_id: str, now: Callable[[], float] = time.time):
+        self.dir, self.db_id, self.now = Path(spend_dir), db_id, now
+
+    def _file(self, ts: float | None = None) -> Path:
+        return self.dir / f"spend-{time.strftime('%Y-%m-%d', time.localtime(ts or self.now()))}.json"
+
+    def _entries(self) -> list[dict]:
+        try:
+            return json.loads(self._file().read_text())
+        except (OSError, ValueError):
+            return []
+
+    def others_today(self) -> float:
+        floor = local_midnight(self.now())
+        return sum(
+            float(e.get("openai_usd", 0))
+            for e in self._entries()
+            if e.get("db") != self.db_id and float(e.get("ts", 0)) >= floor
+        )
+
+    def record_run(self, run_id: str | None, openai_usd: float) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        entries = [e for e in self._entries() if not (e.get("db") == self.db_id and e.get("run") == run_id)]
+        entries.append({"db": self.db_id, "run": run_id, "openai_usd": round(openai_usd, 6), "ts": self.now()})
+        self._file().write_text(json.dumps(entries))
+
+
+def make_ledger(broker: Any, day: DayLedger | None = None, now: Callable[[], float] = time.time):
     cols = (
         "agent_id",
         "role",
@@ -63,12 +99,22 @@ def make_ledger(broker: Any):
         with broker._lock, broker.conn:
             broker.conn.execute(
                 f"INSERT INTO llm_usage({', '.join(cols)}, created_at) VALUES ({', '.join('?' * len(cols))}, ?)",
-                (*(row.get(c) for c in cols), time.time()),
+                (*(row.get(c) for c in cols), now()),
             )
 
-    def spent_usd(scope: str) -> float:
-        r = broker.conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM llm_usage WHERE provider LIKE 'openai%'")
+    def _openai_since(floor: float) -> float:
+        r = broker.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM llm_usage WHERE provider LIKE 'openai%' AND created_at >= ?",
+            (floor,),
+        )
         return float(r.fetchone()[0])
+
+    def spent_usd(scope: str) -> float:
+        """'openai_run': this run's OpenAI spend; 'openai_day': since local midnight across all recorded runs."""
+        if scope == "openai_day":
+            return _openai_since(local_midnight(now())) + (day.others_today() if day else 0.0)
+        run = broker.conn.execute("SELECT started_at FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+        return _openai_since(float(run[0]) if run and run[0] else 0.0)
 
     return ledger, spent_usd
 
@@ -86,6 +132,7 @@ async def run_bureau(
     run_dir: str | Path | None = None,
     settings: BureauSettings | None = None,
     llm: Any = None,
+    spend_dir: str | Path = "runs",
 ) -> dict:
     import uvicorn
     import yaml
@@ -100,7 +147,8 @@ async def run_bureau(
 
     s = settings or BureauSettings.from_env()
     s = replace(s, sandbox=sandbox, run_mode="eval" if eval_mode else size)
-    run_dir = Path(run_dir or Path("runs") / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    run_id = f"bureau-{size}-{seed}-{time.strftime('%Y%m%d-%H%M%S')}"
+    run_dir = Path(run_dir or Path("runs") / run_id).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
 
     scenario, key = generate.generate(seed, size)
@@ -113,7 +161,8 @@ async def run_bureau(
     conn = db.connect(run_dir / "bureau.db")
     db.init(conn)
     broker = Broker(conn, cap_cents=key.get("cap_cents", s.cap_cents), do_not_touch=key.get("do_not_touch", []))
-    ledger, spent = make_ledger(broker)
+    day = DayLedger(spend_dir, str(run_dir / "bureau.db"))
+    ledger, spent = make_ledger(broker, day)
     llm = llm or LLMRouter(s, ledger, spent)
     tracer = Tracer.from_settings(s)
 
@@ -171,6 +220,7 @@ async def run_bureau(
         s,
         approvals,
         gateway_url,
+        run_id=run_id,
         budget_exceeded=lambda: spent("openai_run") >= s.run_ceiling_usd,
     )
     if hasattr(state, "on_stop"):
@@ -178,7 +228,7 @@ async def run_bureau(
     if photon is not None:
         await photon.start()
         photon.run_active = True
-    tracer.start_run("run", objective)
+    tracer.start_run(run_id, objective)
     try:
         summary = await sched.run(objective, {"cap_cents": key.get("cap_cents", s.cap_cents)}, deadline)
     finally:
@@ -186,6 +236,7 @@ async def run_bureau(
             photon.run_active = False
             with contextlib.suppress(Exception):
                 await photon.stop()
+        day.record_run(sched.run_id, spent("openai_run"))
         await sb.shutdown()
         if browser is not None:
             await browser.close_all()

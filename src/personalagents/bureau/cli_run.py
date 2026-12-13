@@ -40,4 +40,5 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
     )
     print(json.dumps(summary, indent=2))
+    print(f"run_id: {summary['run_id']}  (next: bureau improve --run {summary['run_id']})")
     return 0 if summary["status"] == "done" else 1

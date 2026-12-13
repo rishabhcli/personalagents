@@ -116,6 +116,7 @@ async def test_scripted_swarm_lands_one_cancel(tmp_path):
         await task
     assert summary["status"] == "done", summary
     assert summary["landed"] == 1
+    assert re.fullmatch(r"bureau-small-1-\d{8}-\d{6}", summary["run_id"])
     assert summary["batches"] == {"approved": 1}
     key = json.loads((tmp_path / "answer_key.json").read_text())
     g = truth.grade(tmp_path / "world.db", tmp_path / "bureau.db", key)
