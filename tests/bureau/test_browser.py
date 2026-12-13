@@ -174,6 +174,26 @@ def test_start_tunnel_raises_when_no_url(monkeypatch):
         start_tunnel(8790, timeout=5)
 
 
+def test_start_tunnel_ignores_api_host(monkeypatch):
+    script = (
+        "print('ERR Post \"https://api.trycloudflare.com/tunnel\": dial tcp: lookup failed', flush=True);"
+        "print('INF retrying https://real-one-1.trycloudflare.com', flush=True);import time;time.sleep(30)"
+    )
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, "-c", script], **kw))
+    proc, url = start_tunnel(8790, timeout=10)
+    stop_tunnel(proc)
+    assert url == "https://real-one-1.trycloudflare.com"
+
+
+def test_start_tunnel_raises_on_api_url_only(monkeypatch):
+    script = "print('ERR https://api.trycloudflare.com/tunnel failed')"
+    real = subprocess.Popen
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, "-c", script], **kw))
+    with pytest.raises(RuntimeError, match="trycloudflare"):
+        start_tunnel(8790, timeout=5)
+
+
 @pytest.mark.slow
 def test_live_notte_session_closes():
     from notte_sdk import NotteClient

@@ -181,7 +181,7 @@ class BrowserPool:
 
 # ---------------------------------------------------------------------- cloudflared quick tunnel
 
-_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_TUNNEL_RE = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
 
 
 def start_tunnel(port: int, timeout: float = 30.0) -> tuple[subprocess.Popen, str]:
