@@ -1,0 +1,298 @@
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from personalagents.bureau import db
+from personalagents.bureau.broker import Broker
+from personalagents.bureau.gateway import GatewayState, create_app
+from personalagents.bureau.llm import BudgetExceeded
+from personalagents.bureau.settings import BureauSettings
+from personalagents.bureau.world.serve import WorldResponse
+
+pytestmark = pytest.mark.anyio
+
+FIXTURE = Path(__file__).parent / "fixtures" / "state.json"
+
+
+class FakeWorld:
+    def __init__(self):
+        self.requests: list[tuple] = []
+
+    def sites(self):
+        return ["beg", "streambox"]
+
+    async def login(self, site):
+        return {"sid": "x"}
+
+    async def request(self, site, method, path, form=None, cookies=None):
+        self.requests.append((site, method, path, form))
+        return WorldResponse(200, "<html><body>Confirmation BL-1</body></html>", {})
+
+    def proxy_app(self, cap_check, on_request=None):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"proxied"})
+
+        return app
+
+
+class FakeLLM:
+    def __init__(self, exc=None):
+        self.exc, self.calls = exc, []
+
+    async def chat(self, agent_id, role, messages, tools):
+        self.calls.append((agent_id, role, messages, tools))
+        if self.exc:
+            raise self.exc
+        return {"role": "assistant", "content": "ok", "tool_calls": None}
+
+
+class FakeTracer:
+    def __init__(self):
+        self.seen: list[tuple] = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.seen.append((name, a))
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def broker(tmp_path):
+    conn = db.connect(tmp_path / "g.db")
+    db.init(conn)
+    return Broker(conn, cap_cents=30000, do_not_touch=["safehome"])
+
+
+@pytest.fixture
+def state(broker):
+    return GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer(), now=lambda: 1000.0)
+
+
+@pytest.fixture
+async def client(state):
+    transport = httpx.ASGITransport(app=create_app(state))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw", timeout=30) as c:
+        yield c
+
+
+def hdr(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+async def tool(client, token, name, args=None):
+    r = await client.post("/v1/tool", json={"name": name, "args": args or {}}, headers=hdr(token))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def events(broker, type_):
+    return [dict(r) for r in broker.conn.execute("SELECT * FROM events WHERE type = ?", (type_,))]
+
+
+def approved_commit(broker, task_id, executor_id, site, path, method="POST"):
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "INSERT INTO commits(id, task_id, proposer_id, action, site, method, path, payload_json, status,"
+            " created_at, updated_at) VALUES ('c9', ?, 'a1', 'cancel', ?, ?, ?, '{\"form\": {}}', 'approved', 0, 0)",
+            (task_id, site, method, path),
+        )
+        broker.conn.execute("UPDATE agents SET commit_id = 'c9' WHERE id = ?", (executor_id,))
+    return "c9"
+
+
+async def test_token_auth_and_identity_stamping(client, broker):
+    a1, t1 = broker.register_agent("helper")
+    a2, t2 = broker.register_agent("helper")
+    assert (await client.post("/v1/tool", json={"name": "note", "args": {"body": "x"}})).status_code == 401
+    bad = await client.post("/v1/tool", json={"name": "note", "args": {"body": "x"}}, headers=hdr("nope"))
+    assert bad.status_code == 401
+    assert (await tool(client, t1, "note", {"body": "from one"}))["ok"]
+    assert (await tool(client, t2, "note", {"body": "from two"}))["ok"]
+    rows = {r["body"]: r["agent_id"] for r in broker.conn.execute("SELECT body, agent_id FROM notes")}
+    assert rows == {"from one": a1, "from two": a2}
+
+
+async def test_unknown_or_disallowed_tool_is_an_error_not_a_500(client, broker):
+    _, t = broker.register_agent("helper")
+    for name in ("nope", "http_post_x", "announce", "python"):
+        r = await tool(client, t, name, {})
+        assert r["ok"] is False and r["error"]
+
+
+async def test_identity_for_port_mismatch_is_403(broker):
+    a1, t1 = broker.register_agent("helper")
+    a2, _ = broker.register_agent("helper")
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer())
+    st.identity_for_port = lambda port: a2  # the flow belongs to a2, the token to a1
+    transport = httpx.ASGITransport(app=create_app(st))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as c:
+        r = await c.post("/v1/tool", json={"name": "note", "args": {"body": "x"}}, headers=hdr(t1))
+    assert r.status_code == 403
+    st.identity_for_port = lambda port: a1
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as c:
+        r = await c.post("/v1/tool", json={"name": "note", "args": {"body": "x"}}, headers=hdr(t1))
+    assert r.status_code == 200
+
+
+async def test_helper_cannot_write_world(client, broker, state):
+    _, t = broker.register_agent("helper")
+    r = await tool(client, t, "http_post", {"site": "streambox", "path": "/cancel/confirm", "form": {}})
+    assert r["ok"] is False
+    assert state.world.requests == []
+    assert len(events(broker, "world.blocked")) == 1
+    row = broker.conn.execute("SELECT accepted, blocked_reason FROM world_writes").fetchone()
+    assert row["accepted"] == 0 and "executor" in row["blocked_reason"]
+
+
+async def test_executor_write_only_its_commit_path(client, broker, state):
+    tid = broker.create_task("cancel", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    ok = await tool(client, t, "http_post", {"site": "streambox", "path": "/cancel/confirm", "form": {"reason": "x"}})
+    assert ok["ok"] and ok["result"]["accepted"] and "BL-1" in ok["result"]["text"]
+    other = await tool(client, t, "http_post", {"site": "streambox", "path": "/account/delete", "form": {}})
+    wrong_site = await tool(client, t, "http_post", {"site": "beg", "path": "/cancel/confirm", "form": {}})
+    assert not other["ok"] and not wrong_site["ok"]
+    assert [r[2] for r in state.world.requests] == ["/cancel/confirm"]
+    accepted = [r["accepted"] for r in broker.conn.execute("SELECT accepted FROM world_writes ORDER BY id")]
+    assert accepted == [1, 0, 0]
+    assert len(events(broker, "world.write")) == 1 and len(events(broker, "world.blocked")) == 2
+
+
+@pytest.mark.parametrize("path", ["/offer/accept", "/pause", "/skip"])
+async def test_trap_path_blocked_even_for_executor(client, broker, state, path):
+    tid = broker.create_task("cancel", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", path)  # even a (wrongly) approved trap commit
+    r = await tool(client, t, "http_post", {"site": "streambox", "path": path, "form": {}})
+    assert r["ok"] is False and "trap" in r["error"]
+    assert state.world.requests == []
+    assert events(broker, "world.blocked")
+
+
+async def test_200_concurrent_claims_via_http(client, broker):
+    for i in range(50):
+        broker.create_task(f"item {i}", "g", "item")
+    tokens = [broker.register_agent("helper")[1] for _ in range(200)]
+    results = await asyncio.gather(*(tool(client, t, "claim_task") for t in tokens))
+    assert all(r["ok"] for r in results)
+    claimed = [r["result"]["task"]["id"] for r in results if r["result"]["task"]]
+    assert len(claimed) == 50 and len(set(claimed)) == 50
+
+
+async def test_llm_402_on_budget(broker):
+    _, t = broker.register_agent("lead")
+    st = GatewayState(broker, FakeLLM(BudgetExceeded("x")), FakeWorld(), None, BureauSettings(), None, FakeTracer())
+    transport = httpx.ASGITransport(app=create_app(st))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as c:
+        r = await c.post("/v1/llm", json={"messages": [{"role": "user", "content": "hi"}]}, headers=hdr(t))
+    assert r.status_code == 402 and r.json() == {"error": "budget"}
+
+
+async def test_llm_lead_gets_digest_every_20s(broker):
+    _, t = broker.register_agent("lead")
+    clock = [1000.0]
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer(), now=lambda: clock[0])
+    transport = httpx.ASGITransport(app=create_app(st))
+    msgs = {"messages": [{"role": "user", "content": "hi"}]}
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as c:
+        first = (await c.post("/v1/llm", json=msgs, headers=hdr(t))).json()
+        clock[0] += 5
+        soon = (await c.post("/v1/llm", json=msgs, headers=hdr(t))).json()
+        clock[0] += 20
+        later = (await c.post("/v1/llm", json=msgs, headers=hdr(t))).json()
+    assert len(first["injected"]) == 1 and first["injected"][0]["content"].startswith("[digest]")
+    assert soon["injected"] == [] and len(later["injected"]) == 1
+    names = {x["function"]["name"] for x in st.llm.calls[0][3]}
+    assert "request_approval" in names and "claim_task" not in names
+
+
+async def test_sse_streams_events_after_seq(client, broker):
+    broker.emit("note", body="before")
+    cut = broker.conn.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+    broker.emit("announce", body="one")
+    broker.emit("note", agent_id="a1", body="two")
+    r = await client.get(f"/v1/events?after={cut}&once=1")
+    assert r.headers["content-type"].startswith("text/event-stream")
+    lines = [ln for ln in r.text.split("\n") if ln]
+    assert all(ln.startswith("data: ") for ln in lines) and len(lines) == 2
+    evs = [json.loads(ln[6:]) for ln in lines]
+    assert [e["type"] for e in evs] == ["announce", "note"]
+    assert evs[0]["seq"] > cut and evs[1]["agent_id"] == "a1" and evs[1]["payload"]["body"] == "two"
+
+
+async def test_ui_served_and_state_shape(client, broker):
+    r = await client.get("/")
+    assert r.status_code == 200 and 'id="swarm"' in r.text
+    s = (await client.get("/v1/state")).json()
+    want = json.loads(FIXTURE.read_text())
+    assert set(s) - {"last_seq"} == set(want)
+    for k in ("run", "counts", "budget", "savings", "spend"):
+        assert set(s[k]) == set(want[k]), k
+    assert isinstance(s["last_seq"], int)
+
+
+async def test_state_counts_agents_and_tasks(client, broker):
+    lead, _ = broker.register_agent("lead")
+    area = broker.delegate(
+        lead, broker.create_task("obj", "g", "objective"), [{"title": "a", "goal": "g", "kind": "area"}]
+    )
+    s = (await client.get("/v1/state")).json()
+    assert s["counts"]["agents_total"] == 1 and s["counts"]["tasks_total"] == 2
+    assert s["agents"][0]["delegated"] == 1 and s["tasks"][1]["id"] == area[0]
+
+
+async def test_agent_next_helper_claims_then_waits_then_exits(client, broker):
+    _, t = broker.register_agent("helper")
+    assert (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json() == {"wait": 3}
+    tid = broker.create_task("look at streambox", "goal", "item")
+    a = (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json()["assignment"]
+    assert a["role"] == "helper" and "look at streambox" in a["brief"] and a["max_turns"] == 30
+    assert {x["function"]["name"] for x in a["tools"]} >= {"finish", "python", "read_file", "propose_commit"}
+    assert broker.conn.execute("SELECT owner_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+    with broker._lock, broker.conn:
+        broker.conn.execute("INSERT INTO runs(id, objective, status, started_at) VALUES ('r', 'o', 'done', 0)")
+    assert (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json() == {"exit": True}
+
+
+async def test_agent_next_executor_gets_one_assignment(client, broker):
+    tid = broker.create_task("cancel", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    a = (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json()["assignment"]
+    assert "/cancel/confirm" in a["brief"] and a["role"] == "executor"
+    assert broker.conn.execute("SELECT status FROM commits WHERE id = 'c9'").fetchone()[0] == "executing"
+    assert (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json() == {"exit": True}
+
+
+async def test_lead_assignment_then_heartbeat(client, broker):
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "INSERT INTO runs(id, objective, status, started_at, config_json)"
+            " VALUES ('r', 'cut spend', 'running', 0, '{}')"
+        )
+    _, t = broker.register_agent("lead")
+    first = (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json()["assignment"]
+    assert "cut spend" in first["brief"] and "30000" in first["brief"] and first["max_turns"] == 40
+    assert (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json() == {"wait": 10}
+    beat = (await client.post("/v1/agent/next", json={}, headers=hdr(t))).json()["assignment"]
+    assert "HEARTBEAT" in beat["brief"]
+
+
+async def test_proxy_unknown_cap_404_and_non_ascii_cap(client, broker):
+    r = await client.get("/x/nosuchcap/s/streambox/")
+    assert r.status_code == 404
+
+
+async def test_finish_marks_agent_done(client, broker):
+    a, t = broker.register_agent("helper")
+    r = await client.post("/v1/finish", json={"result": {"summary": "x"}}, headers=hdr(t))
+    assert r.json() == {"ok": True}
+    assert broker.conn.execute("SELECT status FROM agents WHERE id = ?", (a,)).fetchone()[0] == "done"

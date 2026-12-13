@@ -1,0 +1,468 @@
+"""Gateway-side tools: per-role schemas (OpenAI function format) and `dispatch`.
+
+Local tools (`python`, `read_file`, `finish`) run inside the VM (vm_agent.py) but are listed here so the model
+can call them. Everything else arrives at `/v1/tool` and is executed here, on the host, with the agent's identity
+taken from its bearer token. Failures are returned as `{"ok": False, "error": ...}`, never raised.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any
+
+import httpx
+
+OUT_LIMIT = 6000
+LOCAL_TOOLS = ("python", "read_file", "finish")
+MERCHANT_URL = "https://api.notte.cc/data/brand/retrieve"
+MERCHANT_TIMEOUT_S = 10.0
+
+ROLE_TOOLS: dict[str, tuple[str, ...]] = {
+    "lead": ("read_board", "sql", "announce", "delegate", "depend", "reallocate", "request_approval", "note", "finish"),
+    "helper": (
+        "read_board sql claim_task delegate depend publish reserve propose_commit note http_get inbox_search "
+        "calendar merchant_resolve python read_file finish"
+    ).split(),
+    "executor": (
+        "read_board sql http_get http_post browser_open browser_act browser_observe browser_scrape browser_close "
+        "python read_file report_executed finish"
+    ).split(),
+    "verifier": (
+        "read_board sql http_get inbox_search browser_open browser_scrape browser_observe browser_close "
+        "python read_file verify finish"
+    ).split(),
+}
+ROLE_TOOLS = {k: tuple(v) for k, v in ROLE_TOOLS.items()}
+
+_S = {"type": "string"}
+_I = {"type": "integer"}
+_O = {"type": "object"}
+
+
+def _fn(name: str, desc: str, props: dict | None = None, required: list[str] | None = None) -> dict:
+    params = {"type": "object", "properties": props or {}, "required": required or []}
+    return {"type": "function", "function": {"name": name, "description": desc, "parameters": params}}
+
+
+_SUBTASK = {
+    "type": "object",
+    "properties": {
+        "title": _S,
+        "goal": _S,
+        "kind": {"type": "string", "enum": ["area", "item", "check"]},
+        "contract": {"type": "object", "description": "predicates the verifier checks, see org rules"},
+    },
+    "required": ["title", "goal", "kind"],
+}
+
+SCHEMAS: dict[str, dict] = {
+    t["function"]["name"]: t
+    for t in [
+        _fn("read_board", "Read announcements, recent notes and digests."),
+        _fn("sql", "Read-only SQL (SELECT/WITH, 200 rows max) over the shared state.", {"query": _S}, ["query"]),
+        _fn("announce", "Broadcast a short message to every agent.", {"body": _S}, ["body"]),
+        _fn(
+            "delegate",
+            "Create subtasks under a parent task (default: your own task). Up to 60 per call.",
+            {"parent_id": _S, "subtasks": {"type": "array", "items": _SUBTASK}},
+            ["subtasks"],
+        ),
+        _fn(
+            "depend",
+            "Block a task until another task is verified.",
+            {"task_id": _S, "blocked_by": _S, "reason": _S},
+            ["task_id", "blocked_by"],
+        ),
+        _fn("reallocate", "Move an agent onto a task.", {"agent_id": _S, "task_id": _S}, ["agent_id", "task_id"]),
+        _fn("request_approval", "Ask the principal to approve every awaiting commit in one batch. Call once."),
+        _fn("note", "Leave a short note for the team.", {"body": _S, "task_id": _S}, ["body"]),
+        _fn("claim_task", "Claim the next open task (or a specific one).", {"task_id": _S}),
+        _fn(
+            "publish",
+            "Publish normalized rows with evidence. kind: transactions|subscriptions|bills|merchants|facts.",
+            {"kind": _S, "rows": {"type": "array", "items": _O}, "evidence": _S},
+            ["kind", "rows", "evidence"],
+        ),
+        _fn(
+            "reserve",
+            "Reserve money against the spend cap before proposing a payment.",
+            {"task_id": _S, "payee": _S, "cents": _I},
+            ["payee", "cents"],
+        ),
+        _fn(
+            "propose_commit",
+            "Propose a real-world action. payload: {form, amount_cents, monthly_cents, label}.",
+            {
+                "task_id": _S,
+                "action": {"type": "string", "enum": ["pay", "cancel", "dispute", "other"]},
+                "site": _S,
+                "method": _S,
+                "path": _S,
+                "payload": _O,
+                "reservation_id": _S,
+            },
+            ["action", "site", "method", "path", "payload"],
+        ),
+        _fn("http_get", "GET a page on a world site (logged in).", {"site": _S, "path": _S}, ["site", "path"]),
+        _fn(
+            "http_post",
+            "POST the approved form (executor only; only the approved commit's site and path).",
+            {"site": _S, "path": _S, "form": _O},
+            ["site", "path"],
+        ),
+        _fn("inbox_search", "Search the user's email.", {"query": _S}, ["query"]),
+        _fn("calendar", "Search calendar events.", {"query": _S, "date": _S}),
+        _fn("merchant_resolve", "Resolve a card descriptor to a merchant.", {"descriptor": _S}, ["descriptor"]),
+        _fn("python", "Run Python in your VM workspace (saved pages are in pages/).", {"code": _S}, ["code"]),
+        _fn("read_file", "Read a file from your workspace.", {"path": _S}, ["path"]),
+        _fn("browser_open", "Open a browser on a site page.", {"site": _S, "path": _S}, ["site"]),
+        _fn("browser_act", "Do one thing in the browser, in plain words.", {"instruction": _S}, ["instruction"]),
+        _fn("browser_observe", "List what can be done on the current page."),
+        _fn("browser_scrape", "Read the current page as text."),
+        _fn("browser_close", "Close your browser."),
+        _fn(
+            "report_executed",
+            "Report the outcome of your approved commit, with the confirmation exactly as shown on the page.",
+            {"ok": {"type": "boolean"}, "confirmation": _S, "path": _S, "details": _S},
+            ["ok"],
+        ),
+        _fn(
+            "verify",
+            "Verify a commit against its contract; the broker re-fetches the evidence itself.",
+            {"commit_id": _S, "evidence": _O},
+            ["commit_id"],
+        ),
+        _fn("finish", "Finish this assignment with a factual result.", {"result": _S}),
+    ]
+}
+
+
+def schemas(role: str) -> list[dict]:
+    return [SCHEMAS[n] for n in ROLE_TOOLS.get(role, ()) if n in SCHEMAS]
+
+
+def clip(value: Any, limit: int = OUT_LIMIT) -> Any:
+    if isinstance(value, str):
+        return value if len(value) <= limit else value[:limit] + "\n...[truncated]"
+    return value
+
+
+def args_summary(name: str, args: dict) -> str:
+    """Tool name plus argument keys with short values: never headers, cookies, tokens or form secrets."""
+    parts = []
+    for k, v in args.items():
+        if k in ("form", "payload", "evidence", "rows", "subtasks"):
+            parts.append(f"{k}=<{type(v).__name__}>")
+        else:
+            parts.append(f"{k}={str(v)[:80]}")
+    return f"{name}({', '.join(parts)})"[:300]
+
+
+def _row_dict(row: Any) -> dict | None:
+    return None if row is None else dict(row)
+
+
+# ---------------------------------------------------------------------------------- world tools
+
+
+def _msg_ids(html: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(r'href="/m/([^"/?#]+)"', html)))
+
+
+async def _page(state: Any, site: str, path: str) -> Any:
+    async with state.world_lock:  # the in-process world shares one sqlite store: one request at a time
+        cookies = await state.world.login(site)
+        return await state.world.request(site, "GET", path, cookies=cookies)
+
+
+async def _mail_corpus(state: Any) -> dict[str, str]:
+    """Every message's text, fetched once per run and cached on the state."""
+    async with state.mail_lock:
+        if state.mail_cache is None:
+            from personalagents.bureau.world.serve import html_to_text
+
+            ids: list[str] = []
+            for box in ("personal", "company"):
+                r = await _page(state, "baymail", f"/?box={box}")
+                ids += [i for i in _msg_ids(r.text) if i not in ids]
+            cache: dict[str, str] = {}
+            for i in ids:
+                r = await _page(state, "baymail", f"/m/{i}")
+                cache[i] = html_to_text(r.text)
+            state.mail_cache = cache
+        return state.mail_cache
+
+
+def _terms(query: str) -> list[str]:
+    return [t for t in re.split(r"\W+", query.lower()) if len(t) > 1]
+
+
+async def inbox_search(state: Any, query: str) -> dict:
+    corpus = await _mail_corpus(state)
+    terms = _terms(query)
+    hits = []
+    for mid, text in corpus.items():
+        low = text.lower()
+        if terms and all(t in low for t in terms):
+            hits.append({"id": mid, "text": text[:700]})
+    return {"count": len(hits), "messages": hits[:12]}
+
+
+async def calendar(state: Any, query: str = "", date: str = "") -> dict:
+    from personalagents.bureau.world.serve import html_to_text
+
+    r = await _page(state, "baycal", f"/?date={date}" if date else "/")
+    lines = [ln for ln in html_to_text(r.text).splitlines() if ln.strip()]
+    terms = _terms(query)
+    if terms:
+        lines = [ln for ln in lines if any(t in ln.lower() for t in terms)]
+    return {"count": len(lines), "events": lines[:60]}
+
+
+async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
+    b = state.broker
+    row = b.conn.execute("SELECT * FROM merchants WHERE descriptor = ?", (descriptor,)).fetchone()
+    if row is not None:
+        return {"found": bool(row["known_vendor"]), "name": row["name"], "domain": row["domain"], "cached": True}
+    key = getattr(state.settings, "notte_api_key", None)
+    if not key:
+        return {"found": False, "unknown": True}
+    body = {"type": "by_transaction", "transaction_info": descriptor, "country_gl": "us", "high_confidence_only": False}
+    try:
+        async with httpx.AsyncClient(timeout=MERCHANT_TIMEOUT_S) as c:
+            r = await c.post(MERCHANT_URL, headers={"Authorization": f"Bearer {key}"}, json=body)
+    except Exception:  # noqa: BLE001 - network trouble means "unknown"
+        return {"found": False, "unknown": True}
+    if r.status_code == 400:
+        found: dict | None = None
+    elif r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            return {"found": False, "unknown": True}
+        brand = data.get("brand") if isinstance(data.get("brand"), dict) else data
+        name = brand.get("name") or brand.get("brand_name")
+        found = {"name": name, "domain": brand.get("domain") or brand.get("website")} if name else None
+    else:
+        return {"found": False, "unknown": True}
+    out = {"descriptor": descriptor, "name": (found or {}).get("name"), "domain": (found or {}).get("domain")}
+    await asyncio.to_thread(
+        b.publish,
+        agent_id,
+        "merchants",
+        [{**out, "confidence": None, "known_vendor": int(found is not None)}],
+        "notte merchant resolution",
+    )
+    return {"found": found is not None, "name": out["name"], "domain": out["domain"]}
+
+
+# ---------------------------------------------------------------------------------- verify context
+
+
+class VerifyContext:
+    """ContractContext for the broker's `verify`. It runs in a worker thread while holding the broker lock, so the
+    pages and emails the contract needs are fetched BEFORE it starts (`prefetch`); the rest is plain SQL."""
+
+    def __init__(self, state: Any, commit: dict):
+        self.state, self.commit = state, commit
+        self.pages: dict[tuple[str, str], str] = {}
+        self.mail: dict[str, list[str]] = {}
+
+    async def prefetch(self, contract: Any) -> None:
+        from personalagents.bureau.contracts import predicates_of
+        from personalagents.bureau.world.serve import html_to_text
+
+        for p in predicates_of(contract):
+            if p.get("type") == "page_matches":
+                r = await _page(self.state, p["site"], p["path"])
+                self.pages[(p["site"], p["path"])] = html_to_text(r.text) if r.status == 200 else ""
+            elif p.get("type") == "email_matches":
+                corpus = await _mail_corpus(self.state)
+                terms = _terms(p["query"])
+                self.mail[p["query"]] = [t for t in corpus.values() if terms and all(x in t.lower() for x in terms)]
+
+    def fetch(self, site: str, path: str) -> str:
+        return self.pages.get((site, path), "")
+
+    def emails(self, query: str) -> list[str]:
+        return self.mail.get(query, [])
+
+    def sql(self, query: str) -> list[dict]:
+        from personalagents.bureau.db import readonly_rows
+
+        return readonly_rows(self.state.broker.conn, query)
+
+    def write_count(self, site: str, path_regex: str) -> int:
+        rows = self.state.broker.conn.execute(
+            "SELECT path FROM world_writes WHERE site = ? AND accepted = 1", (site,)
+        ).fetchall()
+        return sum(1 for r in rows if re.search(path_regex, r["path"]))
+
+    def reservation_cents(self) -> int | None:
+        rid = self.commit.get("reservation_id")
+        if not rid:
+            return None
+        r = self.state.broker.conn.execute("SELECT cents FROM reservations WHERE id = ?", (rid,)).fetchone()
+        return None if r is None else int(r["cents"])
+
+
+# ---------------------------------------------------------------------------------- dispatch
+
+
+def _need(args: dict, *keys: str) -> None:
+    for k in keys:
+        if args.get(k) in (None, ""):
+            raise ValueError(f"missing argument '{k}'")
+
+
+async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
+    """Run one tool for one agent. Always returns {"ok", "result", "error"}."""
+    role, aid = agent_row["role"], agent_row["id"]
+    if not isinstance(args, dict):
+        args = {}
+    if name == "http_post" and role != "executor":
+        # not in this role's toolbox, but still routed so the blocked write is logged (world.blocked)
+        res = await state.world_write(agent_row, str(args.get("site", "")), "POST", str(args.get("path", "")), {})
+        out = {"ok": False, "result": res, "error": str(res.get("error"))}
+    elif name not in SCHEMAS or name not in ROLE_TOOLS.get(role, ()):
+        out = {"ok": False, "result": None, "error": f"tool '{name}' is not available to a {role}"}
+    elif name in LOCAL_TOOLS:
+        out = {"ok": False, "result": None, "error": f"'{name}' runs inside your VM, not through the gateway"}
+    else:
+        try:
+            result = await _run(state, agent_row, name, args)
+            out = {"ok": True, "result": result, "error": None}
+            if isinstance(result, dict) and result.get("ok") is False and "error" in result:
+                out = {"ok": False, "result": result, "error": str(result["error"])}
+        except Exception as e:  # noqa: BLE001 - the model gets the error, the gateway stays up
+            out = {"ok": False, "result": None, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+    state.tracer.tool(aid, name, args_summary(name, args), out["ok"])
+    return out
+
+
+async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
+    b, aid = state.broker, agent["id"]
+    th = asyncio.to_thread
+    if name == "read_board":
+        return await th(b.board)
+    if name == "sql":
+        from personalagents.bureau.db import readonly_rows
+
+        _need(args, "query")
+        s = state.settings
+        rows = await th(readonly_rows, b.conn, args["query"], (), s.sql_max_rows, s.sql_timeout_s)
+        return {"rows": rows, "count": len(rows)}
+    if name == "announce":
+        _need(args, "body")
+        await th(b.note, aid, args["body"], kind="announce", task_id=agent["task_id"])
+        return {"ok": True}
+    if name == "note":
+        _need(args, "body")
+        await th(b.note, aid, args["body"], kind="note", task_id=args.get("task_id") or agent["task_id"])
+        return {"ok": True}
+    if name == "delegate":
+        parent = args.get("parent_id") or agent["task_id"]
+        subs = args.get("subtasks")
+        if not isinstance(subs, list) or not subs:
+            raise ValueError("subtasks must be a non-empty list")
+        ids = await th(b.delegate, aid, parent, subs)
+        return {"task_ids": ids}
+    if name == "depend":
+        _need(args, "task_id", "blocked_by")
+        await th(b.depend, args["task_id"], args["blocked_by"], args.get("reason", ""))
+        return {"ok": True}
+    if name == "reallocate":
+        _need(args, "agent_id", "task_id")
+        await th(b.reallocate, aid, args["agent_id"], args["task_id"])
+        return {"ok": True}
+    if name == "request_approval":
+        started = state.start_approval()
+        return {"requested": started}
+    if name == "claim_task":
+        row = await th(b.claim, aid, args.get("task_id"))
+        return {"task": _row_dict(row)}
+    if name == "publish":
+        _need(args, "kind", "rows")
+        n = await th(b.publish, aid, args["kind"], args["rows"], str(args.get("evidence", "")))
+        return {"published": n}
+    if name == "reserve":
+        _need(args, "payee", "cents")
+        rid = await th(b.reserve, aid, args.get("task_id") or agent["task_id"], args["payee"], int(args["cents"]))
+        return {"reservation_id": rid}
+    if name == "propose_commit":
+        from personalagents.bureau.commit_checks import FactView
+
+        _need(args, "action", "site", "method", "path")
+        cid = await th(
+            b.propose_commit,
+            aid,
+            args.get("task_id") or agent["task_id"],
+            args["action"],
+            args["site"],
+            args["method"],
+            args["path"],
+            args.get("payload") or {},
+            args.get("reservation_id"),
+            FactView(b.conn),
+        )
+        row = b.conn.execute("SELECT status, checks_json FROM commits WHERE id = ?", (cid,)).fetchone()
+        return {"commit_id": cid, "status": row["status"], "checks": json.loads(row["checks_json"] or "[]")}
+    if name == "http_get":
+        _need(args, "site", "path")
+        from personalagents.bureau.world.serve import html_to_text
+
+        r = await _page(state, args["site"], args["path"])
+        return {"status": r.status, "raw": r.text, "text": html_to_text(r.text)}
+    if name == "http_post":
+        _need(args, "site", "path")
+        return await state.world_write(agent, args["site"], "POST", args["path"], args.get("form") or {})
+    if name == "inbox_search":
+        _need(args, "query")
+        return await inbox_search(state, args["query"])
+    if name == "calendar":
+        return await calendar(state, args.get("query", ""), args.get("date", ""))
+    if name == "merchant_resolve":
+        _need(args, "descriptor")
+        return await merchant_resolve(state, aid, args["descriptor"])
+    if name.startswith("browser_"):
+        return await _browser(state, aid, name, args)
+    if name == "report_executed":
+        cid = agent["commit_id"]
+        if not cid:
+            raise ValueError("you have no commit assigned")
+        result = {k: args.get(k) for k in ("confirmation", "path", "details")}
+        await th(b.record_executed, cid, bool(args.get("ok")), result)
+        return {"ok": True}
+    if name == "verify":
+        _need(args, "commit_id")
+        commit = _row_dict(b.conn.execute("SELECT * FROM commits WHERE id = ?", (args["commit_id"],)).fetchone())
+        if commit is None:
+            raise ValueError("unknown commit")
+        task = b.conn.execute("SELECT contract_json FROM tasks WHERE id = ?", (commit["task_id"],)).fetchone()
+        ctx = VerifyContext(state, commit)
+        if task is not None and task["contract_json"]:
+            await ctx.prefetch(json.loads(task["contract_json"]))
+        res = await th(b.verify, aid, args["commit_id"], args.get("evidence") or {}, ctx)
+        state.tracer.decision(aid, "verify", args["commit_id"], "ok" if res.ok else "failed")
+        return {"verified": bool(res.ok), "details": res.details}
+    raise ValueError(f"unhandled tool {name}")
+
+
+async def _browser(state: Any, aid: str, name: str, args: dict) -> Any:
+    pool = state.browser
+    if pool is None:
+        raise RuntimeError("browsers are not enabled for this run")
+    if name == "browser_open":
+        _need(args, "site")
+        return await pool.open(aid, args["site"], args.get("path") or "/")
+    if name == "browser_act":
+        _need(args, "instruction")
+        return await pool.act(aid, args["instruction"])
+    if name == "browser_observe":
+        return {"observation": await pool.observe(aid)}
+    if name == "browser_scrape":
+        return {"text": await pool.scrape(aid)}
+    await pool.close(aid)
+    return {"ok": True}
