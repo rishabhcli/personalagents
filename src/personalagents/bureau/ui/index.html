@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bureau Mission Control</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--line:#26304a;--fg:#f2f5fa;--dim:#8f9bb5;--blue:#4da3ff;--green:#3ddc84;--teal:#2fd4c0;--amber:#ffb020;--red:#ff5c5c;--gray:#5b6680;--violet:#b38cff}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:16px/1.3 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+#app{display:grid;height:100vh;grid-template-rows:auto auto minmax(0,1fr) clamp(120px,20vh,210px) clamp(130px,22vh,230px);gap:6px;padding:8px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.panel>h2{margin:0;padding:5px 10px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;flex:none}
+.panel>.body{flex:1;min-height:0;position:relative;overflow:auto}
+#head{display:flex;align-items:baseline;gap:16px;padding:2px 6px}
+#head .brand{font-weight:800;letter-spacing:.14em;color:var(--blue);font-size:22px}
+#objective{flex:1;font-size:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#runstatus{font-size:14px;font-weight:700;padding:2px 10px;border-radius:99px;border:1px solid var(--line)}
+#clock{font:700 34px ui-monospace,Menlo,monospace}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.stat{padding:6px 12px}
+.stat .lbl{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+.stat .num{font:800 clamp(30px,5vh,52px)/1.05 ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.stat .sub{font-size:14px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat .sub b{color:var(--fg)}
+.bar{position:relative;height:12px;background:#1b2335;border-radius:6px;margin:4px 0 2px;overflow:hidden}
+.bar i{position:absolute;left:0;top:0;bottom:0;display:block}
+.bar u{position:absolute;top:-2px;bottom:-2px;width:3px;background:#fff;text-decoration:none}
+#main{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:6px;min-height:0}
+canvas{display:block;width:100%;height:100%}
+#browsers{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px;padding:6px;height:100%}
+.bro{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:6px;overflow:hidden;min-width:0;background:#000}
+.bro span{font-size:13px;padding:2px 8px;background:#1b2335;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bro iframe{flex:1;border:0;width:100%;min-height:0;background:#fff}
+.empty{color:var(--dim);padding:14px;font-size:15px}
+#bottom{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:6px;min-height:0}
+#commitwrap{display:grid;grid-template-rows:minmax(0,1fr);grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);min-height:0;flex:1}
+.row{display:flex;gap:8px;align-items:center;padding:3px 10px;border-bottom:1px solid #1a2132;font-size:15px}
+.row .t{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .amt{font-family:ui-monospace,Menlo,monospace;color:var(--dim)}
+.tag{font-size:12px;font-weight:700;padding:1px 8px;border-radius:99px;color:#001}
+.conf{font:700 15px ui-monospace,Menlo,monospace;color:var(--green)}
+#apr{padding:8px 12px;border-left:1px solid var(--line);display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden}
+#apr-title{font-weight:700;font-size:16px}
+#apr-lines{font-size:14px;color:var(--dim);flex:1 1 0;min-height:0;overflow:auto}
+#apr form,#apr-msg,#apr-title{flex:none}
+#apr-lines div{padding:1px 0}
+#apr form{display:flex;gap:6px}
+#code{flex:1;min-width:0;font:700 26px ui-monospace,Menlo,monospace;letter-spacing:.2em;text-align:center;background:#0b0e14;color:var(--fg);border:2px solid var(--amber);border-radius:6px;padding:2px 6px}
+#approve{font:800 18px inherit;background:var(--green);color:#001;border:0;border-radius:6px;padding:0 16px;cursor:pointer}
+#approve:disabled{background:var(--gray);cursor:default}
+#apr-msg{font-size:14px;min-height:18px}
+button.mini{background:#1b2335;color:var(--fg);border:1px solid var(--line);border-radius:5px;font-size:12px;padding:1px 8px;cursor:pointer}
+#treelist{font:13px/1.45 ui-monospace,Menlo,monospace;padding:6px 10px;white-space:pre;display:none}
+.lg{display:flex;gap:10px;font-size:12px;color:var(--dim);text-transform:none;letter-spacing:0}
+.lg i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:3px}
+#conn{position:fixed;right:8px;bottom:4px;font-size:11px;color:var(--dim)}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="head">
+    <span class="brand">BUREAU</span>
+    <span id="objective">connecting…</span>
+    <span id="runstatus">–</span>
+    <span id="clock">00:00</span>
+  </div>
+  <div id="stats">
+    <div class="panel stat"><div class="lbl">agents alive / total</div><div class="num" id="s-agents">0</div><div class="sub" id="s-agents-sub"></div></div>
+    <div class="panel stat"><div class="lbl">tasks</div><div class="num" id="s-tasks">0</div><div class="sub" id="s-tasks-sub"></div></div>
+    <div class="panel stat"><div class="lbl">budget spent / cap</div><div class="num" id="s-budget">$0</div>
+      <div class="bar"><i id="b-spent" style="background:var(--blue)"></i><i id="b-res" style="background:var(--amber)"></i></div>
+      <div class="sub" id="s-budget-sub"></div></div>
+    <div class="panel stat"><div class="lbl">savings vs target</div><div class="num" id="s-save">0%</div>
+      <div class="bar"><i id="sv-bar" style="background:var(--green)"></i><u id="sv-tgt"></u></div>
+      <div class="sub" id="s-save-sub"></div></div>
+  </div>
+  <div id="main">
+    <div class="panel"><h2><span>swarm · 1 dot = 1 agent in its own VM</span>
+      <span class="lg"><span>◆ lead</span><span>★ captain</span><span><i style="background:var(--blue)"></i>working</span><span><i style="background:var(--gray)"></i>idle</span><span><i style="background:var(--amber)"></i>blocked</span><span><i style="background:var(--green)"></i>done</span><span><i style="background:var(--red)"></i>failed</span></span></h2>
+      <div class="body" id="swarm"><canvas id="swarmcv"></canvas></div></div>
+    <div class="panel"><h2><span>task tree · <span id="tree-n">0</span> tasks</span>
+      <span><span class="lg" style="display:inline-flex"><span><i style="background:var(--gray)"></i>open</span><span><i style="background:var(--blue)"></i>claimed</span><span><i style="background:var(--teal)"></i>done</span><span><i style="background:var(--green)"></i>verified</span></span> <button class="mini" id="treemode">list</button></span></h2>
+      <div class="body" id="treebody"><canvas id="treecv"></canvas><div id="treelist"></div></div></div>
+  </div>
+  <div class="panel"><h2><span>live browsers · Notte live viewer</span><span id="bro-n"></span></h2>
+    <div class="body"><div id="browsers"></div></div></div>
+  <div id="bottom">
+    <div class="panel"><h2><span>commits</span><span id="commit-n"></span></h2>
+      <div id="commitwrap">
+        <div class="body" id="commits"></div>
+        <div id="apr"><div id="apr-title">no approval requested</div><div id="apr-lines"></div>
+          <form id="aprform"><input id="code" autocomplete="off" inputmode="numeric" placeholder="code" aria-label="approval code"><button id="approve" type="submit" disabled>APPROVE</button></form>
+          <div id="apr-msg"></div></div>
+      </div></div>
+    <div class="panel"><h2><span>landed · verified confirmations</span><span id="landed-n"></span></h2><div class="body" id="landed"></div></div>
+  </div>
+</div>
+<div id="conn"></div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const DEMO=new URLSearchParams(location.search).has("demo");
+let S=null,fetchedAt=0,lastSeq=0,treeList=false,aprBatch=null;
+
+/* ---------- formatting ---------- */
+const usd=c=>"$"+(c/100).toLocaleString("en-US",{minimumFractionDigits:c%100?2:0,maximumFractionDigits:2});
+const usd2=v=>"$"+(+v).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+const n0=v=>(+v).toLocaleString("en-US");
+const clock=s=>{s=Math.max(0,Math.floor(s));const m=Math.floor(s/60);return String(m).padStart(2,"0")+":"+String(s%60).padStart(2,"0")};
+const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* ---------- status colors ---------- */
+const C={blue:"#4da3ff",green:"#3ddc84",teal:"#2fd4c0",amber:"#ffb020",red:"#ff5c5c",gray:"#5b6680",violet:"#b38cff"};
+function colorOf(st){
+  st=String(st||"").toLowerCase();
+  if(/fail|error|reject|expire|stopped/.test(st))return C.red;
+  if(/block|wait.*(user|appro)|checks_failed/.test(st))return C.amber;
+  if(/verif|landed/.test(st))return C.green;
+  if(/done|finish|exec|approved|complete|exit/.test(st))return C.teal;
+  if(/run|work|claim|active|exec|busy|propos/.test(st))return C.blue;
+  return C.gray;
+}
+const agentColor=st=>{const s=String(st||"").toLowerCase();return /^done|finish|exit|complete/.test(s)?C.green:colorOf(st)};
+
+/* ---------- canvas helpers ---------- */
+function setup(cv){const r=cv.parentElement.getBoundingClientRect(),d=window.devicePixelRatio||1,w=Math.max(10,r.width),h=Math.max(10,r.height);
+  if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){cv.width=Math.round(w*d);cv.height=Math.round(h*d)}
+  const g=cv.getContext("2d");g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);return{g,w,h}}
+
+/* ---------- swarm ---------- */
+function drawSwarm(){
+  const{g,w,h}=setup($("swarmcv"));const ags=S.agents||[];
+  const title={};(S.tasks||[]).forEach(t=>{if(t.depth===1)title[t.id]=t.title});
+  const groups=new Map();groups.set("",[]);
+  ags.forEach(a=>{const k=a.area||"";if(!groups.has(k))groups.set(k,[]);groups.get(k).push(a)});
+  const gl=[...groups.entries()].filter(e=>e[1].length);
+  gl.forEach(e=>e[1].sort((x,y)=>(x.role==="lead"?-1:0)-(y.role==="lead"?-1:0)));
+  const pad=10,head=20;let size=18,per,need;
+  for(;size>=3;size--){const step=size+3;per=Math.max(1,Math.floor((w-2*pad)/step));
+    need=pad*2+gl.reduce((s,e)=>s+head+Math.ceil(e[1].length/per)*step+6,0);if(need<=h)break}
+  const step=size+3;let y=pad;g.textBaseline="middle";
+  for(const[k,list]of gl){
+    g.fillStyle="#cdd6ea";g.font="600 14px system-ui,sans-serif";g.textAlign="left";
+    g.fillText((k?(title[k]||k):"lead")+"  ·  "+list.length,pad,y+head/2);y+=head;
+    list.forEach((a,i)=>{const x=pad+(i%per)*step+size/2,yy=y+Math.floor(i/per)*step+size/2,col=agentColor(a.status);
+      g.fillStyle=col;
+      if(a.role==="lead"){g.font=`${size+8}px system-ui`;g.textAlign="center";g.fillText("◆",x,yy)}
+      else if((a.delegated||0)>=3){g.font=`${size+6}px system-ui`;g.textAlign="center";g.fillText("★",x,yy)}
+      else{g.beginPath();g.arc(x,yy,size/2,0,6.2832);g.fill();
+        if(a.role==="executor"){g.strokeStyle="#fff";g.lineWidth=1.2;g.stroke()}}});
+    y+=Math.ceil(list.length/per)*step+6}
+}
+
+/* ---------- task tree ---------- */
+function buildTree(){
+  const tasks=S.tasks||[],kids={},by={};let root=null;
+  tasks.forEach(t=>{by[t.id]=t;(kids[t.parent_id||""]=kids[t.parent_id||""]||[]).push(t)});
+  root=(kids[""]||[])[0]||null;return{kids,by,root};
+}
+function drawTree(){
+  const cv=$("treecv"),{g,w,h}=setup(cv),{kids,root}=buildTree();if(!root)return;
+  const leaves={};(function cnt(t){const k=kids[t.id]||[];return leaves[t.id]=k.length?k.reduce((s,c)=>s+cnt(c),0):1})(root);
+  const pos={};let maxD=1;
+  (function lay(t,a0,a1){maxD=Math.max(maxD,t.depth);pos[t.id]={a:(a0+a1)/2};let a=a0;
+    for(const c of kids[t.id]||[]){const sp=(a1-a0)*leaves[c.id]/leaves[t.id];lay(c,a,a+sp);a+=sp}})(root,0,6.2832);
+  const cx=w/2,cy=h/2,R=Math.min(w,h)/2-10,step=R/Math.max(maxD,1);
+  const P=t=>{const r=t.depth*step,a=pos[t.id].a;return[cx+r*Math.cos(a),cy+r*Math.sin(a)]};
+  g.lineWidth=1;g.strokeStyle="#2a3550";g.beginPath();
+  for(const t of S.tasks){if(!t.parent_id||!pos[t.id]||!pos[t.parent_id])continue;
+    const[x,y]=P(t),[px,py]=P({id:t.parent_id,depth:t.depth-1});g.moveTo(px,py);g.lineTo(x,y)}
+  g.stroke();
+  for(const t of S.tasks){if(!pos[t.id])continue;const[x,y]=P(t);g.fillStyle=colorOf(t.status);
+    g.beginPath();g.arc(x,y,t.depth<=1?7:t.depth===2?4:2.6,0,6.2832);g.fill()}
+  g.fillStyle="#fff";g.font="700 13px system-ui";g.textAlign="center";g.textBaseline="middle";
+  for(const t of S.tasks)if(t.depth===1&&pos[t.id]){const[x,y]=P(t);g.fillText(t.title.slice(0,14),x,y-12)}
+}
+function drawTreeList(){
+  const{kids,root}=buildTree();if(!root){$("treelist").textContent="";return}
+  const out=[];(function walk(t,pre){if(out.length>300)return;
+    const k=kids[t.id]||[];out.push(`<span style="color:${colorOf(t.status)}">●</span> ${pre}${esc(t.title)}${k.length&&t.depth>=3?"  (+"+k.length+")":""}`);
+    if(t.depth<3)k.forEach(c=>walk(c,pre+"   "))})(root,"");
+  $("treelist").innerHTML=out.join("\n");
+}
+
+/* ---------- panels ---------- */
+function renderStats(){
+  const c=S.counts||{},b=S.budget||{},sv=S.savings||{},sp=S.spend||{},ts=c.tasks_by_status||{};
+  $("objective").textContent=(S.run&&S.run.objective)||"";
+  const rs=$("runstatus"),st=(S.run&&S.run.status)||"–";rs.textContent=st.toUpperCase();rs.style.color=colorOf(st==="running"?"running":st==="done"?"verified":"failed");
+  $("s-agents").textContent=n0(c.agents_alive||0)+" / "+n0(c.agents_total||0);
+  $("s-agents-sub").innerHTML=`microVMs <b>${n0(c.vms||0)}</b> · OpenAI <b>${usd2(sp.openai_usd||0)}</b> (credit ${usd2(sp.openai_credit_left_usd||0)}) · Bedrock <b>${usd2(sp.bedrock_usd||0)}</b>`;
+  $("s-tasks").textContent=n0(c.tasks_total||0);
+  $("s-tasks-sub").innerHTML=`depth <b>${c.depth_max||0}</b> · ${ts.verified||0} verified · ${ts.failed||0} failed`;
+  const cap=b.cap_cents||1;
+  $("s-budget").textContent=usd(b.spent_cents||0)+" / "+usd(b.cap_cents||0);
+  $("b-spent").style.width=Math.min(100,100*(b.spent_cents||0)/cap)+"%";
+  $("b-res").style.left=Math.min(100,100*(b.spent_cents||0)/cap)+"%";$("b-res").style.width=Math.min(100,100*(b.reserved_cents||0)/cap)+"%";
+  $("s-budget-sub").innerHTML=`<b>${usd(b.reserved_cents||0)}</b> reserved · ${usd(b.remaining_cents||0)} left`;
+  const tgt=sv.target_pct||30,pct=sv.pct||0;
+  $("s-save").textContent=pct.toFixed(0)+"%";$("s-save").style.color=pct>=tgt?C.green:C.fg;
+  $("sv-bar").style.width=Math.min(100,pct)+"%";$("sv-tgt").style.left=Math.min(99,tgt)+"%";
+  $("s-save-sub").innerHTML=`<b>${usd(sv.monthly_cents||0)}/mo</b> saved of ${usd(sv.baseline_monthly_cents||0)} · target ${tgt}%`;
+  $("tree-n").textContent=n0(c.tasks_total||(S.tasks||[]).length);
+}
+function renderBrowsers(){
+  const bs=(S.browsers||[]).slice(0,6),box=$("browsers"),key=bs.map(b=>b.viewer_url).join("|");
+  $("bro-n").textContent=bs.length+" live";
+  if(box.dataset.key===key)return;box.dataset.key=key;box.innerHTML="";
+  if(!bs.length){box.innerHTML='<div class="empty">no executors with a browser yet</div>';return}
+  bs.forEach(b=>{const d=document.createElement("div");d.className="bro";const s=document.createElement("span");s.textContent=b.label||b.agent_id;
+    const f=document.createElement("iframe");f.src=b.viewer_url;f.setAttribute("sandbox","allow-scripts allow-same-origin");f.setAttribute("loading","lazy");d.append(s,f);box.append(d)});
+}
+function renderCommits(){
+  const cs=S.commits||[];$("commit-n").textContent=cs.length+" actions";
+  const money=c=>c.monthly_cents?usd(c.monthly_cents)+"/mo":c.amount_cents?usd(c.amount_cents):"";
+  $("commits").innerHTML=cs.map(c=>`<div class="row"><span class="tag" style="background:${colorOf(c.status)}">${esc(c.status)}</span><span class="t">${esc(c.action)} ${esc(c.label)}</span><span class="amt">${money(c)}</span></div>`).join("")||'<div class="empty">no commits yet</div>';
+  const a=S.approval,btn=$("approve");
+  if(!a){$("apr-title").textContent="no approval requested";$("apr-lines").innerHTML="";btn.disabled=true;return}
+  const pend=a.status==="pending";
+  $("apr-title").innerHTML=`approval ${esc(a.id)} · ${(a.lines||[]).length} actions · <span style="color:${colorOf(pend?"blocked":a.status==="approved"?"verified":"failed")}">${esc(a.status)}</span>`;
+  $("apr-lines").innerHTML=(a.lines||[]).map(l=>`<div>${esc(l)}</div>`).join("");
+  if(aprBatch!==a.id){aprBatch=a.id;const m=String(a.code||"").match(/\d{3,}/);$("code").value=m?m[0]:"";$("apr-msg").textContent=""}
+  btn.disabled=!pend;
+}
+function renderLanded(){
+  const l=S.landed||[];$("landed-n").textContent=l.length;
+  $("landed").innerHTML=l.slice().reverse().map(x=>`<div class="row"><span class="conf">${esc(x.confirmation)}</span><span class="t">${esc(x.label)}</span><span style="color:var(--green)">✓ ${esc(x.verifier_id)}</span></div>`).join("")||'<div class="empty">nothing landed yet</div>';
+}
+function render(){
+  if(!S)return;
+  renderStats();drawSwarm();
+  if(treeList){$("treelist").style.display="block";$("treecv").style.display="none";drawTreeList()}
+  else{$("treelist").style.display="none";$("treecv").style.display="block";drawTree()}
+  renderBrowsers();renderCommits();renderLanded();
+}
+let rendering=0,lastRender=0;
+function scheduleRender(){if(rendering)return;rendering=setTimeout(()=>{rendering=0;lastRender=performance.now();render()},Math.max(0,300-(performance.now()-lastRender)))}
+function setState(s){S=s;fetchedAt=Date.now();scheduleRender()}
+setInterval(()=>{if(S&&S.run)$("clock").textContent=clock((S.run.elapsed_s||0)+(S.run.status==="running"?(Date.now()-fetchedAt)/1000:0))},250);
+$("treemode").onclick=()=>{treeList=!treeList;$("treemode").textContent=treeList?"radial":"list";scheduleRender()};
+addEventListener("resize",scheduleRender);
+
+/* ---------- approval ---------- */
+$("aprform").onsubmit=async e=>{e.preventDefault();if(!S||!S.approval)return;const msg=$("apr-msg");
+  const code=$("code").value.replace(/^\s*yes\s+/i,"").trim();msg.textContent="sending…";msg.style.color="";
+  if(DEMO){msg.textContent="demo: approved";msg.style.color=C.green;demoApproved=true;return}
+  try{const r=await fetch("/v1/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({batch_id:S.approval.id,code})});
+    const j=await r.json().catch(()=>({}));msg.textContent=r.ok&&j.ok!==false?"approved, resuming…":"rejected: "+(j.error||r.status);msg.style.color=r.ok&&j.ok!==false?C.green:C.red;load()}
+  catch(err){msg.textContent="error: "+err;msg.style.color=C.red}};
+
+/* ---------- live data ---------- */
+let loading=false,again=false;
+async function load(){if(loading){again=true;return}loading=true;
+  try{const r=await fetch("/v1/state");setState(await r.json());$("conn").textContent=""}catch(e){$("conn").textContent="state fetch failed"}
+  loading=false;if(again){again=false;setTimeout(load,500)}}
+let loadT=0;const kick=()=>{if(!loadT)loadT=setTimeout(()=>{loadT=0;load()},400)};
+function connect(){const es=new EventSource("/v1/events?after="+lastSeq);
+  es.onmessage=m=>{try{lastSeq=Math.max(lastSeq,JSON.parse(m.data).seq||0)}catch(e){}kick()};
+  es.onerror=()=>{es.close();$("conn").textContent="events reconnecting…";setTimeout(connect,1500)}}
+
+/* ---------- demo mode: synthetic state, no gateway ---------- */
+let demoApproved=false;
+function demoState(tick){
+  let seed=11;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+  const grow=Math.min(1,tick/70),names=["Subscriptions","Charges","Bills"],tasks=[],agents=[];
+  const T=(p,d,title,kind,status)=>{const t={id:"t"+(tasks.length+1),parent_id:p,depth:d,title,kind,status,owner_id:null};tasks.push(t);return t};
+  const root=T(null,0,"Cut recurring spend 30%","objective","claimed");
+  const ar=names.map(n=>T(root.id,1,n,"area","claimed")),nT=Math.floor(900*grow),stP=["open","claimed","done","verified","failed","blocked"];
+  const pool=[];
+  for(let i=0;i<nT;i++){const p=i<12?ar[i%3]:pool[Math.floor(rnd()*pool.length)],d=Math.min(p.depth+1,6);
+    const age=rnd()*70,s=age<tick*.5?(rnd()<.5?"verified":"done"):age<tick?"claimed":"open";
+    const t=T(p.id,d,"task "+(i+1),d>3?"check":"item",rnd()<.02?"failed":s);pool.push(t)}
+  const nA=Math.floor(320*Math.min(1,tick/50))+1;
+  const areaOf=t=>{while(t.depth>1)t=tasks.find(x=>x.id===t.parent_id);return t.id};
+  agents.push({id:"a1",role:"lead",status:"running",task_id:root.id,vm:"bureau-a1",parent_id:null,area:null,delegated:3});
+  for(let i=2;i<=nA;i++){const t=pool.length?pool[Math.floor(rnd()*pool.length)]:ar[0],r=rnd(),role=r<.6?"helper":r<.85?"executor":"verifier";
+    agents.push({id:"a"+i,role,status:["running","running","running","idle","done","blocked"][Math.floor(rnd()*6)],task_id:t.id,vm:"bureau-a"+i,parent_id:"a1",area:areaOf(t),delegated:role==="helper"&&rnd()<.1?4:0})}
+  const acts=[["cancel","StreamBox+",0,1599],["cancel","Mission Gym",0,4900],["pay","Bay Electric",8200,0],["dispute","CoastBank",2350,0],["cancel","CloudDrive",0,999],["pay","Water Dept",5400,0]];
+  const order=["proposed","approved","executing","executed","verified"],shown=Math.min(acts.length,Math.floor(tick/9));
+  const commits=acts.slice(0,shown).map((a,i)=>({id:"c"+(i+1),action:a[0],site:"x",label:a[1],amount_cents:a[2],monthly_cents:a[3],
+    status:tick<30||!demoApproved&&i>1?"proposed":order[Math.min(4,1+Math.floor((tick-30-i*3)/6))]||"approved",batch_id:"b1"}));
+  const landed=commits.filter(c=>c.status==="verified").map((c,i)=>({task_id:"t"+i,commit_id:c.id,confirmation:"BL-"+(c.label.length*7919%1000000).toString(36).toUpperCase().padStart(6,"X"),verifier_id:"a"+(40+i),label:c.label}));
+  const spent=landed.reduce((s,l)=>s+(commits.find(c=>c.id===l.commit_id).amount_cents||0),0);
+  return{run:{id:"r1",objective:"Cut recurring spend 30%, cap $300 (demo)",status:"running",mode:"stage",started_at:0,elapsed_s:tick*.7},
+    counts:{agents_alive:nA,agents_total:nA+Math.floor(nA/9),vms:nA,tasks_total:tasks.length,depth_max:Math.max(...tasks.map(t=>t.depth)),
+      tasks_by_status:Object.fromEntries(stP.map(s=>[s,tasks.filter(t=>t.status===s).length]))},
+    agents,tasks,commits,approval:shown?{id:"b1",status:demoApproved?"approved":"pending",lines:commits.map(c=>c.action+" "+c.label),code:"4821"}:null,
+    budget:{cap_cents:30000,reserved_cents:commits.length*1200,spent_cents:spent,remaining_cents:30000-spent-commits.length*1200},
+    savings:{monthly_cents:Math.floor(61200*grow),baseline_monthly_cents:180000,pct:34*grow,target_pct:30},
+    spend:{openai_usd:2.1*grow,bedrock_usd:.84*grow,openai_credit_left_usd:85-2.1*grow},landed,
+    browsers:tick>20?[{agent_id:"a31",viewer_url:"about:blank",label:"StreamBox+ cancel"},{agent_id:"a32",viewer_url:"about:blank#2",label:"Bay Electric pay $82"}]:[]};
+}
+if(DEMO){let tick=0;setState(demoState(0));setInterval(()=>setState(demoState(++tick)),700);$("conn").textContent="DEMO (synthetic data)"}
+else{load();connect();setInterval(load,5000)}
+</script>
+</body>
+</html>
