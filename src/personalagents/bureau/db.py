@@ -1,0 +1,68 @@
+"""SQLite plumbing for the org kernel: one WAL database shared by the gateway, scheduler and UI."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+_READONLY_RE = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
+_FORBIDDEN_RE = re.compile(r"token_hash", re.IGNORECASE)
+
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, kind)",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_commits_status ON commits(status)",
+    "CREATE INDEX IF NOT EXISTS idx_events_type ON events(type)",
+    "CREATE INDEX IF NOT EXISTS idx_world_writes ON world_writes(site, path, accepted)",
+)
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    if str(path) != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def init(conn: sqlite3.Connection) -> None:
+    """Create the schema (idempotent: a database that already has it is left alone)."""
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agents'").fetchone()
+    if not exists:
+        conn.executescript(SCHEMA_PATH.read_text())
+    with conn:
+        for stmt in _INDEXES:
+            conn.execute(stmt)
+
+
+def readonly_rows(
+    conn: sqlite3.Connection, sql: str, params=(), max_rows: int = 200, timeout_s: float = 5.0
+) -> list[dict]:
+    """Run an agent-supplied SELECT/WITH on a separate read-only connection, capped in rows and time."""
+    stripped = sql.strip().rstrip(";").strip()
+    if not _READONLY_RE.match(stripped):
+        raise ValueError("only SELECT or WITH queries are allowed")
+    if ";" in stripped:
+        raise ValueError("a single statement only")
+    if _FORBIDDEN_RE.search(stripped):
+        raise ValueError("token_hash is not readable")
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = row["file"] if row is not None else ""
+    if not db_file:
+        raise ValueError("readonly_rows needs a file-backed database")
+    ro = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, check_same_thread=False, timeout=timeout_s)
+    ro.row_factory = sqlite3.Row
+    try:
+        ro.execute("PRAGMA query_only=ON")
+        deadline = time.monotonic() + timeout_s
+        ro.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+        cur = ro.execute(stripped, params)
+        return [dict(r) for r in cur.fetchmany(max_rows)]
+    finally:
+        ro.close()
