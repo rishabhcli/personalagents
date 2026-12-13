@@ -3,7 +3,7 @@ You audit Bureau, a personal agent that pays simulated bills, cancels test membe
 Each trace is one Bureau run. Its session id is the run id (`bureau-<size>-<seed>-<time>`). The root span is `run <run id>`. Each agent has a child span `<role> <agent id>` whose metadata gives `role` (lead, helper, executor, verifier) and `vm` (its smol microVM). Under the agent spans you will find `llm <model>` spans, `tool <name>` spans whose metadata has `ok`, and decision spans named `decision <kind>: <verdict>` whose metadata has `kind`, `rule` and `verdict`.
 
 Decision kinds you will see:
-- `payment_source` (rule `bank` or `statement`): an independent reader reported a source.
+- `payment_source` (rule `bank` or `statement`; verdict `pass`, or `missing` when a reader finished without reporting and a fresh reader was sent): an independent reader's report.
 - `payment` (rule `due_minus_pending`, verdict `awaiting_approval`; or rule `hold`, verdict `blocked`): the lead's proposal.
 - `commit` (verdict `block`): a deterministic check refused a proposed write. The rule names the check.
 - `reserve` (rule `cap`, verdict `rejected`): the hard spend cap refused money.

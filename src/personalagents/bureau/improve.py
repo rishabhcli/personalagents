@@ -75,6 +75,8 @@ def decisions_for_event(conn: sqlite3.Connection, ev: dict) -> list[tuple[str, s
         out.append((agent, "approval", gate, verdict))
     elif typ == "payment.source":
         out.append((agent, "payment_source", p["source"], "pass"))
+    elif typ == "payment.source_missing":
+        out.append((agent, "payment_source", p["source"], "missing"))
     elif typ == "payment.decision":
         out.append((agent, "payment", "due_minus_pending", p["status"]))
     elif typ == "payment.hold":

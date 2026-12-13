@@ -212,3 +212,29 @@ async def test_missing_contract_is_not_an_execution_failure(state):
     b.emit("verify.failed", details=[{"type": None, "ok": False, "info": "commit is approved, not executed"}])
     counts = improve.local_counts(b.conn)
     assert counts[("verify", "empty_contract", "fail")] == counts[("verify", "commit_not_executed", "fail")] == 1
+
+
+async def _finish(st, token):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://local") as c:
+        r = await c.post("/v1/finish", json={"result": {}}, headers={"Authorization": f"Bearer {token}"})
+        assert r.status_code == 200
+
+
+@pytest.mark.anyio
+async def test_a_reader_that_finishes_without_reporting_gets_one_retry(state):
+    """13 Dec eval: the bank reader saw no pending transfers and finished without report_source. Its check
+    was marked verified, the lead saw one report and the bill went unpaid. Completion needs the report."""
+    b = state.broker
+    aid, token = b.register_agent("helper")
+    await _next_assignment(state, current(state, aid))
+    tid = current(state, aid)["task_id"]
+    await _finish(state, token)
+    task = b.conn.execute("SELECT status, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert (task["status"], task["attempts"]) == ("open", 1)
+    assert b.conn.execute("SELECT 1 FROM events WHERE type='payment.source_missing' AND task_id=?", (tid,)).fetchone()
+
+    retry, token2 = b.register_agent("helper")
+    await _next_assignment(state, current(state, retry))
+    assert current(state, retry)["task_id"] == tid
+    await _finish(state, token2)
+    assert b.conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "failed"

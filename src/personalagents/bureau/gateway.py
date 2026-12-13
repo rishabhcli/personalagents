@@ -849,6 +849,8 @@ def create_app(state: GatewayState) -> FastAPI:
             return previous
         result = data.get("result")
         res = result if isinstance(result, dict) else {"result": result}
+        if state.bill_flow and agent["role"] == "helper":
+            state.bill_flow.finish_reader(b, agent)
         await on_loop(b.finish, agent["id"], res)
         b.emit("agent.finished", agent["id"], note=res.get("note"))
         if state.browser is not None:

@@ -120,6 +120,21 @@ class BillFlow:
         state.assigned.add(aid)
         return _assignment(state, agent, system, json.dumps(brief), 5)
 
+    def finish_reader(self, broker: Any, agent: Any) -> None:
+        """A reader's check completes only with its report: an empty bank list is still reported as zero.
+        A reader that finishes silently gets one fresh reader, then the check fails and the lead holds."""
+        tid = agent["task_id"]
+        source = self.tasks.get(tid)
+        if source is None or source in self.reads:
+            return
+        with broker._lock, broker.conn:
+            t = broker.conn.execute("SELECT status, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+            if not t or t["status"] != "claimed":
+                return
+            status = "failed" if t["attempts"] >= 1 else "open"
+            broker._set_task(tid, status, owner_id=None, lease_until=None, attempts=t["attempts"] + 1)
+        broker.emit("payment.source_missing", agent["id"], tid, source=source, retry=status == "open")
+
     async def run_tool(self, state: Any, agent: Any, args: dict) -> dict:
         b, aid = state.broker, agent["id"]
         if (
