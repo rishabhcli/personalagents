@@ -53,11 +53,12 @@ The changed amounts exercise generalization. These runs used no learned lesson. 
 ## Evaluate a lesson
 
 ```sh
-uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --eval --approval auto --seed 7 --deadline 150
-uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --eval --approval auto --seed 7 --deadline 150 --eval-amounts 16735 2942
+traceroot evals run evals/bureau_bills.py --upload
+BUREAU_EVAL_LESSONS=runs/candidate.json traceroot evals run evals/bureau_bills.py --upload --baseline .traceroot/eval/runs/<baseline>.json
+uv run python -m personalagents.bureau.cli improve --promote runs/candidate.json --baseline .traceroot/eval/runs/<A1>.json .traceroot/eval/runs/<A2>.json
 ```
 
-Evaluation mode suppresses email receipts. Keep the code, budgets and model routes fixed. Run the baseline twice. Use `improve --run RUN_ID --out runs/candidate.json` on an actual failed run with matching trace evidence. Review one candidate and repeat with `--lessons runs/candidate.json` in a fresh directory. Test the same new amounts with and without the lesson. Require a gain over both baselines, no extra changes, no false confirmations and success on the new amounts before promotion.
+`evals/bureau_bills.py` is a traceroot Evaluation over five frozen cases: the $200/$80 power bill, two changed amounts, the water bill and a $400 payment the $300 cap must block. Each case is a real bill run in eval mode (automatic approval, no email) on its own gateway port. A second process audits it and the world grader scores money moved, trusted completion, wrong actions and whether the run's traceroot trace matches its local log. `--baseline` exits 18 when any case newly fails. `improve --promote` copies a candidate to `runs/lessons.json` only when traceroot reports no regression and the candidate passes more checks than every baseline. Use `improve --run RUN_ID --out runs/candidate.json` on an actual failed run with matching trace evidence.
 
 The historical run `bureau-small-1-20261213-121254` had eleven verifier failures caused by empty contracts. The old trace labeled all eleven as unexecuted commits. Replaying it with the corrected converter detected the mismatch and wrote no lessons. Use this case to demonstrate why learning needs an independent check.
 

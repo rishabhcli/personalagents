@@ -38,7 +38,7 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
 |---|---|
 | **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
 | **Notte** | Executor and verifier browsers drive the real forms, with the live viewer on Mission Control and merchant resolution for disputes. Browsers reach the world through a cloudflared tunnel under a path capability. |
-| **traceroot** | One trace per run with decision spans (commit checks, approvals, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. Evals compare before and after. |
+| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** audits Bureau's own traces daily and records findings as Signals. |
 | **Photon** | Batched iMessage approval over the shared line: Bureau sends the batch summary and a code bound to the batch hash; the queue suspends until `YES <code>`. |
 | **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
@@ -67,6 +67,9 @@ $BUREAU run --size small --sandbox smol --approval photon,email --lessons auto
 $BUREAU run --size stage --sandbox smol --tunnel  # Notte browsers via cloudflared
 $BUREAU improve --run <run-id>                    # distill lessons from the run's traceroot trace
 $BUREAU improve --compare GRADE_A GRADE_B         # per-item flips between two grades
+traceroot evals run evals/bureau_bills.py --upload  # five frozen bill cases as real runs, scored in traceroot
+$BUREAU improve --promote runs/candidate.json --baseline .traceroot/eval/runs/<run>.json  # promote lessons only on a gain
+$BUREAU improve --loop run                         # create/update the traceroot Loop over Bureau traces (needs traceroot login)
 $BUREAU bench --task pay-rent                     # personal-agent-bench through Bureau (also --all)
 $BUREAU inbox address                             # the address to email once to open the thread
 ```
