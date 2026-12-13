@@ -32,3 +32,30 @@ def test_fixture_follows_pinned_shape():
     assert {"cap_cents", "reserved_cents", "spent_cents", "remaining_cents"} <= set(STATE["budget"])
     assert {"monthly_cents", "baseline_monthly_cents", "pct", "target_pct"} <= set(STATE["savings"])
     assert any(a["delegated"] >= 3 for a in STATE["agents"])
+
+
+AGENT_STATUS = {"starting", "idle", "working", "done", "failed", "killed"}
+TASK_STATUS = {"open", "claimed", "blocked", "done", "verified", "failed", "cancelled"}
+COMMIT_STATUS = {
+    "proposed",
+    "checks_failed",
+    "awaiting_approval",
+    "approved",
+    "rejected",
+    "executing",
+    "executed",
+    "failed",
+    "verified",
+}
+
+
+def test_fixture_statuses_are_pinned_values():
+    assert {a["status"] for a in STATE["agents"]} <= AGENT_STATUS
+    assert {t["status"] for t in STATE["tasks"]} <= TASK_STATUS
+    assert {c["status"] for c in STATE["commits"]} <= COMMIT_STATUS
+    assert {"killed", "starting", "working"} <= {a["status"] for a in STATE["agents"]}
+
+
+def test_ui_colours_killed_and_starting_distinctly():
+    assert '"killed"' in UI and '"starting"' in UI
+    assert ">killed</span>" in UI and ">starting</span>" in UI

@@ -77,7 +77,7 @@ button.mini{background:#1b2335;color:var(--fg);border:1px solid var(--line);bord
   </div>
   <div id="main">
     <div class="panel"><h2><span>swarm · 1 dot = 1 agent in its own VM</span>
-      <span class="lg"><span>◆ lead</span><span>★ captain</span><span><i style="background:var(--blue)"></i>working</span><span><i style="background:var(--gray)"></i>idle</span><span><i style="background:var(--amber)"></i>blocked</span><span><i style="background:var(--green)"></i>done</span><span><i style="background:var(--red)"></i>failed</span></span></h2>
+      <span class="lg"><span>◆ lead</span><span>★ captain</span><span><i style="background:var(--blue)"></i>working</span><span><i style="background:#9fd0ff"></i>starting</span><span><i style="background:var(--gray)"></i>idle</span><span><i style="background:var(--amber)"></i>blocked</span><span><i style="background:var(--green)"></i>done</span><span><i style="background:var(--red)"></i>failed</span><span><i style="background:var(--violet)"></i>killed</span></span></h2>
       <div class="body" id="swarm"><canvas id="swarmcv"></canvas></div></div>
     <div class="panel"><h2><span>task tree · <span id="tree-n">0</span> tasks</span>
       <span><span class="lg" style="display:inline-flex"><span><i style="background:var(--gray)"></i>open</span><span><i style="background:var(--blue)"></i>claimed</span><span><i style="background:var(--teal)"></i>done</span><span><i style="background:var(--green)"></i>verified</span></span> <button class="mini" id="treemode">list</button></span></h2>
@@ -114,14 +114,16 @@ const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",
 const C={blue:"#4da3ff",green:"#3ddc84",teal:"#2fd4c0",amber:"#ffb020",red:"#ff5c5c",gray:"#5b6680",violet:"#b38cff"};
 function colorOf(st){
   st=String(st||"").toLowerCase();
-  if(/fail|error|reject|expire|stopped/.test(st))return C.red;
-  if(/block|wait.*(user|appro)|checks_failed/.test(st))return C.amber;
+  if(st==="killed"||st==="cancelled")return C.violet;
+  if(/fail|reject|expire|stopped/.test(st))return C.red;
+  if(/block|awaiting|checks_failed/.test(st))return C.amber;
   if(/verif|landed/.test(st))return C.green;
-  if(/done|finish|exec|approved|complete|exit/.test(st))return C.teal;
-  if(/run|work|claim|active|exec|busy|propos/.test(st))return C.blue;
+  if(/done|exec|approved/.test(st))return C.teal;
+  if(/working|claim|running|propos/.test(st))return C.blue;
+  if(st==="starting")return "#9fd0ff";
   return C.gray;
 }
-const agentColor=st=>{const s=String(st||"").toLowerCase();return /^done|finish|exit|complete/.test(s)?C.green:colorOf(st)};
+const agentColor=st=>st==="done"?C.green:colorOf(st);
 
 /* ---------- canvas helpers ---------- */
 function setup(cv){const r=cv.parentElement.getBoundingClientRect(),d=window.devicePixelRatio||1,w=Math.max(10,r.width),h=Math.max(10,r.height);
@@ -273,13 +275,13 @@ function demoState(tick){
     const t=T(p.id,d,"task "+(i+1),d>3?"check":"item",rnd()<.02?"failed":s);pool.push(t)}
   const nA=Math.floor(320*Math.min(1,tick/50))+1;
   const areaOf=t=>{while(t.depth>1)t=tasks.find(x=>x.id===t.parent_id);return t.id};
-  agents.push({id:"a1",role:"lead",status:"running",task_id:root.id,vm:"bureau-a1",parent_id:null,area:null,delegated:3});
+  agents.push({id:"a1",role:"lead",status:"working",task_id:root.id,vm:"bureau-a1",parent_id:null,area:null,delegated:3});
   for(let i=2;i<=nA;i++){const t=pool.length?pool[Math.floor(rnd()*pool.length)]:ar[0],r=rnd(),role=r<.6?"helper":r<.85?"executor":"verifier";
-    agents.push({id:"a"+i,role,status:["running","running","running","idle","done","blocked"][Math.floor(rnd()*6)],task_id:t.id,vm:"bureau-a"+i,parent_id:"a1",area:areaOf(t),delegated:role==="helper"&&rnd()<.1?4:0})}
+    agents.push({id:"a"+i,role,status:["working","working","working","idle","done","starting","failed","killed"][Math.floor(rnd()*8)],task_id:t.id,vm:"bureau-a"+i,parent_id:"a1",area:areaOf(t),delegated:role==="helper"&&rnd()<.1?4:0})}
   const acts=[["cancel","StreamBox+",0,1599],["cancel","Mission Gym",0,4900],["pay","Bay Electric",8200,0],["dispute","CoastBank",2350,0],["cancel","CloudDrive",0,999],["pay","Water Dept",5400,0]];
   const order=["proposed","approved","executing","executed","verified"],shown=Math.min(acts.length,Math.floor(tick/9));
   const commits=acts.slice(0,shown).map((a,i)=>({id:"c"+(i+1),action:a[0],site:"x",label:a[1],amount_cents:a[2],monthly_cents:a[3],
-    status:tick<30||!demoApproved&&i>1?"proposed":order[Math.min(4,1+Math.floor((tick-30-i*3)/6))]||"approved",batch_id:"b1"}));
+    status:tick<30||!demoApproved&&i>1?"awaiting_approval":order[Math.min(4,1+Math.floor((tick-30-i*3)/6))]||"approved",batch_id:"b1"}));
   const landed=commits.filter(c=>c.status==="verified").map((c,i)=>({task_id:"t"+i,commit_id:c.id,confirmation:"BL-"+(c.label.length*7919%1000000).toString(36).toUpperCase().padStart(6,"X"),verifier_id:"a"+(40+i),label:c.label}));
   const spent=landed.reduce((s,l)=>s+(commits.find(c=>c.id===l.commit_id).amount_cents||0),0);
   return{run:{id:"r1",objective:"Cut recurring spend 30%, cap $300 (demo)",status:"running",mode:"stage",started_at:0,elapsed_s:tick*.7},
