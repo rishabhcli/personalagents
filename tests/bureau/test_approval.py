@@ -18,6 +18,7 @@ from personalagents.bureau.approval import (
     format_batch,
     parse_denial,
     parse_reply,
+    pick_thread,
 )
 
 
@@ -509,3 +510,87 @@ async def test_handle_event_real_shape_accepts_approver_rejects_other():
     # an opaque id alone (no phone handle) never authenticates
     ch.handle_event(_event({"id": "pho_usr_4155550199"}, "YES 1"))
     assert ch.rejected_senders == 2
+
+
+MEMBER = "+12025550196"
+
+
+def _member_settings():
+    return SimpleNamespace(
+        photon_api_key="k",
+        photon_project_id="pho_prj_x",
+        photon_shared_line="+14155550100, +14155550111",
+        approver_phone="+1 (415) 555-0199",
+        member_phones="(202) 555-0196",
+    )
+
+
+def _on_line(ev, handle):
+    ev["data"]["object"]["receivedBy"]["handle"] = handle
+    return ev
+
+
+@pytest.mark.anyio
+async def test_member_phone_can_message_on_its_own_line_but_never_approve():
+    ch = PhotonChannel(_member_settings(), http=object())
+    ch.handle_event(_on_line(_event({"handle": MEMBER}, "check my bills", space="sp2", me="line2"), "+14155550111"))
+    msg = await asyncio.wait_for(ch.next_message(), 1)
+    assert (msg.text, msg.member) == ("check my bills", MEMBER)
+    assert ch.threads == {MEMBER: ("sp2", "line2")}
+    assert ch.space_id is None  # the approver's thread is untouched
+    ch.run_active = True
+    ch.handle_event(_event({"handle": MEMBER}, "YES 4821", space="sp2", me="line2", mid="m2"))
+    ch.handle_event(_event("+14155550199", "YES 4821", mid="m3"))
+    assert await asyncio.wait_for(ch.replies().__anext__(), 1) == ("+14155550199", "YES 4821")
+    assert ch._replies.empty()
+
+
+def test_unlisted_phone_foreign_line_and_hijacked_member_thread_are_rejected():
+    ch = PhotonChannel(_member_settings(), http=object())
+    ch.handle_event(_event("+15105550000", "hi", mid="m1"))
+    assert ch.rejected_senders == 1
+    ch.handle_event(_on_line(_event(MEMBER, "hi", mid="m2"), "+14155550999"))
+    assert ch._objectives.empty() and not ch.threads
+    ch.handle_event(_event(MEMBER, "hi", space="sp2", me="line2", mid="m3"))
+    ch.handle_event(_event(MEMBER, "other space", space="sp3", me="line2", mid="m4"))
+    assert ch.threads == {MEMBER: ("sp2", "line2")} and ch._objectives.qsize() == 1
+
+
+@pytest.mark.anyio
+async def test_send_to_member_uses_the_members_thread():
+    calls = []
+
+    class Http:
+        async def post(self, url, json=None, headers=None):
+            calls.append(json)
+            return SimpleNamespace(status_code=200, text="{}", raise_for_status=lambda: None)
+
+        async def get(self, url, params=None, headers=None):
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"items": []})
+
+    ch = PhotonChannel(_member_settings(), http=Http())
+    with pytest.raises(RuntimeError, match="that phone"):
+        await ch.send("hi", to=MEMBER)
+    with pytest.raises(RuntimeError, match="MEMBER_PHONES"):
+        await ch.send("hi", to="+15105550000")
+    ch.handle_event(_event("+14155550199", "hello", space="sp9", me="line7", mid="a"))
+    ch.handle_event(_event(MEMBER, "hey", space="sp2", me="line2", mid="b"))
+    await ch.send("for member", to="(202) 555-0196")
+    await ch.send("for approver")
+    assert [(b["spaceId"], b["senderId"], b["content"]["text"]) for b in calls] == [
+        ("sp2", "line2", "for member"),
+        ("sp9", "line7", "for approver"),
+    ]
+
+
+def test_pick_thread_finds_a_member_on_a_second_line():
+    items = [
+        {
+            "space": {"id": "sp2", "kind": "direct"},
+            "receivedBy": {"id": "line2", "handle": "+14155550111", "kind": "agent"},
+            "sentBy": {"handle": MEMBER, "kind": "human"},
+            "createdAt": "2026-12-13T23:40:00Z",
+        }
+    ]
+    assert pick_thread(items, MEMBER, "+14155550100,+14155550111") == ("sp2", "line2")
+    assert pick_thread(items, MEMBER, "+14155550100") is None

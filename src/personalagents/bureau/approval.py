@@ -86,7 +86,7 @@ def _usd(cents: int) -> str:
 
 def format_batch(batch: Any, commits: Sequence[Any], *, phone: bool = False) -> str:
     """At most 12 lines: header, one line per action, totals, and the reply instruction."""
-    lines: list[str] = ["Bureau needs your OK (simulated accounts):"]
+    lines: list[str] = ["Beehive Bureau needs your OK (simulated accounts):"]
     spend = savings = 0
     shown = 0
     note = ""
@@ -189,6 +189,16 @@ def _same_phone(a: str, b: str) -> bool:
     return bool(normalized) and normalized == _phone(b)
 
 
+def _phone_set(value: str | None) -> frozenset[str]:
+    """Comma-separated phones (PHOTON_SHARED_LINE, MEMBER_PHONES), normalized; invalid entries are dropped."""
+    return frozenset(p for p in (_phone(part) for part in (value or "").split(",")) if p)
+
+
+def _on_our_line(receiver: Any, shared_line: str | None) -> bool:
+    lines = _phone_set(shared_line)
+    return not lines or _phone(_sender_phone(receiver)) in lines
+
+
 def _sender_phone(sent_by: Any) -> str:
     """The sender's phone handle only (never an opaque `pho_usr_` id). Real Photon: `{id, handle, kind}`."""
     if isinstance(sent_by, Mapping):
@@ -218,7 +228,7 @@ def pick_thread(
         ours = receiver.get("id")
         if m.get("platform", "imessage") != "imessage" or receiver.get("kind", "agent") != "agent":
             continue
-        if shared_line and not _same_phone(_sender_phone(receiver), shared_line):
+        if not _on_our_line(receiver, shared_line):
             continue
         if not (space and ours) or sent_by.get("kind") == "agent":
             continue
@@ -238,10 +248,15 @@ class PhotonMessage:
     message_id: str | None
     created_at: float | None
     seq: int = 0
+    member: str | None = None  # a MEMBER_PHONES sender; None means the approver
 
 
 class PhotonChannel:
-    """One subscribed iMessage stream. Live service owns intake, standalone runs only take replies."""
+    """One subscribed iMessage stream. Live service owns intake, standalone runs only take replies.
+
+    APPROVER_PHONE is the only phone that can approve. MEMBER_PHONES can also message the hive, each
+    in its own direct thread, but their texts never reach the approval queue.
+    """
 
     name = "photon"
 
@@ -254,6 +269,7 @@ class PhotonChannel:
         self._version = version
         self.space_id: str | None = None
         self.sender_id: str | None = None
+        self.threads: dict[str, tuple[str, str]] = {}  # member phone -> (space_id, sender_id)
         self.run_active = False
         self.rejected_senders = 0
         self._replies: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
@@ -283,7 +299,7 @@ class PhotonChannel:
             log.warning("photon: malformed delivery ignored")
             message = None
         if self.run_active:
-            if message:
+            if message and message[1].member is None:  # members can never answer an approval
                 self._replies.put_nowait((message[0], message[1].text))
             self.acknowledge(seq)
         elif message:
@@ -298,9 +314,12 @@ class PhotonChannel:
         obj = event["data"]["object"]
         sent_by = obj.get("sentBy")
         sender = _sender_phone(sent_by)
+        member = None
         if not _same_phone(sender, self._s.approver_phone or ""):
-            self.rejected_senders += 1
-            return None
+            member = _phone(sender)
+            if not member or member not in _phone_set(getattr(self._s, "member_phones", None)):
+                self.rejected_senders += 1
+                return None
         space, receiver = obj.get("space") or {}, obj.get("receivedBy") or {}
         line = receiver.get("id")
         mid = obj.get("id")
@@ -314,10 +333,10 @@ class PhotonChannel:
             return None
         if space.get("kind") != "direct":
             return None
-        shared_line = getattr(self._s, "photon_shared_line", None)
-        if shared_line and not _same_phone(_sender_phone(receiver), shared_line):
+        if not _on_our_line(receiver, getattr(self._s, "photon_shared_line", None)):
             return None
-        if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
+        thread = self.threads.get(member) if member else (self.space_id, self.sender_id) if self.space_id else None
+        if thread and (space["id"], line) != thread:
             return None
         if seq and (not isinstance(mid, str) or not mid or obj.get("projectId") != self._s.photon_project_id):
             return None
@@ -329,8 +348,11 @@ class PhotonChannel:
             self._seen[mid] = None
             if len(self._seen) > 2048:
                 del self._seen[next(iter(self._seen))]
-        self.space_id, self.sender_id = space["id"], line
-        return sender, PhotonMessage(text, mid, created_at, seq)
+        if member:
+            self.threads[member] = (space["id"], line)
+        else:
+            self.space_id, self.sender_id = space["id"], line
+        return sender, PhotonMessage(text, mid, created_at, seq, member)
 
     def drain(self) -> None:
         """Drop stale approval replies left over from an earlier batch."""
@@ -351,19 +373,35 @@ class PhotonChannel:
             yield await self._replies.get()
 
     # -- network
-    async def send(self, text: str) -> None:
-        if not (self.space_id and self.sender_id):
-            await self.resolve_thread()
-        if not (self.space_id and self.sender_id):
-            raise RuntimeError("Photon thread not open: text the line from the approver's phone first")
+    async def send(self, text: str, to: str | None = None) -> None:
+        """Text the approver, or `to`, a MEMBER_PHONES number, in that member's own thread."""
+        member = _phone(to)
+        if to and not member:
+            raise RuntimeError("Photon recipient is not a phone number")
+        if member and not _same_phone(member, self._s.approver_phone or ""):
+            if member not in _phone_set(getattr(self._s, "member_phones", None)):
+                raise RuntimeError("Photon recipient is not in MEMBER_PHONES")
+            if member not in self.threads:
+                found = await self._history_thread(member)
+                if found:
+                    self.threads[member] = found
+            if member not in self.threads:
+                raise RuntimeError("Photon thread not open: text the line from that phone first")
+            space_id, sender_id = self.threads[member]
+        else:
+            if not (self.space_id and self.sender_id):
+                await self.resolve_thread()
+            if not (self.space_id and self.sender_id):
+                raise RuntimeError("Photon thread not open: text the line from the approver's phone first")
+            space_id, sender_id = self.space_id, self.sender_id
         headers = {
             "Authorization": f"Bearer {self._s.photon_api_key}",
             "Photon-Version": self._version,
             "Idempotency-Key": str(uuid.uuid4()),
         }
         body = {
-            "spaceId": self.space_id,
-            "senderId": self.sender_id,
+            "spaceId": space_id,
+            "senderId": sender_id,
             "content": {"type": "text", "format": "plain", "text": text},
         }
         # A timeout may follow a successful send. Reuse the same key for every retry.
@@ -400,6 +438,13 @@ class PhotonChannel:
         if not approver:
             log.warning("photon: APPROVER_PHONE unset; refusing to guess the approval recipient")
             return False
+        found = await self._history_thread(approver)
+        if not found:
+            return False
+        self.space_id, self.sender_id = found
+        return True
+
+    async def _history_thread(self, phone: str) -> tuple[str, str] | None:
         headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
         try:
             async with self._client() as http:
@@ -412,12 +457,8 @@ class PhotonChannel:
             items = resp.json().get("items") or []
         except Exception as e:  # network/shape trouble => caller raises the friendly error
             log.warning("photon: thread lookup failed: %s", type(e).__name__)
-            return False
-        found = pick_thread(items, approver, getattr(self._s, "photon_shared_line", None))
-        if not found:
-            return False
-        self.space_id, self.sender_id = found
-        return True
+            return None
+        return pick_thread(items, phone, getattr(self._s, "photon_shared_line", None))
 
     async def start(self) -> None:
         if not self._listener:

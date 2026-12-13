@@ -197,3 +197,13 @@
 
 .hive.h-paired .h-bee[data-tier=specialist] small {display:none}
 .hive.h-paired .h-bee[data-tier=specialist] b {font-size:calc(16px * var(--type-scale))}
+
+.h-grid .h-card:has(.h-finding) {display:flex;flex-direction:column;padding:14px 16px;gap:8px}
+.h-grid .h-card:has(.h-finding) .h-detail {flex:1;display:flex}
+.h-grid .h-card:has(.h-finding) .h-detail>strong {display:none}
+.h-grid .h-machine.h-finding {display:flex;flex-direction:column;align-items:flex-start;width:100%;
+  max-height:none;margin:0;padding:12px 14px;background:#edf5ef;color:#263f39;
+  font:14px/1.5 ui-rounded,system-ui,sans-serif}
+.h-finding p {margin:5px 0 11px}
+.h-grid .h-machine.h-finding b {color:#2b6b57;font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+.h-grid .h-machine.h-finding small {margin-top:auto;color:#536f64;font-size:12px}

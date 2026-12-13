@@ -29,7 +29,7 @@ button:focus-visible,a:focus-visible,summary:focus-visible {outline:3px solid #9
 #app {position:relative}
 header {grid-area:1/1;padding:4px clamp(10px,1.5vw,28px) 0;min-width:0}
 .mast {display:flex;align-items:center;gap:10px}
-.brand {display:flex;align-items:center;gap:7px;letter-spacing:-.055em;font-size:25px;font-weight:760;margin-right:7px}
+.brand {display:flex;align-items:center;gap:7px;white-space:nowrap;letter-spacing:-.055em;font-size:25px;font-weight:760;margin-right:7px}
 .brand img {width:45px;height:45px;transform:scaleX(-1)}
 .preview {font-size:12px;color:#435d69}
 #state {display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;color:#394e50;margin-left:auto;margin-right:7px}

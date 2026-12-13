@@ -47,7 +47,7 @@ def inventory() -> dict[str, str]:
         ):
             paths[row["absolutePath"]] = path
     if not paths:
-        raise PersonalError("Aside returned no Markdown. Check its local Memory settings.")
+        raise PersonalError("No notes came back. Check the local memory connection.")
     return paths
 
 
@@ -55,7 +55,7 @@ async def _retrieve(session, paths: dict[str, str], queries: list[str]) -> list[
     async def call(tool, args):
         result = await session.call_tool(tool, args)
         if result.is_error or len(result.content) != 1 or result.content[0].type != "text":
-            raise PersonalError("Aside could not read memory.")
+            raise PersonalError("I couldn't read the saved notes.")
         return result.content[0].text
 
     matches = await call("memory_search", {"queries": queries, "max_results": 8})
@@ -97,7 +97,7 @@ def search(queries: list[str]) -> list[Note]:
     try:
         notes = asyncio.run(_search(queries))
     except Exception:
-        raise PersonalError("Aside memory unavailable. Check Aside and its local Memory connection.") from None
+        raise PersonalError("I couldn't connect to your notes. Check the local memory connection.") from None
     if not notes:
-        raise PersonalError("No usable Aside Markdown matched. Try a more specific topic.")
+        raise PersonalError("I couldn't find a matching note. Try a more specific topic.")
     return notes

@@ -44,6 +44,11 @@ class Counts:
     non_draft_conflicts: int = 0
     recent_items: int = 0
     matched_recent_projects: int = 0
+    shared_failing_jobs: int = 0
+    review_requests_pending: int = 0
+    unresolved_threads: int = 0
+    changed_test_files: int = 0
+    inspected_prs: int = 0
 
     def public(self):
         values = asdict(self)
@@ -61,6 +66,9 @@ SCOPES = {
     "An assigned blocker describes the original issue. A linked PR may already address it. "
     "Confirmed retests count linked assignments with a reported successful retest. When a linked PR flags "
     "an open risk, prioritize testing that new finding before revisiting the original failure. "
+    "Shared failing jobs count identical job names on all sampled failing PRs, not proof of a common cause. "
+    "Inspected PRs are the priority selection. Pending outbound review requests, unresolved threads "
+    "and changed test files are sampled from this selection only. "
     "Older means untouched for more than 90 days. Older failing CI counts the subset of PRs with failing CI "
     "that are older. Draft conflicts are drafts with merge conflicts. Prioritize direct assignments and review "
     "requests. Check relevance before investing time in stale failures. Never suggest rerunning "
@@ -500,6 +508,11 @@ class Team:
                 "non_draft_conflicts",
                 "recent_items",
                 "matched_recent_projects",
+                "shared_failing_jobs",
+                "review_requests_pending",
+                "unresolved_threads",
+                "changed_test_files",
+                "inspected_prs",
             ]
         elif category == "Billing":
             fields += ["amount_signals", "timing_signals", "autopay_signals", "receipt_signals"]

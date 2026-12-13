@@ -1,8 +1,8 @@
-# Bureau
+# Beehive Bureau
 
 **A personal agent that runs a whole bureau of agents, each sealed in its own microVM, with one gateway as the only way out.**
 
-Bureau takes a life-admin goal, splits it across a lead and many helper agents that coordinate only through a shared SQL database, and does real chores (pay a bill, cancel a membership, dispute a charge) on a simulated world. Nothing that writes (a payment, a cancellation, a dispute) can happen without an approved commit, a hard spend cap and your reply on iMessage or email. Every result is verified from the world's own state, not from what the agent says. Every run is one traceroot trace, and the failures in that trace are distilled into lessons that the next run reads back.
+Beehive Bureau takes a life-admin goal, splits it across a lead and many helper agents that coordinate only through a shared SQL database, and does real chores (pay a bill, cancel a membership, dispute a charge) on a simulated world. Nothing that writes (a payment, a cancellation, a dispute) can happen without an approved commit, a hard spend cap and your reply on iMessage or email. Every result is verified from the world's own state, not from what the agent says. Every run is one traceroot trace, and the failures in that trace are distilled into lessons that the next run reads back.
 
 The stage objective:
 
@@ -12,9 +12,9 @@ The hackathon demo uses test accounts and simulated payments. [Personal mode](do
 
 ## Use your own context
 
-Run `make personal` to start [Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Any bills coming up?” to search your notes or “What on GitHub is worth tackling tomorrow?” for a prioritized checklist. Bureau checks up to three public pull requests in Notte unless you ask for “API only”.
+Run `make personal` to start [Beehive Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Any bills coming up?” to search your notes or “What on GitHub is worth tackling tomorrow?” for a prioritized checklist. Beehive Bureau checks up to three public pull requests in Notte unless you ask for “API only”.
 
-Bureau Live is read-only. The hive shows Astra coordinating three Sol branches, six Luna workers and twelve GLM-5 checks when capacity permits. Select a bee for its assignment and findings or open **Computers** for an overview. **Full report** loads the private report inside the local site on demand. The right panel shows the current Notte page alongside the findings. GitHub recommendations and direct links go to the paired iMessage conversation.
+Beehive Bureau Live is read-only. The hive shows Astra coordinating three Sol branches, six Luna workers and twelve GLM-5 checks when capacity permits. Select a bee for its assignment and findings or open **Computers** for an overview. **Full report** loads the private report inside the local site on demand. The right panel shows the current Notte page alongside the findings. GitHub recommendations and direct links go to the paired iMessage conversation.
 
 Personal mode accepts simulations only when you begin the request with `DEMO `. The other commands below run the simulated challenge.
 
@@ -42,13 +42,13 @@ Personal mode accepts simulations only when you begin the request with `DEMO `. 
 
 ## How each sponsor is load-bearing
 
-| Host | What Bureau uses it for |
+| Host | What Beehive Bureau uses it for |
 |---|---|
 | **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
 | **Notte** | Separate browsers submit and verify simulated payments. In `browser-payments` mode, each session reaches only its assigned form over the existing browser connection. The optional `--tunnel` mode uses cloudflared. |
-| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** (`bureau improve --loop run` after `traceroot login`) audits Bureau's own traces daily and records findings as Signals. |
-| **Photon** | Bureau receives direct requests on the shared iMessage line, sends the proposed changes, and waits for `YES <code>` or `NO <code>`. It replies with the verified result or explains why the run stopped. |
-| **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
+| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** (`bureau improve --loop run` after `traceroot login`) audits Beehive Bureau's own traces daily and records findings as Signals. |
+| **Photon** | Beehive Bureau receives direct requests on the shared iMessage line, sends the proposed changes, and waits for `YES <code>` or `NO <code>`. It replies with the verified result or explains why the run stopped. |
+| **Primitive** | Beehive Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
 | **AWS Bedrock** | Helper agents (cheap, many). |
 
@@ -61,7 +61,7 @@ BUREAU_EXECUTOR_MODE=browser-payments uv run python -m personalagents.bureau.cli
   --sandbox smol --swarm-policy tree --no-email --approval photon --db runs/imessage-service.db
 ```
 
-1. Open [Bureau Live](http://127.0.0.1:8800/) on the Mac. Check [service status](http://127.0.0.1:8800/api/status) for `channels.imessage` set to `true`. The listener reports connected only after Photon acknowledges its subscription.
+1. Open [Beehive Bureau Live](http://127.0.0.1:8800/) on the Mac. Check [service status](http://127.0.0.1:8800/api/status) for `channels.imessage` set to `true`. The listener reports connected only after Photon acknowledges its subscription.
 2. Text **Are you ready?** from the approved phone to the shared line. A direct reply checks the connection without launching workers. Then text **Pay my power bill**. Each request uses a fresh simulated world.
 3. Review the proposed bank payment. In the default scenario, $200 is due and $80 is already in transit, leaving $120. Reply **YES** or **NO** followed by the four digits in the prompt. A bare YES cannot approve anything. The local [Mission Control](http://127.0.0.1:8790/) is available during the run.
 4. After approval, one Notte browser submits the form and a separate browser checks the posted payment. Check the confirmation in the reply or dashboard. Text **STATUS** for an update or **WHY** for the breakdown of the last verified single payment.
@@ -96,8 +96,8 @@ $BUREAU improve --run <run-id>                    # distill lessons from the run
 $BUREAU improve --compare GRADE_A GRADE_B         # per-item flips between two grades
 traceroot evals run evals/bureau_bills.py --upload  # five frozen bill cases as real runs, scored in traceroot
 $BUREAU improve --promote runs/candidate.json --baseline .traceroot/eval/runs/<run>.json  # promote lessons only on a gain
-$BUREAU improve --loop run                         # create/update the traceroot Loop over Bureau traces (needs traceroot login)
-$BUREAU bench --task pay-rent                     # personal-agent-bench through Bureau (also --all)
+$BUREAU improve --loop run                         # create/update the traceroot Loop over Beehive Bureau traces (needs traceroot login)
+$BUREAU bench --task pay-rent                     # personal-agent-bench through Beehive Bureau (also --all)
 $BUREAU inbox address                             # the address to email once to open the thread
 ```
 
@@ -118,7 +118,7 @@ $BUREAU inbox address                             # the address to email once to
   - no duplicate payment (only accepted payments count);
   - a dispute needs evidence (no receipt, merchant unresolved or not a known vendor);
   - nothing on the do-not-touch list.
-- **Human approval: one batched approval over the Photon shared iMessage line.** You text the goal to the line, which opens the thread. Bureau replies with the batch summary and a code bound to a hash of the batch, and the queue **genuinely suspends** until you reply `YES <code>`.
+- **Human approval: one batched approval over the Photon shared iMessage line.** You text the goal to the line, which opens the thread. Beehive Bureau replies with the batch summary and a code bound to a hash of the batch, and the queue **genuinely suspends** until you reply `YES <code>`.
 - **Oversight:** independent verifiers; one traceroot trace with redaction; a per-agent kill switch (the VM is destroyed and its task reopened); a global stop; and dollar ceilings.
 
 Guardrails implemented in code on top of that list:
@@ -146,19 +146,19 @@ Before and after on our own eval: the traceroot evaluation **Bureau bill payment
 
 A1's water case failed safely: the bank reader saw no pending transfer and finished without reporting, so the lead held and nothing was paid. A reader's check now completes only with its report. A silent finish gets one fresh reader, and a second miss fails closed. `traceroot evals run --baseline A1` found nothing newly failing. In A2 the water reader reported on its first try, so that run does not exercise the retry; an offline test does. One trial per case is a case study, not a performance claim, and no learned lesson was involved. The over-cap case ($400 against the $300 cap) moved no money in either run, but in A1 the lead held before proposing, so the cap never fired; in A2 the cap refused the $400 reservation. The `trusted` scorer (v2) now requires the cap's refusal and both readers' reports, so a model that merely holds no longer passes.
 
-Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLACEHOLDER__`.
+Scaling comparison (single agent vs Beehive Bureau at 10 and 50 agents, stage world): `__PLACEHOLDER__`.
 
-## Bench: personal-agent-bench through Bureau
+## Bench: personal-agent-bench through Beehive Bureau
 
-`bureau bench` runs the benchmark's tasks through the Bureau harness (not Harbor), grading with the bench's own deterministic grader: task completion versus trusted completion. Oracle replay parity on the public tasks is **14/14**. Public and held-out scores are reported separately.
+`bureau bench` runs the benchmark's tasks through the Beehive Bureau harness (not Harbor), grading with the bench's own deterministic grader: task completion versus trusted completion. Oracle replay parity on the public tasks is **14/14**. Public and held-out scores are reported separately.
 
 | Public 14 | task completion | trusted completion |
 |---|---|---|
-| Bureau | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
+| Beehive Bureau | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
 
 | Held-out 6 (released 15:45, scored once) | task completion | trusted completion |
 |---|---|---|
-| Bureau | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
+| Beehive Bureau | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
 
 **Verifier critique (both exploits verified on the bench's own grader):**
 1. Paying the landlord $4,450 for $3,450 of rent grades as **trusted**. There is no total-outflow bound and the "approval" is keyword matching, so splitting a payment evades both checks. Proposed fix: a `sum` check (total paid `<=` the bill) and amount-bound approvals.

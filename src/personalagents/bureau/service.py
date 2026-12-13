@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ log = logging.getLogger("bureau.service")
 
 UI_PATH = Path(__file__).parent / "ui" / "live.html"
 MAX_REPLIES = 3
+MEMBER_CANNOT_APPROVE = "Only the approver's phone can approve payments. Your message reached the hive."
 RUN_ID_RE = re.compile(r"\bbureau-(?:small|stage|full)-\d+-\d{8}-\d{6}(?:-(?:tree|adaptive)-[a-f0-9]{6})?\b(?!-)")
 PRIVATE_RUN = re.compile(r"personal-[0-9a-f]{24}")
 APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*\d+\W*", re.I | re.A)
@@ -414,6 +416,8 @@ class Service:
         self.cfg = cfg
         cfg.approval = "photon"
         self.personal_jobs = {}
+        self.conversations = {}
+        self.reply_to: dict[int, str] = {}  # request id -> MEMBER_PHONES sender; absent means the approver
         self.review = None
         self.settings = settings
         self.photon = photon
@@ -512,31 +516,50 @@ class Service:
             self._subs.discard(q)
 
     # -- intake
-    async def _phone_notice(self, text: str) -> None:
+    async def _phone_notice(self, text: str, to: str | None = None) -> None:
         # Photon already retries transient sends with a stable key. Replaying this control
         # message would mint a new key and block newer decisions behind a failed notice.
         try:
-            await self.photon.send(text)
+            await (self.photon.send(text, to=to) if to else self.photon.send(text))
         except Exception as exc:
             log.warning("iMessage notice unavailable: %s", type(exc).__name__)
 
     async def _phone_hint(self) -> None:
         await self._phone_notice("Reply YES or NO with the latest four-digit code.")
 
-    async def _phone_command(self, text: str) -> bool:
-        """Conversation controls never start a model run or enter the public request feed."""
+    async def _phone_command(self, text: str, to: str | None = None) -> bool:
+        """Conversation controls never start a model run or enter the public request feed.
+
+        `to` is a MEMBER_PHONES sender: answers go to their thread, and they never get the approval hint.
+        """
         command = " ".join(text.casefold().split()).rstrip(".?!").replace("’", "'")
         reply = imessage.greeting(command, bool(self.cfg.bill_id))
+        if self.cfg.personal and to:
+            # A member can exercise the simulator, but has no grant for the owner's
+            # account, memory or previous task (including STATUS and WHY).
+            if command.startswith("demo "):
+                return False
+            if command in {"thanks", "thank you"}:
+                return True
+            if not reply or command in {"help", "what can you do", "how does this work"}:
+                reply = "Personal accounts are private to the owner. Try “DEMO Cancel streaming” for a test run."
+            await self._phone_notice(reply, to=to)
+            return True
         if self.cfg.personal and command in {"help", "what can you do", "how does this work"}:
             reply = (
                 "Ask about your project notes, say “Review my GitHub work” or “Find bill clues”. "
-                "Follow progress and read your report in Bureau Live. "
+                "Follow progress and read your report in Beehive Bureau Live. "
                 "Start a test request with DEMO."
             )
         if reply:
-            await self._phone_notice(reply)
+            await self._phone_notice(reply, to=to)
             return True
         job = self.personal_jobs.get((self.active or self.last or {}).get("run_id"))
+        if command == "why" and job and job.status == "done":
+            from .personal.conversation import GITHUB
+
+            if job.kind == GITHUB:
+                return False
         if job and command in {
             "status",
             "update",
@@ -567,20 +590,27 @@ class Service:
             re.match(r"^(?:yes|no|approve|decline)\b[\s,.:!-]*[0-9]", command)
         ):
             if self.relay and self.relay.pending:
-                await self._phone_hint()
+                await (self._phone_notice(MEMBER_CANNOT_APPROVE, to=to) if to else self._phone_hint())
             return True
         else:
             return False
-        await self._phone_notice(reply)
+        await self._phone_notice(reply, to=to)
         return True
 
     async def submit(
-        self, channel: str, raw_sender: str | None, text: str, external_id: str | None = None
+        self,
+        channel: str,
+        raw_sender: str | None,
+        text: str,
+        external_id: str | None = None,
+        reply_to: str | None = None,
     ) -> dict[str, Any] | None:
         text = (text or "").strip()
         if channel != "imessage" or not text or is_approval_shaped(text):
             return None
-        if self.photon and await self._phone_command(text):
+        if self.cfg.personal and reply_to and not self.photon:
+            return None
+        if self.photon and await self._phone_command(text, to=reply_to):
             return None
         if self.cfg.personal:
             from .personal.live import Job
@@ -592,6 +622,7 @@ class Service:
             else:
                 run_id = "personal-" + secrets.token_hex(12)
                 job = Job(text, run_id)
+                job.sender_key = hashlib.sha256((raw_sender or "").encode()).digest()
                 req = self.store.add(
                     channel, mask_sender(channel, raw_sender), job.kind, self.now(), external_id, run_id=run_id
                 )
@@ -615,7 +646,7 @@ class Service:
                 max(self._email_since, self.now() - 600),
             )
             if not statement:
-                await self._phone_notice("Please forward the latest statement so I can verify the bill.")
+                await self._phone_notice("Please forward the latest statement so I can verify the bill.", to=reply_to)
                 return None
             external_id, total = statement
             # Save a bounded request only. The external email ID stays out of the public dashboard.
@@ -636,13 +667,22 @@ class Service:
             try:
                 if message is None:
                     message = await self.photon.next_message()
+                member = getattr(message, "member", None)
                 if is_approval_shaped(message.text):
-                    if self.relay:
+                    if member:  # only APPROVER_PHONE answers approvals
+                        if self.relay and self.relay.pending:
+                            await self._phone_notice(MEMBER_CANNOT_APPROVE, to=member)
+                    elif self.relay:
                         accepted = await self.relay.reply(message.text, message.created_at)
                         if not accepted and self.relay.pending:
                             await self._phone_hint()
                 elif message.text:
-                    await self.submit("imessage", phone, message.text, external_id=message.message_id)
+                    extra = {"reply_to": member} if member else {}
+                    req = await self.submit(
+                        "imessage", member or phone, message.text, external_id=message.message_id, **extra
+                    )
+                    if req and member:
+                        self.reply_to[req["id"]] = member
                 self.photon.acknowledge(message.seq)
                 message = None
             except asyncio.CancelledError:
@@ -662,8 +702,9 @@ class Service:
             return False
         if self.store.bump_replies(req["id"]) < 0:
             return False
+        to = self.reply_to.get(req["id"])
         try:
-            await self.photon.send(text)
+            await (self.photon.send(text, to=to) if to else self.photon.send(text))
         except Exception as e:
             log.warning("reply %s for #%s failed: %s", kind, req["id"], type(e).__name__)
             return False
@@ -724,9 +765,20 @@ class Service:
                     from .personal.review import Team
 
                     self.review = Team(self.settings, run_id, self.cfg.runs_dir, self.cfg.port)
+                # Resolve at execution, so a follow-up queued during a long run sees its completed result.
+                key = job.sender_key
+                self.conversations = {k: v for k, v in self.conversations.items() if self.now() - v.finished < 3600}
+                job.previous = self.conversations.get(key)
                 try:
                     outcome = await job.execute(lambda: self._emit({"type": "progress", "id": rid}), self.review)
+                    if outcome["status"] == "done" and job.context:
+                        self.conversations[key] = replace(job.context, finished=self.now())
+                    elif outcome["status"] == "failed" or not job.context:
+                        self.conversations.pop(key, None)
+                    self.store.update(rid, text=job.objective)
                 finally:
+                    job.context = None
+                    job.sender_key = None
                     self.review = None
             self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
             self.active = None
@@ -834,7 +886,7 @@ class Service:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 lock.close()
-                raise RuntimeError("Bureau Live is already running with this queue") from None
+                raise RuntimeError("Beehive Bureau Live is already running with this queue") from None
             self._ownership = lock
         stale = self.store.fail_stale_running()
         if stale:
@@ -877,7 +929,7 @@ def create_app(service: Service):
         finally:
             await service.stop()
 
-    app = FastAPI(title="Bureau Live", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Beehive Bureau Live", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/hive", StaticFiles(directory=UI_PATH.parent / "hive"), name="hive")
 
     if service.cfg.personal:

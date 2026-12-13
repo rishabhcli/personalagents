@@ -205,16 +205,25 @@ def recommended_step(item: Work, today: date) -> str:
         return fallback
 
 
-def github_reply(items: list[Work], notes: list[Note], today: date, recommendation: str = "") -> str:
+def github_reply(
+    items: list[Work], notes: list[Note], today: date, recommendation: str = "", *, focus: Work | None = None
+) -> str:
     """For the verified iMessage thread only. Links come from typed GitHub records, never from notes."""
     groups = _priorities(items, notes, today)
     ordered = [item for group in groups.values() for item in group]
     if not ordered:
         return "Your GitHub queue is clear. You can double-check your assignments here.\nhttps://github.com/issues/assigned"
+    if focus:
+        ordered = [focus, *[i for i in ordered if i.ref != focus.ref]]
     first = ordered[0]
     linked = linked_assignment(first, items)
     picks = [first]
-    if not linked and len(ordered) > 1 and (ordered[1].role == "review" or ordered[1].role.startswith("assigned")):
+    if (
+        not focus
+        and not linked
+        and len(ordered) > 1
+        and (ordered[1].role == "review" or ordered[1].role.startswith("assigned"))
+    ):
         picks.append(ordered[1])
     blocks = []
     for item in picks:
@@ -245,7 +254,9 @@ def github_reply(items: list[Work], notes: list[Note], today: date, recommendati
     return "\n\n".join(blocks)
 
 
-def checklist(items: list[Work], notes: list[Note], now: datetime, recommendation: str = "") -> list[str]:
+def checklist(
+    items: list[Work], notes: list[Note], now: datetime, recommendation: str = "", *, focus: Work | None = None
+) -> list[str]:
     counts = Counter(x.role for x in items)
     lines = [
         f"# GitHub task list · {now:%Y-%m-%d}",
@@ -267,7 +278,7 @@ def checklist(items: list[Work], notes: list[Note], now: datetime, recommendatio
     if not items:
         return lines
     groups = _priorities(items, notes, now.date())
-    first = next(iter(groups.values()))[0]
+    first = focus or next(iter(groups.values()))[0]
     lines += [
         "",
         "## What needs attention",
@@ -305,6 +316,12 @@ def checklist(items: list[Work], notes: list[Note], now: datetime, recommendatio
                 facts.append(item.review.lower().replace("_", " "))
             if item.merge:
                 facts.append("conflicts" if item.merge == "DIRTY" else item.merge.lower())
+            if item.failing_jobs:
+                facts.append("Failed jobs · " + _plain(", ".join(item.failing_jobs[:4])))
+            if item.open_threads:
+                facts.append(f"{item.open_threads} open review threads")
+            if item.requested is not None:
+                facts.append(f"{item.requested} pending review requests")
             matches = _relevant(item, notes)
             if matches:
                 facts.append(f"Note {notes.index(matches[0]) + 1}")

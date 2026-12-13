@@ -688,7 +688,7 @@ def build_state(state: GatewayState) -> dict:
 
 
 def create_app(state: GatewayState) -> FastAPI:
-    app = FastAPI(title="Bureau gateway")
+    app = FastAPI(title="Beehive Bureau gateway")
     replies = {}  # only the latest LLM response per agent is kept, never persisted
 
     b = state.broker

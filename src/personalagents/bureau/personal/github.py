@@ -2,7 +2,8 @@
 
 import json
 import re
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from . import PersonalError, grant_access, read_grant, run_local
@@ -17,7 +18,7 @@ _FILTERS = {
     "my issue": "is:issue author:@me",
 }
 _QUERY = """
-query BureauWork($filter: String!, $after: String, $details: Boolean!) {
+query BureauWork($filter: String!, $after: String) {
   viewer { login databaseId }
   search(query: $filter, type: ISSUE, first: 50, after: $after) {
     issueCount
@@ -25,16 +26,16 @@ query BureauWork($filter: String!, $after: String, $details: Boolean!) {
     nodes {
       __typename
       ... on Issue {
-        number title state updatedAt repository { nameWithOwner visibility } author { login }
-        bodyText @include(if: $details)
-        comments(last: 1) @include(if: $details) { nodes { bodyText createdAt } }
+        id number title state updatedAt repository { nameWithOwner visibility } author { login }
+        bodyText
+        comments(last: 1) { nodes { bodyText createdAt } }
       }
       ... on PullRequest {
-        number title state updatedAt repository { nameWithOwner visibility } author { login }
+        id number title state updatedAt repository { nameWithOwner visibility } author { login }
         isDraft reviewDecision mergeStateStatus
         closingIssuesReferences(first: 25) { nodes { number repository { nameWithOwner } } }
-        bodyText @include(if: $details)
-        comments(last: 1) @include(if: $details) { nodes { bodyText createdAt } }
+        bodyText
+        comments(last: 1) { nodes { bodyText createdAt } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
     }
@@ -92,6 +93,12 @@ class Work:
     description: str = ""
     last_comment: str = ""
     closes: tuple[str, ...] = ()
+    node_id: str = ""
+    failing_jobs: tuple[str, ...] = ()
+    test_files: tuple[str, ...] = ()
+    open_threads: int | None = None
+    requested: int | None = None
+    latest_commit: str = ""
 
     @property
     def open_risk(self) -> str:
@@ -179,6 +186,7 @@ def _work(node: dict, role: str, login: str) -> Work:
         paragraphs(node.get("bodyText"), 16000),
         paragraphs(comments[-1].get("bodyText"), 6000) if comments else "",
         tuple(f"{issue['repository']['nameWithOwner']}#{issue['number']}" for issue in linked),
+        node.get("id") or "",
     )
 
 
@@ -186,7 +194,6 @@ def _group(role: str, grant: dict) -> list[Work]:
     items = {}
     variables = {
         "filter": f"is:open {_FILTERS[role]} sort:updated-desc",
-        "details": role != "my issue",
     }
     for _ in range(20):  # GitHub search caps each query at 1,000 results.
         result = json.loads(
@@ -216,8 +223,85 @@ def open_work() -> list[Work]:
     if grant != _identity():
         raise PersonalError(_MISMATCH)
     items = {}
-    for role in _FILTERS:
-        for item in _group(role, grant):
-            # A requested review or assignment takes precedence over authorship.
-            items.setdefault(item.ref, item)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        # Preserve role precedence regardless of which query returns first.
+        for group in pool.map(lambda role: _group(role, grant), _FILTERS):
+            for item in group:
+                items.setdefault(item.ref, item)
     return sorted(items.values(), key=lambda w: (w.next_step[0], -w.updated.timestamp(), w.ref))
+
+
+_DETAIL_QUERY = """
+query BureauReview($ids: [ID!]!) {
+  viewer { login databaseId }
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id url state updatedAt
+      reviewRequests(first: 1) { totalCount }
+      reviewThreads(first: 50) { nodes { isResolved isOutdated } }
+      files(first: 100) { nodes { path } }
+      commits(last: 1) { nodes { commit {
+        messageHeadline
+        statusCheckRollup {
+          contexts(first: 50) { nodes {
+            ... on CheckRun { name conclusion }
+            ... on StatusContext { context state }
+          } }
+        }
+      } } }
+    }
+  }
+}
+"""
+
+
+def details(items: list[Work]) -> list[Work]:
+    """Look up a bounded selection of PRs returned by the enrolled account's open-work search."""
+    selection = [item for item in items if item.node_id and not item.role.endswith("issue")][:5]
+    if not selection:
+        return items
+    grant = read_grant("github")
+    raw = run_local(
+        ["gh", "api", "--hostname", "github.com", "graphql", "--input", "-"],
+        data=json.dumps({"query": _DETAIL_QUERY, "variables": {"ids": [i.node_id for i in selection]}}),
+    )
+    response = json.loads(raw)
+    if response.get("errors"):
+        raise PersonalError(_PARTIAL)
+    data = response["data"]
+    if data["viewer"] != {"login": grant["login"], "databaseId": grant["id"]}:
+        raise PersonalError(_MISMATCH)
+    updated = {}
+    for item, pr in zip(selection, data["nodes"], strict=True):
+        if (
+            not pr
+            or pr["id"] != item.node_id
+            or pr["url"] != item.url
+            or pr["state"] != "OPEN"
+            or datetime.fromisoformat(pr["updatedAt"]) != item.updated
+        ):
+            raise PersonalError(_PARTIAL)
+        commits = pr["commits"]["nodes"]
+        last = commits[0]["commit"] if commits else {}
+        checks = (last.get("statusCheckRollup") or {}).get("contexts", {}).get("nodes", [])
+        failures = dict.fromkeys(
+            clean(c.get("name") or c.get("context") or "", 85)
+            for c in checks
+            if (c.get("conclusion") or c.get("state")) in {"ERROR", "FAILURE", "TIMED_OUT", "ACTION_REQUIRED"}
+        )
+        paths = (pr.get("files") or {}).get("nodes", [])
+        updated[item.ref] = replace(
+            item,
+            failing_jobs=tuple(name for name in failures if name),
+            test_files=tuple(
+                f["path"]
+                for f in paths
+                if re.search(r"(?i)(?:^|[./_-])(?:tests?|spec)(?:[./_-]|$)", f["path"])
+                and re.fullmatch(r"[\w./-]{1,170}", f["path"], re.ASCII)
+                and ".." not in f["path"]
+            ),
+            requested=pr["reviewRequests"]["totalCount"],
+            open_threads=sum(not r["isResolved"] and not r["isOutdated"] for r in pr["reviewThreads"]["nodes"]),
+            latest_commit=clean(last.get("messageHeadline", ""), 145),
+        )
+    return [updated.get(i.ref, i) for i in items]

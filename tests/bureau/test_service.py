@@ -421,3 +421,36 @@ def test_crash_keeps_announced_run_id():
         assert s.store.get(1)["run_id"] == "bureau-small-1-20261213-115912"
 
     asyncio.run(go())
+
+
+MEMBER = "+12025550196"
+
+
+class MemberPhoton(PhotonChannel):
+    def __init__(self):
+        super().__init__(SimpleNamespace(approver_phone=PHONE, member_phones=MEMBER, photon_project_id="p"))
+        self.sent: list[tuple[str | None, str]] = []
+
+    async def send(self, text, to=None):
+        self.sent.append((to, text))
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+
+def test_member_phone_reaches_the_hive_gets_its_own_reply_and_cannot_approve():
+    async def go():
+        ph = MemberPhoton()
+        s = make(ok_runner(), photon=ph)
+        await s.start()
+        ph.handle_event(photon_event("YES 1234", sender=MEMBER))
+        ph.handle_event(photon_event("cancel streaming", sender=MEMBER))
+        await asyncio.sleep(0.4)
+        await s.stop()
+        assert [r["text"] for r in s.store.list()] == ["cancel streaming"]
+        assert ph.sent == [(MEMBER, "I ran out of time before I could confirm the result.")]
+
+    asyncio.run(go())

@@ -1,4 +1,4 @@
-# Bureau payment rehearsal
+# Beehive Bureau payment rehearsal
 
 The demo asks why the agent would pay $120 on a $200 statement. A transfer of $80 appears in the bank and a billing email. Paying the full statement would duplicate that money. All accounts and payments are simulated.
 

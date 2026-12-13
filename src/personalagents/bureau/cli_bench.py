@@ -11,7 +11,7 @@ from personalagents.bureau.cli import register_group
 @register_group
 def _bench_group(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
-        "bench", help="run bench tasks through Bureau (not Harbor); public and held-out reported separately"
+        "bench", help="run bench tasks through Beehive Bureau (not Harbor); public and held-out reported separately"
     )
     p.add_argument("--task", action="append", help="task id (repeatable); default: all public")
     p.add_argument("--all", action="store_true", help="all public tasks")

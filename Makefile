@@ -57,23 +57,23 @@ clean-vms: ## stop and delete all local smol machines
 
 BUREAU = uv run python -m personalagents.bureau.cli
 
-personal: ## Private Bureau Live on this Mac, with iMessage and read-only account tasks
+personal: ## Private Beehive Bureau Live on this Mac, with iMessage and read-only account tasks
 	BUREAU_EXECUTOR_MODE=browser-payments $(BUREAU) serve --personal --no-email --sandbox smol --swarm-policy tree --approval photon --db runs/imessage-service.db
 
-live: ## Bureau Live: request queue + dashboard on http://localhost:8800 (make live iMessage intake)
+live: ## Beehive Bureau Live: request queue + dashboard on http://localhost:8800 (make live iMessage intake)
 	$(LOAD_ENV) $(BUREAU) serve --swarm-policy $${BUREAU_SWARM_POLICY:-tree} --port $${PORT:-8800} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval photon --lessons auto
 
-swarm: ## Bureau swarm run (make swarm SIZE=small SANDBOX=smol APPROVAL=photon)
+swarm: ## Beehive Bureau swarm run (make swarm SIZE=small SANDBOX=smol APPROVAL=photon)
 	$(BUREAU) run --swarm-policy $${BUREAU_SWARM_POLICY:-tree} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-photon}
 
-world: ## generate + serve the Bureau world (make world SIZE=small)
+world: ## generate + serve the Beehive Bureau world (make world SIZE=small)
 	$(BUREAU) world gen --size $${SIZE:-small}
 
 ui: ## static Mission Control; open http://localhost:8799/index.html?demo=1
 	python3 -m http.server 8799 --directory src/personalagents/bureau/ui
 
-bench: ## Bureau bench run
+bench: ## Beehive Bureau bench run
 	@echo "coming in Task 12"
 
-eval: ## Bureau eval run
+eval: ## Beehive Bureau eval run
 	@echo "coming in Task 13"

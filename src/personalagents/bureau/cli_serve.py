@@ -35,7 +35,7 @@ def _serve_group(sub: argparse._SubParsersAction) -> None:
 def cmd_serve(a: argparse.Namespace) -> int:
     import uvicorn
 
-    from personalagents.bureau.approval import PhotonChannel, _phone
+    from personalagents.bureau.approval import PhotonChannel, _phone, _phone_set
     from personalagents.bureau.service import Service, ServiceConfig, create_app
     from personalagents.bureau.settings import BureauSettings
 
@@ -49,7 +49,7 @@ def cmd_serve(a: argparse.Namespace) -> int:
         a.swarm_policy = a.swarm_policy or "tree"
     photon = None
     if not a.no_photon:
-        if s.photon_api_key and s.photon_project_id and _phone(s.approver_phone) and _phone(s.photon_shared_line):
+        if s.photon_api_key and s.photon_project_id and _phone(s.approver_phone) and _phone_set(s.photon_shared_line):
             photon = PhotonChannel(s)
         else:
             raise SystemExit(
@@ -91,7 +91,7 @@ def cmd_serve(a: argparse.Namespace) -> int:
     )
     svc = Service(cfg, settings=s, photon=photon, email_client=email_client, approver_email=approver_email)
     print(
-        f"Bureau Live on http://{a.host}:{a.port}/  photon={'connecting' if photon else 'off'} "
+        f"Beehive Bureau Live on http://{a.host}:{a.port}/  photon={'connecting' if photon else 'off'} "
         f"email={'on' if email_client else 'off'} approval={cfg.approval}"
     )
     try:

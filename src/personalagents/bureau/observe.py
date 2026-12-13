@@ -93,7 +93,7 @@ def _short(text: Any, n: int = 160) -> str:
 def describe(ev: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, str] | None:
     """(tone, text) for one event, or None to hide it. tone: info|plan|act|gate|good|bad|warn."""
     t, p, aid = ev["type"], _j(ev.get("payload_json")), ev.get("agent_id") or ""
-    who = ctx["who"](aid) if aid else "Bureau"
+    who = ctx["who"](aid) if aid else "Beehive Bureau"
     label = ctx["label"]
     if t in QUIET:
         return None

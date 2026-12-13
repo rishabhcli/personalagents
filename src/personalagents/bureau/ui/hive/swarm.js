@@ -53,14 +53,20 @@ function identify(a) {
     match || sprites[a.tier || a.role] || 'star';
   return {model,sprite:a.role==='lead'?'star':sprite,name:job(a)};
 }
-function computer(n) {
+function computer(n,grid) {
   const system=n.machine||(n.vm&&!n.vm.startsWith('host-')?'smol microVM':'Host process');
   const place=n.vm?[system,n.vm].join(' · '):system;
+  if(grid && n.machine==='smol microVM' && n.assignment) {
+    const finding=n.history?.[0]?.text || n.assignment;
+    const label=n.status==='done'?'Finding':n.status==='failed'?'Review':'Assignment';
+    return '<section class="h-machine h-finding"><b>'+label+'</b><p>'+escape(finding)+'</p>'+
+      '<small>'+escape(system)+(n.calls?' · '+Number(n.calls)+(n.calls===1?' call':' calls'):'')+'</small></section>';
+  }
   const events=(n.history||[]).slice(0,8).map(e=>{
     const time=e.ts?new Date(e.ts*1000).toLocaleTimeString([], {hour12:false}):'';
     return '<li><time>'+escape(time)+'</time><span>'+escape(e.text)+'</span></li>';
   }).join('');
-  const browser=n.viewer?'Notte cloud':n.assignment||'';
+  const browser=n.viewer?'Notte cloud':n.tier==='lead'?'Coordinate the review and compare findings':n.assignment||'';
   return '<section class="h-machine"><b>'+escape(place)+'</b><small>'+escape(browser)+'</small>'+
     (events?'<ol>'+events+'</ol>':'')+'</section>';
 }
@@ -533,9 +539,10 @@ export class Swarm {
       if(view.firstChild && view.firstChild.src!==n.viewer) view.replaceChildren();
       if(!show)continue;
       const id=escape(n.id);
-      const jump = a=>`<button data-id="${escape(a.id)}">${escape(a.name)} · ${escape(a.id)}</button>`;
+      const caption=a=>escape(a.name)+(a.machine==='smol microVM'?'':' · '+escape(a.id));
+      const jump = a=>`<button data-id="${escape(a.id)}">${caption(a)}</button>`;
       const head=card.querySelector('.h-identity');
-      const content=`<button data-id="${id}" ${selected?'disabled':''}><img src="hive/${n.sprite}.webp" alt=""><span><b>${escape(n.name)} · ${id}</b><small>${escape(n.model||n.tier||n.role)} · ${escape(n.status)}</small></span></button>`+
+      const content=`<button data-id="${id}" ${selected?'disabled':''}><img src="hive/${n.sprite}.webp" alt=""><span><b>${caption(n)}</b><small>${escape(n.model||n.tier||n.role)} · ${escape(n.status)}</small></span></button>`+
         (n.viewer?'<small>Notte · read only</small>':'');
       if(head.markup!==content) {head.innerHTML=content;head.markup=content}
       if(n.viewer && view.firstChild?.src!==n.viewer){
@@ -554,7 +561,7 @@ export class Swarm {
       const parent=recorded?.sprite==='glm5'||recorded?.tier==='specialist'?null:recorded;
       const info=`<strong>${escape(n.line)}</strong>`+
         (selected&&task&&task!==n.line?`<p>${escape(task)}</p>`:'')+
-        computer(n)+
+        computer(n,grid)+
         (selected?`<div class="h-family">${parent?'<span>Spawned by '+jump(parent)+'</span>':''}
           ${n.parent&&parent!==n.parent?'<span>Managed by '+jump(n.parent)+'</span>':''}
           ${n.kids.length?'<span>Subagents '+n.kids.map(jump).join(' ')+'</span>':''}</div>`:'')+

@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_GREETING = re.compile(r"^(?:hi|hey|hello|yo)\b(?:[, ]+(?:astra|bureau)\b)?[,! ]*")
-_READY = re.compile(r"(?:(?:are )?(?:you|u) )?(?:ready|there|online|listening)(?: yet)?(?:,? (?:astra|bureau))?")
+_GREETING = re.compile(r"^(?:hi|hey|hello|yo)\b(?:[, ]+(?:astra|(?:beehive )?bureau|beehive)\b)?[,! ]*")
+_READY = re.compile(r"(?:(?:are )?(?:you|u) )?(?:ready|there|online|listening)(?: yet)?(?:,? (?:astra|(?:beehive )?bureau|beehive))?")
 
 
 def greeting(command: str, forwarded: bool = False) -> str | None:

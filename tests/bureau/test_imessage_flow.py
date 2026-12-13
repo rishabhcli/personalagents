@@ -330,3 +330,6 @@ def test_payment_and_followup_use_the_bill_instead_of_run_metadata():
     assert imessage.why(payment) == "The bill was $200. $80 was already pending, leaving $120."
     assert imessage.outcome({"status": "stopped: no work delegated", "landed": 0}) == "What would you like me to do?"
     assert imessage.greeting("hey astra, pay my power bill") is None
+    assert imessage.greeting("hey beehive bureau") == "Hey!"
+    assert imessage.greeting("hey beehive, are you there") == "I’m here."
+    assert imessage.greeting("are you ready, beehive bureau") == "I’m ready."

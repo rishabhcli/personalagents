@@ -285,7 +285,7 @@ class EmailChannel:
         for e in await asyncio.to_thread(self._client.list_emails, 50):
             self._seen.add(e.id)  # anything already there can never approve this batch
         m = _CODE_RE.search(text)
-        subject = f"Bureau needs your OK{' [code ' + m.group(1) + ']' if m else ''}"
+        subject = f"Beehive Bureau needs your OK{' [code ' + m.group(1) + ']' if m else ''}"
         self._sent_at = self._now()
         await asyncio.to_thread(self._client.send, self._approver, subject, text)
 
@@ -387,7 +387,7 @@ def _usd(cents: Any) -> str:
 
 def receipt_text(summary: dict, landed: Iterable[dict], trace_url: str | None) -> str:
     landed = list(landed)
-    lines = [f"Bureau receipt for run {summary.get('run_id', '?')}", ""]
+    lines = [f"Beehive Bureau receipt for run {summary.get('run_id', '?')}", ""]
     if not landed:
         lines.append("Nothing landed (no verified chores).")
     for i, r in enumerate(landed, 1):
@@ -413,7 +413,7 @@ def receipt_text(summary: dict, landed: Iterable[dict], trace_url: str | None) -
 def send_receipt(client: Any, to: str, summary: dict, landed: list[dict], trace_url: str | None) -> dict:
     """Email one receipt, then read delivery back: via the inbox if it is ours, else the synchronous SMTP result."""
     sent_at = time.time()
-    subject = f"Bureau receipt: {len(landed)} chore(s) done, run {summary.get('run_id', '?')}"
+    subject = f"Beehive Bureau receipt: {len(landed)} chore(s) done, run {summary.get('run_id', '?')}"
     mid = client.send(to, subject, receipt_text(summary, landed, trace_url))
     delivered, via = False, "none"
     own = None

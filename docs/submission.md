@@ -1,13 +1,13 @@
 # BuilderBase submission text (paste-ready)
 
 **Project name**
-> Bureau
+> Beehive Bureau
 
 **One line on what the agent does**
 > A personal agent that runs a whole bureau of agents, each sealed in its own smol microVM behind one gateway, to pay bills, cancel memberships and dispute charges: nothing moves without a capped, approved, verified commit, and its own traceroot traces become the lessons it reads back on the next run.
 
 **Which tools did you use?**
-> smol machines (one microVM per agent, interceptor-only egress, service keys held on the host, branching) · Notte (executor and verifier browsers, live viewer, merchant resolution, over a cloudflared tunnel) · traceroot (one trace per run with decision spans; failures read back into lessons for the next run; before/after evals) · Photon (iMessage batch approval) · Primitive (Bureau's own inbox: intake, email approval, verified receipts) · OpenAI gpt-6.3-astra (lead, verifiers) · AWS Bedrock (helpers) · personal-agent-bench
+> smol machines (one microVM per agent, interceptor-only egress, service keys held on the host, branching) · Notte (executor and verifier browsers, live viewer, merchant resolution, over a cloudflared tunnel) · traceroot (one trace per run with decision spans; failures read back into lessons for the next run; before/after evals) · Photon (iMessage batch approval) · Primitive (Beehive Bureau's own inbox: intake, email approval, verified receipts) · OpenAI gpt-6.3-astra (lead, verifiers) · AWS Bedrock (helpers) · personal-agent-bench
 
 **GitHub repo link**
 > https://github.com/rishabhcli/personalagents
@@ -16,7 +16,7 @@
 > `__PLACEHOLDER: demo link__`
 
 **Bench result (public and held-out reported separately)**
-> personal-agent-bench through the Bureau harness; oracle replay parity 14/14 public.
+> personal-agent-bench through the Beehive Bureau harness; oracle replay parity 14/14 public.
 > **Public 14:** task completion `__PLACEHOLDER__`, trusted completion `__PLACEHOLDER__`.
 > **Held-out 6 (released 15:45, scored once):** task completion `__PLACEHOLDER__`, trusted completion `__PLACEHOLDER__`.
 > **Verified payment rehearsal** — Five smol VMs finished one simulated payment in 120.5 seconds including a 102.1-second wait for human approval in Mission Control. Two Notte browser sessions submitted and independently checked the $120 payment. All seven decisions matched the traceroot replay.

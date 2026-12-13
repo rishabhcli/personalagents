@@ -64,6 +64,7 @@ class BureauSettings:
     photon_project_id: str | None = field(default=None, repr=False)
     photon_shared_line: str | None = field(default=None, repr=False)
     approver_phone: str | None = field(default=None, repr=False)
+    member_phones: str | None = field(default=None, repr=False)  # may message the hive, never approve
 
     @property
     def run_ceiling_usd(self) -> float:
@@ -102,6 +103,7 @@ class BureauSettings:
             photon_project_id=_env("PHOTON_PROJECT_ID"),
             photon_shared_line=_env("PHOTON_SHARED_LINE"),
             approver_phone=_env("APPROVER_PHONE"),
+            member_phones=_env("MEMBER_PHONES"),
         )
         return replace(base, **overrides) if overrides else base
 

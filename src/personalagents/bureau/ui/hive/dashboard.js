@@ -69,7 +69,7 @@ export function dashboard({live=false,preview=false}={}) {
   const sidebar=$('notes');
   const header=document.createElement('header');
   header.innerHTML=`
-    <div class="mast"><div class="brand"><img src="hive/star.webp" alt="">Bureau</div>
+    <div class="mast"><div class="brand"><img src="hive/star.webp" alt="">Beehive Bureau</div>
       ${preview?'<span class="preview">Preview</span>':''}
       <div id="state" role="status"></div>
       ${live?`<button id="follow" hidden>Follow live</button>
