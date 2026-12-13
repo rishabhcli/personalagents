@@ -143,9 +143,10 @@ def _same_phone(a: str, b: str) -> bool:
     return da == db or (len(da) >= 10 and len(db) >= 10 and da[-10:] == db[-10:])
 
 
-def _sender_str(sent_by: Any) -> str:
+def _sender_phone(sent_by: Any) -> str:
+    """The sender's phone handle only (never an opaque `pho_usr_` id). Real Photon: `{id, handle, kind}`."""
     if isinstance(sent_by, Mapping):
-        for k in ("address", "phone", "id", "handle"):
+        for k in ("handle", "address", "phone"):
             if sent_by.get(k):
                 return str(sent_by[k])
         return ""
@@ -153,30 +154,29 @@ def _sender_str(sent_by: Any) -> str:
 
 
 def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tuple[str, str] | None:
-    """(space_id, our_sender_id) from the newest inbound message of the approver, or None."""
-    cands: dict[str, tuple[str, str]] = {}  # approver handle -> (space, sender), first (newest-first or not)
+    """(space_id, our_sender_id) from the approver's newest inbound message in a DIRECT space, or None.
+
+    Fail-closed: an approver phone is required, only `space.kind == "direct"` counts, and our own
+    outbound messages (`sentBy.kind == "agent"`) are skipped.
+    """
+    if not approver_phone:
+        return None
     best: tuple[str, tuple[str, str]] | None = None
     for m in items:
         sent_by = m.get("sentBy") or {}
-        space = (m.get("space") or {}).get("id")
+        space_obj = m.get("space") or {}
+        space = space_obj.get("id")
         ours = (m.get("receivedBy") or {}).get("id")
         if not (space and ours) or sent_by.get("kind") == "agent":
             continue
-        who = _sender_str(sent_by.get("handle") or sent_by)
-        if approver_phone:
-            if not _same_phone(who, approver_phone):
-                continue
-        elif (m.get("space") or {}).get("kind") not in (None, "direct"):
+        if space_obj.get("kind") != "direct":
+            continue
+        if not _same_phone(_sender_phone(sent_by), approver_phone):
             continue
         stamp = str(m.get("createdAt") or "")
-        cands.setdefault(who, (space, ours))
         if best is None or stamp > best[0]:
             best = (stamp, (space, ours))
-    if best is None:
-        return None
-    if not approver_phone and len(cands) != 1:
-        return None
-    return best[1]
+    return best[1] if best else None
 
 
 class PhotonChannel:
@@ -212,7 +212,7 @@ class PhotonChannel:
         if event.get("type") != "message.received":
             return
         obj = (event.get("data") or {}).get("object") or {}
-        sender = _sender_str(obj.get("sentBy"))
+        sender = _sender_phone(obj.get("sentBy"))
         if not _same_phone(sender, self._s.approver_phone or ""):
             self.rejected_senders += 1
             log.info("photon: ignored message from non-approver")
@@ -265,9 +265,13 @@ class PhotonChannel:
 
         A fresh process (e.g. `bureau run` spawned by the service) has seen no live event, but the
         approver's earlier text is still in `GET /messages`. Inbound items carry `space.id`,
-        `receivedBy.id` (our line) and `sentBy.handle`. With APPROVER_PHONE set we match on it; without,
-        we accept a single distinct human sender in direct spaces (ambiguity => stay unresolved).
+        `receivedBy.id` (our line) and `sentBy.handle`. APPROVER_PHONE is required (unset => unresolved,
+        fail-closed) and only the approver's newest message in a direct space is used.
         """
+        approver = self._s.approver_phone or ""
+        if not approver:
+            log.warning("photon: APPROVER_PHONE unset; refusing to guess the approval recipient")
+            return False
         headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
         http = self._http or _new_http()
         try:
@@ -281,7 +285,7 @@ class PhotonChannel:
         except Exception as e:  # network/shape trouble => caller raises the friendly error
             log.warning("photon: thread lookup failed: %s", type(e).__name__)
             return False
-        found = pick_thread(items, self._s.approver_phone or "")
+        found = pick_thread(items, approver)
         if not found:
             return False
         self.space_id, self.sender_id = found

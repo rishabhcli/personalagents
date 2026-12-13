@@ -300,7 +300,7 @@ async def test_wrong_sender_ignored():
     ch = _photon()
     ch.run_active = True
     ch.handle_event(_event("+14155550123", "YES 4821", mid="m1"))
-    ch.handle_event(_event({"id": "+14155550199"}, "YES 4821", mid="m2"))
+    ch.handle_event(_event({"id": "pho_usr_h", "handle": "+14155550199"}, "YES 4821", mid="m2"))
     got = await asyncio.wait_for(ch.replies().__anext__(), 1)
     assert got == ("+14155550199", "YES 4821")
     assert ch._replies.empty()
@@ -408,12 +408,101 @@ async def test_photon_send_resolves_thread_from_history():
     assert calls[1][2]["spaceId"] == "pho_spc_direct" and calls[1][2]["senderId"] == "pho_usr_line"
 
 
-def test_pick_thread_filters_approver_and_ambiguity():
+def _msg(handle, space, kind="direct", stamp="2026-12-13T10:00:00Z", sender_kind="human", ours="pho_usr_line"):
+    return {
+        "createdAt": stamp,
+        "sentBy": {"id": "pho_usr_x", "handle": handle, "kind": sender_kind},
+        "receivedBy": {"id": ours, "kind": "agent"},
+        "space": {"id": space, "kind": kind},
+    }
+
+
+APPROVER = "+14155550199"
+
+
+def test_pick_thread_filters_approver():
     from personalagents.bureau.approval import pick_thread
 
     items = _fixture_messages()["items"]
-    assert pick_thread(items, "+14155550199") == ("pho_spc_direct", "pho_usr_line")
+    assert pick_thread(items, APPROVER) == ("pho_spc_direct", "pho_usr_line")
     assert pick_thread(items, "+14155550123") is None
-    assert pick_thread(items, "") == ("pho_spc_direct", "pho_usr_line")  # single human sender
-    other = {**items[0], "sentBy": {**items[0]["sentBy"], "handle": "+14155550123"}}
-    assert pick_thread([*items, other], "") is None  # ambiguous without APPROVER_PHONE
+
+
+def test_pick_thread_requires_approver_phone():
+    from personalagents.bureau.approval import pick_thread
+
+    assert pick_thread(_fixture_messages()["items"], "") is None
+
+
+def test_pick_thread_newest_direct_space_wins_over_other_sender_and_group():
+    from personalagents.bureau.approval import pick_thread
+
+    items = [
+        _msg(APPROVER, "spc_old", stamp="2026-12-13T09:00:00Z"),
+        _msg(APPROVER, "spc_new", stamp="2026-12-13T11:00:00Z"),
+        _msg(APPROVER, "spc_group", kind="group", stamp="2026-12-13T12:00:00Z"),
+        _msg(APPROVER, "spc_nokind", kind=None, stamp="2026-12-13T12:30:00Z"),
+        _msg("+14155550123", "spc_other", stamp="2026-12-13T13:00:00Z"),
+    ]
+    assert pick_thread(items, APPROVER) == ("spc_new", "pho_usr_line")
+
+
+def test_pick_thread_skips_our_own_outbound():
+    from personalagents.bureau.approval import pick_thread
+
+    items = [
+        _msg(APPROVER, "spc_in", stamp="2026-12-13T09:00:00Z"),
+        _msg(APPROVER, "spc_out", stamp="2026-12-13T10:00:00Z", sender_kind="agent"),
+    ]
+    assert pick_thread(items, APPROVER) == ("spc_in", "pho_usr_line")
+
+
+def _no_approver_channel(http):
+    s = SimpleNamespace(photon_api_key="k", photon_project_id="pho_prj_x", approver_phone="")
+    return PhotonChannel(s, http=http)
+
+
+@pytest.mark.anyio
+async def test_send_raises_when_approver_phone_unset():
+    class Http:
+        async def get(self, *a, **k):
+            raise AssertionError("must not even look up history")
+
+        async def post(self, *a, **k):
+            raise AssertionError("must not send")
+
+    ch = _no_approver_channel(Http())
+    assert await ch.resolve_thread() is False
+    with pytest.raises(RuntimeError, match="thread not open"):
+        await ch.send("approve?")
+
+
+@pytest.mark.anyio
+async def test_send_raises_when_history_lookup_fails():
+    class Http:
+        async def get(self, *a, **k):
+            raise OSError("boom")
+
+        async def post(self, *a, **k):
+            raise AssertionError("must not send")
+
+    ch = _photon()
+    ch._http = Http()
+    assert await ch.resolve_thread() is False
+    with pytest.raises(RuntimeError, match="thread not open"):
+        await ch.send("approve?")
+
+
+@pytest.mark.anyio
+async def test_handle_event_real_shape_accepts_approver_rejects_other():
+    ch = _photon()
+    real = {"id": "pho_usr_human123", "handle": APPROVER, "kind": "human"}
+    ch.handle_event(_event(real, "hello"))
+    assert await asyncio.wait_for(ch.next_objective(), 1) == "hello"
+    assert ch.rejected_senders == 0 and ch.space_id == "sp1"
+    other = {"id": "pho_usr_other", "handle": "+14155550123", "kind": "human"}
+    ch.handle_event(_event(other, "YES 1"))
+    assert ch.rejected_senders == 1
+    # an opaque id alone (no phone handle) never authenticates
+    ch.handle_event(_event({"id": "pho_usr_4155550199"}, "YES 1"))
+    assert ch.rejected_senders == 2
