@@ -1,0 +1,78 @@
+"""`bureau serve`: the always-on Bureau Live service (request queue + dashboard on :8800)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+
+from personalagents.bureau import cli
+
+
+@cli.register_group
+def _serve_group(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser("serve", help="always-on service: queue iMessage/email/dashboard requests, run them in turn")
+    p.add_argument("--port", type=int, default=8800)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--size", choices=["small", "stage", "full"], default="small")
+    p.add_argument("--sandbox", choices=["host", "smol"], default="host")
+    p.add_argument("--approval", default="photon,email,ui", help="comma list passed to each run (ui,photon,email)")
+    p.add_argument("--lessons", default=None, help="lessons.json for runs; auto = runs/lessons.json")
+    p.add_argument("--no-photon", action="store_true", help="do not listen for iMessage requests")
+    p.add_argument("--no-email", action="store_true", help="do not poll the Primitive inbox")
+    p.add_argument("--gateway-url", default="http://127.0.0.1:8790/", help="where each run's Mission Control lives")
+    p.add_argument("--public-url", default=None, help="dashboard URL to put in replies (default localhost:PORT)")
+    p.add_argument("--db", default="runs/service.db")
+    p.set_defaults(func=cmd_serve)
+
+
+def cmd_serve(a: argparse.Namespace) -> int:
+    import uvicorn
+
+    from personalagents.bureau.approval import PhotonChannel
+    from personalagents.bureau.service import Service, ServiceConfig, create_app
+    from personalagents.bureau.settings import BureauSettings
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    s = BureauSettings.from_env()
+    names = [n for n in a.approval.split(",") if n]
+    photon = None if a.no_photon else (PhotonChannel(s) if s.photon_api_key and s.approver_phone else None)
+    email_client = None
+    approver_email = None
+    if not a.no_email:
+        from personalagents.bureau import email_channel as ec
+
+        approver_email = ec._approver(s)
+        if approver_email and ec.PrimitiveClient(s)._key:
+            email_client = ec.PrimitiveClient(s)
+    if photon is None and "photon" in names:
+        names.remove("photon")
+    if email_client is None and "email" in names:
+        names.remove("email")
+    if "ui" not in names:
+        names.append("ui")
+    lessons = a.lessons
+    if lessons == "auto":
+        from pathlib import Path
+
+        lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
+    cfg = ServiceConfig(
+        size=a.size,
+        sandbox=a.sandbox,
+        approval=",".join(names),
+        lessons=lessons,
+        port=a.port,
+        gateway_url=a.gateway_url,
+        public_url=a.public_url,
+        db_path=a.db,
+    )
+    svc = Service(cfg, settings=s, photon=photon, email_client=email_client, approver_email=approver_email)
+    print(
+        f"Bureau Live on http://{a.host}:{a.port}/  photon={'on' if photon else 'off'} "
+        f"email={'on' if email_client else 'off'} approval={cfg.approval}"
+    )
+    try:
+        uvicorn.run(create_app(svc), host=a.host, port=a.port, log_level="warning")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    return 0

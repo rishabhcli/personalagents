@@ -1,0 +1,38 @@
+2026-12-13 11:59:14,982 httpx2 HTTP Request: POST https://api.openai.com/v1/responses "HTTP/1.1 200 OK"
+2026-12-13 11:59:17,484 httpx2 HTTP Request: POST https://api.openai.com/v1/responses "HTTP/1.1 200 OK"
+2026-12-13 11:59:20,928 httpx2 HTTP Request: POST https://api.openai.com/v1/responses "HTTP/1.1 200 OK"
+2026-12-13 12:04:12,879 httpx2 HTTP Request: POST https://bedrock-mantle.us-east-2.api.aws/v1/chat/completions "HTTP/1.1 200 OK"
+2026-12-13 12:04:12,962 httpx2 HTTP Request: POST https://bedrock-mantle.us-east-2.api.aws/v1/chat/completions "HTTP/1.1 200 OK"
+2026-12-13 12:04:13,644 httpx2 HTTP Request: POST https://api.openai.com/v1/responses "HTTP/1.1 200 OK"
+{
+  "run_id": "bureau-small-1-20261213-115912",
+  "status": "stopped: deadline",
+  "elapsed_s": 300.1,
+  "agents_total": 30,
+  "agents_by_role": {
+    "executor": 6,
+    "helper": 22,
+    "lead": 1,
+    "verifier": 1
+  },
+  "tasks_by_status": {
+    "blocked": 1,
+    "claimed": 2,
+    "done": 18,
+    "open": 1,
+    "verified": 13
+  },
+  "commits_by_status": {
+    "checks_failed": 15,
+    "executed": 1,
+    "failed": 5
+  },
+  "batches": {
+    "approved": 2
+  },
+  "landed": 0,
+  "openai_usd": 1.6292,
+  "bedrock_usd": 0.0,
+  "run_dir": "/repo/runs/bureau-small-1-20261213-115912"
+}
+run_id: bureau-small-1-20261213-115912  (next: bureau improve --run bureau-small-1-20261213-115912)

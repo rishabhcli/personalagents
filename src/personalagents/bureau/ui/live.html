@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bureau Live</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--line:#26304a;--fg:#f2f5fa;--dim:#8f9bb5;--blue:#4da3ff;--green:#3ddc84;--teal:#2fd4c0;--amber:#ffb020;--red:#ff5c5c;--gray:#5b6680;--violet:#b38cff}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:16px/1.3 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+#app{display:grid;grid-template-columns:clamp(320px,30vw,460px) minmax(0,1fr);gap:8px;height:100vh;padding:8px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.panel>h2{margin:0;padding:6px 12px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;flex:none}
+.brand{font-weight:800;letter-spacing:.14em;color:var(--blue);font-size:20px}
+#feed{flex:1;min-height:0;overflow:auto}
+#new{display:flex;gap:6px;padding:8px;border-bottom:1px solid var(--line);flex:none}
+#new input{flex:1;min-width:0;font:16px inherit;background:#0b0e14;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+#new input:focus{outline:2px solid var(--blue)}
+#new button{font:700 15px inherit;background:var(--blue);color:#001;border:0;border-radius:6px;padding:0 14px;cursor:pointer}
+.req{padding:10px 12px;border-bottom:1px solid #1a2132;border-left:4px solid var(--gray)}
+.req.running{border-left-color:var(--blue);background:#14203a}
+.req.done{border-left-color:var(--green)}
+.req.failed{border-left-color:var(--red)}
+.req .top{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--dim)}
+.req .ch{font-weight:700;color:var(--fg)}
+.req .when{margin-left:auto}
+.req .txt{font-size:17px;font-weight:600;margin:4px 0;overflow-wrap:anywhere;max-height:4.2em;overflow:hidden}
+.req .out{font-size:14px;color:var(--dim)}
+.pill{font-size:12px;font-weight:700;padding:1px 9px;border-radius:99px;color:#001;text-transform:uppercase;letter-spacing:.04em}
+.pill.queued{background:var(--gray);color:var(--fg)}.pill.running{background:var(--blue)}.pill.done{background:var(--green)}.pill.failed{background:var(--red)}
+@keyframes pulse{50%{opacity:.45}}
+.pill.running{animation:pulse 1.4s infinite}
+#main{position:relative}
+#main iframe{flex:1;border:0;width:100%;min-height:0;background:var(--bg)}
+#idle{position:absolute;inset:34px 0 0 0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:var(--panel);text-align:center;padding:24px}
+#idle .big{font-size:clamp(26px,3.4vw,46px);font-weight:800}
+#idle .sub{color:var(--dim);font-size:18px;max-width:42em}
+#card{display:none;border:1px solid var(--line);border-radius:10px;padding:16px 22px;background:#0f1522;min-width:min(520px,90%);text-align:left}
+#card .k{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+#card .v{font-size:22px;font-weight:700;margin:3px 0 10px}
+#card .v.ok{color:var(--green)}#card .v.bad{color:var(--red)}
+#conn{position:fixed;right:10px;bottom:4px;font-size:11px;color:var(--dim)}
+.empty{color:var(--dim);padding:18px;font-size:15px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="panel">
+    <h2><span class="brand">BUREAU LIVE</span><span id="count">0 requests</span></h2>
+    <form id="new"><input id="text" autocomplete="off" placeholder="New request, e.g. cancel my unused subscriptions"><button>Send</button></form>
+    <div id="feed"><div class="empty">No requests yet. Text the line, email the inbox, or use the box above.</div></div>
+  </div>
+  <div class="panel" id="main">
+    <h2><span id="mtitle">Mission Control</span><span id="mstat">idle</span></h2>
+    <iframe id="mc" title="Mission Control" src="about:blank"></iframe>
+    <div id="idle">
+      <div class="big" id="idle-big">Waiting for a request</div>
+      <div class="sub" id="idle-sub">Text the Bureau line, email the inbox, or type a request on the left. The swarm will appear here the moment it starts.</div>
+      <div id="card"><div class="k">last run</div><div class="v" id="c-status">-</div>
+        <div class="k">outcome</div><div class="v" id="c-line">-</div>
+        <div class="k">run</div><div class="v" id="c-run" style="font:15px ui-monospace,Menlo,monospace">-</div></div>
+    </div>
+  </div>
+</div>
+<div id="conn"></div>
+<script>
+const $=id=>document.getElementById(id);
+const ICON={imessage:"💬 iMessage",email:"✉ email",ui:"▣ dashboard"};
+let reqs=new Map(), status={active:null,last:null,queued:0,gateway_url:"http://127.0.0.1:8790/"}, loaded=null, reloaded=false;
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+function ago(t){const d=Math.max(0,Date.now()/1000-t);if(d<10)return"just now";if(d<90)return Math.round(d)+"s ago";if(d<5400)return Math.round(d/60)+"m ago";return Math.round(d/3600)+"h ago"}
+function usd(c){return"$"+((c||0)/100).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}
+function line(o){
+  if(!o)return"";
+  const n=o.landed||0;let b=[n+" chore"+(n===1?"":"s")+" landed"];
+  if(o.savings_cents)b.push("saves "+usd(o.savings_cents)+"/mo");
+  if(o.cap_cents)b.push("spent "+usd(o.spent_cents)+" of "+usd(o.cap_cents)+" cap");
+  if(o.receipt_emailed)b.push("receipt emailed");
+  return b.join(" · ");
+}
+function renderFeed(){
+  const list=[...reqs.values()].sort((a,b)=>b.id-a.id);
+  $("count").textContent=list.length+" request"+(list.length===1?"":"s");
+  if(!list.length){$("feed").innerHTML='<div class="empty">No requests yet. Text the line, email the inbox, or use the box above.</div>';return}
+  $("feed").innerHTML=list.map(r=>{
+    const o=r.outcome;
+    let out="";
+    if(r.status==="running")out="working"+(r.run_id?" · "+esc(r.run_id):"…");
+    else if(o)out=(r.status==="failed"?esc(o.status)+" · ":"")+esc(line(o));
+    else if(r.status==="queued")out="waiting in line";
+    return '<div class="req '+r.status+'"><div class="top"><span class="ch">'+(ICON[r.channel]||esc(r.channel))+'</span><span>'+esc(r.sender)+'</span><span class="when" data-t="'+r.received_at+'">'+ago(r.received_at)+'</span></div>'+
+      '<div class="txt">'+esc(r.text)+'</div><div class="top"><span class="pill '+r.status+'">'+r.status+'</span><span class="out">'+out+'</span></div></div>'}).join("");
+}
+function renderMain(){
+  const a=status.active, l=status.last, mc=$("mc");
+  if(a){
+    $("idle").style.display="none";
+    $("mstat").textContent="running request #"+a.request_id;
+    $("mtitle").textContent="Mission Control"+(a.run_id?" · "+a.run_id:"");
+    if(loaded!==a.request_id){loaded=a.request_id;reloaded=false;setTimeout(()=>{mc.src=status.gateway_url},1500)} // new run: let its gateway come up
+    else if(a.run_id&&!reloaded){reloaded=true;mc.src=status.gateway_url} // reload once the run id is known
+  }else{
+    loaded=null;
+    $("idle").style.display="flex";
+    $("mstat").textContent="idle";$("mtitle").textContent="Mission Control";
+    mc.src="about:blank";
+    $("idle-big").textContent=l?"Last run finished":"Waiting for a request";
+    if(l){
+      const o=l.outcome||{},ok=o.status==="done";
+      $("card").style.display="block";
+      $("c-status").textContent=(ok?"done":(o.status||"failed"));$("c-status").className="v "+(ok?"ok":"bad");
+      $("c-line").textContent=line(o)||"-";$("c-run").textContent=(l.run_id||"-")+(l.request_id?"  ·  request #"+l.request_id:"");
+      $("idle-sub").textContent=status.queued?status.queued+" more in the queue, starting next.":"Send another request any time.";
+    }else{$("card").style.display="none"}
+  }
+}
+function apply(ev){
+  if(ev.type==="snapshot"){reqs=new Map(ev.requests.map(r=>[r.id,r]))}
+  else if(ev.type==="request"){reqs.set(ev.request.id,ev.request)}
+  if(ev.type==="snapshot"||ev.type==="status"){status={active:ev.active,last:ev.last,queued:ev.queued,gateway_url:ev.gateway_url||status.gateway_url}}
+  renderFeed();renderMain();
+}
+function connect(){
+  const es=new EventSource("/api/events");
+  es.onopen=()=>{$("conn").textContent=""};
+  es.onmessage=m=>{try{apply(JSON.parse(m.data))}catch(e){}};
+  es.onerror=()=>{$("conn").textContent="reconnecting…"};
+}
+$("new").addEventListener("submit",async e=>{
+  e.preventDefault();const t=$("text").value.trim();if(!t)return;
+  $("text").value="";
+  try{const r=await fetch("/api/requests",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:t})});
+    if(!r.ok)$("conn").textContent="request rejected ("+r.status+")"}catch(err){$("conn").textContent="send failed"}
+});
+setInterval(()=>{document.querySelectorAll(".when").forEach(e=>{e.textContent=ago(+e.dataset.t)})},10000);
+connect();
+</script>
+</body>
+</html>

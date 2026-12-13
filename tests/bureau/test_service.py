@@ -1,0 +1,347 @@
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from personalagents.bureau import service as svc
+from personalagents.bureau.approval import PhotonChannel
+
+FIX = Path(__file__).parent / "fixtures" / "service"
+PHONE = "+14155550123"
+STDOUT = (FIX / "run-stdout.txt").read_text()
+SETTINGS = SimpleNamespace(approver_phone=PHONE, photon_api_key="k", photon_project_id="p")
+
+
+def photon_event(text, sender=PHONE):
+    return {
+        "type": "message.received",
+        "data": {
+            "object": {
+                "sentBy": {"address": sender},
+                "space": {"id": "sp1"},
+                "receivedBy": {"id": "me"},
+                "content": {"text": text},
+            }
+        },
+    }
+
+
+class FakePhoton(PhotonChannel):
+    def __init__(self):
+        super().__init__(SETTINGS)
+        self.sent: list[str] = []
+
+    async def send(self, text):
+        self.sent.append(text)
+
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+
+class FakeEmailClient:
+    def __init__(self):
+        self.sent: list[tuple] = []
+        self.emails: list = []
+
+    def send(self, to, subject, body):
+        self.sent.append((to, subject, body))
+        return "<m1>"
+
+
+def make(runner=None, photon=None, email=None, **cfg):
+    c = svc.ServiceConfig(db_path=":memory:", **cfg)
+    return svc.Service(
+        c, settings=SETTINGS, photon=photon, email_client=email, approver_email="kai@example.com", runner=runner
+    )
+
+
+def ok_runner(stdout=STDOUT, rc=1, log=None, gate=None):
+    async def run(req, argv, on_run_id):
+        if log is not None:
+            log.append((req["id"], argv))
+        on_run_id("bureau-small-1-20261213-115912")
+        if gate is not None:
+            await gate.wait()
+        return svc.RunResult(rc, stdout)
+
+    return run
+
+
+def test_mask_sender():
+    assert svc.mask_sender("imessage", PHONE) == "***0123"
+    assert svc.mask_sender("email", "Kai.Smith@Example.com") == "K***@example.com"
+    assert svc.mask_sender("ui", None) == "dashboard"
+    assert PHONE[-7:] not in svc.mask_sender("imessage", PHONE)
+
+
+def test_parse_run_output_fixture():
+    p = svc.parse_run_output(STDOUT)
+    assert p["run_id"] == "bureau-small-1-20261213-115912"
+    assert p["summary"]["status"] == "stopped: deadline"
+    assert p["summary"]["landed"] == 0
+    o = svc.build_outcome(p, 1)
+    assert o["status"] == "stopped: deadline" and o["landed"] == 0 and o["receipt_emailed"] is False
+    assert svc.parse_run_output("no summary here") == {"run_id": None, "summary": None}
+
+
+def test_outcome_line():
+    o = {
+        "status": "done",
+        "landed": 3,
+        "savings_cents": 4796,
+        "spent_cents": 8200,
+        "cap_cents": 30000,
+        "receipt_emailed": True,
+    }
+    assert svc.outcome_line(o) == "Done: 3 chores landed, saves $47.96/mo, spent $82.00 of $300.00 cap, receipt emailed"
+    assert svc.outcome_line({"status": "stopped: deadline", "landed": 1}).startswith(
+        "Run stopped: deadline: 1 chore landed"
+    )
+
+
+def test_approval_shaped_ignored_others_queued_even_during_run():
+    async def go():
+        ph = FakePhoton()
+        gate = asyncio.Event()
+        s = make(ok_runner(gate=gate), photon=ph)
+        await s.start()
+        for t in ["YES 1234", "no 4821", "  yes, 1234!  ", "cancel my gym membership"]:
+            ph.handle_event(photon_event(t))
+        ph.handle_event(photon_event("pay the electric bill", sender="+14155559999"))  # not the approver
+        await asyncio.sleep(0.2)
+        assert [r["text"] for r in s.store.list()] == ["cancel my gym membership"]
+        assert s.active and s.active["request_id"] == 1  # running now
+        ph.handle_event(photon_event("YES 9999"))
+        ph.handle_event(photon_event("also dispute the $40 charge"))  # queued while a run is active
+        await asyncio.sleep(0.2)
+        texts = {r["text"]: r["status"] for r in s.store.list()}
+        assert texts == {"cancel my gym membership": "running", "also dispute the $40 charge": "queued"}
+        gate.set()
+        await asyncio.sleep(0.3)
+        await s.stop()
+
+    asyncio.run(go())
+
+
+def test_runs_are_sequential_and_outcome_stored():
+    async def go():
+        log: list = []
+        order: list = []
+        s = make(ok_runner(log=log), size="stage", sandbox="smol", lessons="runs/lessons.json")
+
+        orig = s.run_one
+
+        async def traced(req):
+            order.append(("start", req["id"], s.store.count("running")))
+            await orig(req)
+            order.append(("end", req["id"]))
+
+        s.run_one = traced
+        await s.start()
+        for t in ["one", "two", "three"]:
+            await s.submit("ui", None, t)
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if s.store.count("done") + s.store.count("failed") == 3:
+                break
+        await s.stop()
+        assert [e[1] for e in order if e[0] == "start"] == [1, 2, 3]
+        assert order == [("start", 1, 0), ("end", 1), ("start", 2, 0), ("end", 2), ("start", 3, 0), ("end", 3)]
+        argv = log[0][1]
+        assert argv[argv.index("--objective") + 1] == "one"
+        assert argv[argv.index("--size") + 1] == "stage" and "smol" in argv and "--lessons" in argv
+        r = s.store.get(1)
+        assert r["run_id"] == "bureau-small-1-20261213-115912"
+        assert r["status"] == "failed"  # the recorded run stopped at its deadline
+        assert r["outcome"]["status"] == "stopped: deadline"
+
+    asyncio.run(go())
+
+
+def test_done_run_status_and_crashing_runner_does_not_stop_queue():
+    done_out = STDOUT.replace("stopped: deadline", "done").replace('"landed": 0', '"landed": 2')
+
+    async def go():
+        calls = []
+
+        async def runner(req, argv, cb):
+            calls.append(req["id"])
+            if req["id"] == 1:
+                raise RuntimeError("boom")
+            return svc.RunResult(0, done_out)
+
+        s = make(runner)
+        await s.start()
+        await s.submit("ui", None, "a")
+        await s.submit("ui", None, "b")
+        for _ in range(60):
+            await asyncio.sleep(0.05)
+            if s.store.count("queued") == 0 and s.active is None:
+                break
+        await s.stop()
+        assert s.store.get(1)["status"] == "failed" and "crashed" in s.store.get(1)["outcome"]["status"]
+        assert s.store.get(2)["status"] == "done" and s.store.get(2)["outcome"]["landed"] == 2
+        assert s.last["request_id"] == 2
+
+    asyncio.run(go())
+
+
+def test_replies_limited_to_three_and_ordered():
+    async def go():
+        ph = FakePhoton()
+        s = make(ok_runner(), photon=ph)
+        await s.start()
+        ph.handle_event(photon_event("cancel streaming"))
+        await asyncio.sleep(0.4)
+        await s.stop()
+        assert len(ph.sent) == 3
+        assert ph.sent[0].startswith("On it") and "http://localhost:8800/" in ph.sent[0]
+        assert ph.sent[1] == "Working on it: bureau-small-1-20261213-115912"
+        assert ph.sent[2].startswith("Run stopped: deadline")
+        req = s.store.get(1)
+        assert req["replies"] == 3
+        # a fourth send is refused by the store
+        assert await s._reply(req, "extra", "spam") is False
+        assert len(ph.sent) == 3
+
+    asyncio.run(go())
+
+
+def test_second_request_says_queued_number():
+    async def go():
+        ph = FakePhoton()
+        gate = asyncio.Event()
+        s = make(ok_runner(gate=gate), photon=ph)
+        await s.start()
+        ph.handle_event(photon_event("first"))
+        await asyncio.sleep(0.1)
+        ph.handle_event(photon_event("second"))
+        await asyncio.sleep(0.1)
+        assert any(t.startswith("Got it — queued #2") for t in ph.sent)
+        gate.set()
+        await asyncio.sleep(0.2)
+        await s.stop()
+
+    asyncio.run(go())
+
+
+def test_ui_requests_get_no_texts_and_email_replies_go_to_approver():
+    async def go():
+        ph = FakePhoton()
+        em = FakeEmailClient()
+        s = make(ok_runner(), photon=ph, email=em)
+        await s.submit("ui", None, "from the dashboard")
+        assert ph.sent == [] and em.sent == []
+        await s.submit("email", "kai@example.com", "from email", external_id="e1")
+        assert len(em.sent) == 1 and em.sent[0][0] == "kai@example.com" and "queued #2" in em.sent[0][2]
+        assert ph.sent == []
+
+    asyncio.run(go())
+
+
+def test_email_intake_dedup_and_masking(monkeypatch):
+    from personalagents.bureau import email_channel as ec
+
+    objs = [ec.Objective(text="cancel gym", email_id="e1", subject="s", sender="kai@example.com")]
+    monkeypatch.setattr(ec, "intake", lambda client, since, approver=None, settings=None: objs)
+
+    async def go():
+        s = make(email=FakeEmailClient())
+        assert await s.poll_email_once() == 1
+        assert await s.poll_email_once() == 0  # same email id: not queued twice
+        r = s.store.list()[0]
+        assert r["channel"] == "email" and r["sender"] == "k***@example.com"
+
+    asyncio.run(go())
+
+
+def test_sse_snapshot_then_events_on_status_change():
+    async def go():
+        s = make(ok_runner())
+        await s.start()
+        it = s.sse_iter(heartbeat_s=5)
+        first = json.loads((await it.__anext__())[6:])
+        assert first["type"] == "snapshot" and first["requests"] == []
+        await s.submit("ui", None, "do the thing")
+        seen = []
+        for _ in range(12):
+            ev = json.loads((await asyncio.wait_for(it.__anext__(), 2))[6:])
+            seen.append((ev["type"], (ev.get("request") or {}).get("status")))
+            if seen[-1] == ("request", "failed"):
+                break
+        await it.aclose()
+        await s.stop()
+        assert ("request", "queued") in seen and ("request", "running") in seen and ("request", "failed") in seen
+        assert (
+            seen.index(("request", "queued")) < seen.index(("request", "running")) < seen.index(("request", "failed"))
+        )
+
+    asyncio.run(go())
+
+
+def test_sse_heartbeat():
+    async def go():
+        s = make(ok_runner())
+        it = s.sse_iter(heartbeat_s=0.05)
+        await it.__anext__()
+        assert (await it.__anext__()).startswith(": ping")
+        await it.aclose()
+
+    asyncio.run(go())
+
+
+def test_http_api_and_page(tmp_path):
+    blocked = asyncio.Event()  # never set: the run stays "running" so the test sees queued/running states
+
+    async def hang(req, argv, cb):
+        await blocked.wait()
+
+    s = svc.Service(svc.ServiceConfig(db_path=str(tmp_path / "service.db")), runner=hang)
+    with TestClient(svc.create_app(s)) as c:
+        page = c.get("/")
+        assert page.status_code == 200 and "BUREAU LIVE" in page.text and "/api/events" in page.text
+        assert "http://" not in page.text.replace("http://127.0.0.1:8790/", "").replace("http://www.w3.org", "")
+        assert c.post("/api/requests", json={"text": "  "}).status_code == 400
+        r = c.post("/api/requests", json={"text": "cancel unused subscriptions"})
+        assert r.status_code == 202 and r.json()["request"]["channel"] == "ui"
+        c.post("/api/requests", json={"text": "pay rent"})
+        feed = c.get("/api/requests").json()
+        assert [x["text"] for x in feed["requests"]] == ["pay rent", "cancel unused subscriptions"]  # newest first
+        assert feed["requests"][0]["sender"] == "dashboard"
+        assert c.get("/api/status").json()["gateway_url"].endswith(":8790/")
+    # persisted; a restart marks the interrupted run failed instead of leaving it running
+    con = sqlite3.connect(tmp_path / "service.db")
+    assert con.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 2
+    con.close()
+    s2 = svc.Service(svc.ServiceConfig(db_path=str(tmp_path / "service.db")), runner=hang)
+    assert s2.store.fail_stale_running() <= 1
+    assert s2.store.count("running") == 0
+
+
+def test_no_full_sender_stored(tmp_path):
+    async def go():
+        ph = FakePhoton()
+        s = svc.Service(
+            svc.ServiceConfig(db_path=str(tmp_path / "s.db")), settings=SETTINGS, photon=ph, runner=ok_runner()
+        )
+        await s.submit("imessage", PHONE, "hello")
+        await s.submit("email", "kai@example.com", "hi", external_id="x")
+        s.store.close()
+
+    asyncio.run(go())
+    blob = (tmp_path / "s.db").read_bytes()
+    assert PHONE.encode() not in blob and b"kai@example.com" not in blob
+
+
+@pytest.mark.parametrize(
+    "text,expected", [("YES 1234", True), ("no 12", True), ("yes please", False), ("cancel 3 things", False)]
+)
+def test_is_approval_shaped(text, expected):
+    assert svc.is_approval_shaped(text) is expected

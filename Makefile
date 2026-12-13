@@ -5,7 +5,7 @@ MODEL ?= openai/gpt-6.3-astra
 TASK ?= pay-rent
 LOAD_ENV := set -a; [ -f .env ] && . ./.env; set +a;
 
-.PHONY: swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
+.PHONY: live swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -56,6 +56,9 @@ clean-vms: ## stop and delete all local smol machines
 	@echo "delete one with: smolvm machine delete --name <name> --force"
 
 BUREAU = uv run python -m personalagents.bureau.cli
+
+live: ## Bureau Live: request queue + dashboard on http://localhost:8800 (make live APPROVAL=photon,email,ui)
+	$(LOAD_ENV) $(BUREAU) serve --port $${PORT:-8800} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-photon,email,ui} --lessons auto
 
 swarm: ## Bureau swarm run (make swarm SIZE=small SANDBOX=host APPROVAL=ui)
 	$(BUREAU) run --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-ui}

@@ -1,0 +1,610 @@
+"""Bureau Live: an always-on service that queues requests (iMessage, email, dashboard) and runs them one at a time.
+
+Each request becomes a `bureau run` subprocess (never in-process: a crashed run cannot take the service down).
+The service keeps a feed in `runs/service.db`, streams it to `ui/live.html` over SSE, and texts the requester at
+most three times per request: received, started, finished. Senders are masked everywhere (feed, logs, DB).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
+log = logging.getLogger("bureau.service")
+
+UI_PATH = Path(__file__).parent / "ui" / "live.html"
+MAX_REPLIES = 3
+EMAIL_POLL_S = 5.0
+RUN_ID_RE = re.compile(r"\bbureau-(?:small|stage|full)-\d+-\d{8}-\d{6}\b")
+APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*\d+\W*", re.I | re.A)
+STATUSES = ("queued", "running", "done", "failed")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  text TEXT NOT NULL,
+  received_at REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  run_id TEXT,
+  outcome_json TEXT,
+  external_id TEXT,
+  replies INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS requests_external ON requests(channel, external_id) WHERE external_id IS NOT NULL;
+"""
+
+
+# --------------------------------------------------------------------------- pure helpers
+
+
+def mask_sender(channel: str, raw: str | None) -> str:
+    """Phone: last 4 digits. Email: first letter + domain. Anything else: just the channel."""
+    raw = (raw or "").strip()
+    if channel == "email" and "@" in raw:
+        local, _, domain = raw.rpartition("@")
+        return f"{local[:1]}***@{domain.lower()}"
+    if channel == "imessage":
+        digits = re.sub(r"\D", "", raw)
+        return f"***{digits[-4:]}" if digits else "***"
+    return "dashboard" if channel == "ui" else "***"
+
+
+def is_approval_shaped(text: str) -> bool:
+    """`YES 1234` / `NO 1234`: the active run's own channel owns these, so the service ignores them."""
+    return bool(APPROVAL_SHAPED.fullmatch(text or ""))
+
+
+def parse_run_output(stdout: str) -> dict[str, Any]:
+    """Pull the summary JSON and `run_id:` line out of a `bureau run` stdout (logs may surround them)."""
+    run_id: str | None = None
+    for m in re.finditer(r"^run_id:\s*(\S+)", stdout, re.M):
+        run_id = m.group(1)
+    summary: dict[str, Any] | None = None
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"^\{\s*$", stdout, re.M):  # a top-level `{` on its own line starts the summary
+        try:
+            obj, _ = dec.raw_decode(stdout, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "run_id" in obj:
+            summary = obj
+    if summary and not run_id:
+        run_id = summary.get("run_id")
+    return {"run_id": run_id, "summary": summary}
+
+
+def _usd(cents: Any) -> str:
+    return f"${int(cents or 0) / 100:,.2f}"
+
+
+def build_outcome(parsed: dict[str, Any], returncode: int | None, extra: dict[str, Any] | None = None) -> dict:
+    s = parsed.get("summary") or {}
+    receipt = s.get("receipt") or {}
+    out: dict[str, Any] = {
+        "status": s.get("status") or ("no summary" if returncode else "unknown"),
+        "landed": int(s.get("landed") or 0),
+        "returncode": returncode,
+        "elapsed_s": s.get("elapsed_s"),
+        "openai_usd": s.get("openai_usd"),
+        "agents_total": s.get("agents_total"),
+        "receipt_emailed": bool(receipt.get("sent") and receipt.get("delivered", True)),
+    }
+    out.update(extra or {})
+    return out
+
+
+def outcome_line(o: dict[str, Any]) -> str:
+    n = int(o.get("landed") or 0)
+    bits = [f"{n} chore{'s' if n != 1 else ''} landed"]
+    if o.get("savings_cents"):
+        bits.append(f"saves {_usd(o['savings_cents'])}/mo")
+    if o.get("spent_cents") is not None and o.get("cap_cents"):
+        bits.append(f"spent {_usd(o['spent_cents'])} of {_usd(o['cap_cents'])} cap")
+    line = ", ".join(bits)
+    status = str(o.get("status") or "")
+    if status and status != "done":
+        line = f"Run {status}: {line}"
+    else:
+        line = f"Done: {line}"
+    if o.get("receipt_emailed"):
+        line += ", receipt emailed"
+    return line
+
+
+# --------------------------------------------------------------------------- store
+
+
+class RequestStore:
+    def __init__(self, path: str | Path):
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._c = sqlite3.connect(str(path), check_same_thread=False)
+        self._c.row_factory = sqlite3.Row
+        self._lock = threading.Lock()
+        with self._lock:
+            self._c.executescript(SCHEMA)
+            self._c.commit()
+
+    @staticmethod
+    def _row(r: sqlite3.Row) -> dict[str, Any]:
+        d = dict(r)
+        d["outcome"] = json.loads(d.pop("outcome_json")) if d.get("outcome_json") else None
+        d.pop("external_id", None)
+        return d
+
+    def add(
+        self, channel: str, sender: str, text: str, now: float, external_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Insert a queued request; None when `external_id` was already ingested."""
+        with self._lock:
+            try:
+                cur = self._c.execute(
+                    "INSERT INTO requests(channel, sender, text, received_at, external_id) VALUES (?,?,?,?,?)",
+                    (channel, sender, text, now, external_id),
+                )
+            except sqlite3.IntegrityError:
+                return None
+            self._c.commit()
+            return self.get_locked(cur.lastrowid)
+
+    def get_locked(self, rid: int | None) -> dict[str, Any] | None:
+        r = self._c.execute("SELECT * FROM requests WHERE id = ?", (rid,)).fetchone()
+        return self._row(r) if r else None
+
+    def get(self, rid: int) -> dict[str, Any] | None:
+        with self._lock:
+            return self.get_locked(rid)
+
+    def list(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._c.execute("SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [self._row(r) for r in rows]
+
+    def next_queued(self) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._c.execute("SELECT * FROM requests WHERE status = 'queued' ORDER BY id LIMIT 1").fetchone()
+            return self._row(r) if r else None
+
+    def count(self, status: str) -> int:
+        with self._lock:
+            return self._c.execute("SELECT COUNT(*) FROM requests WHERE status = ?", (status,)).fetchone()[0]
+
+    def update(self, rid: int, **fields: Any) -> dict[str, Any] | None:
+        if "outcome" in fields:
+            fields["outcome_json"] = json.dumps(fields.pop("outcome"))
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._lock:
+            self._c.execute(f"UPDATE requests SET {cols} WHERE id = ?", (*fields.values(), rid))  # noqa: S608
+            self._c.commit()
+            return self.get_locked(rid)
+
+    def bump_replies(self, rid: int) -> int:
+        """Atomically take one of the MAX_REPLIES slots; returns the new count, or -1 when exhausted."""
+        with self._lock:
+            cur = self._c.execute(
+                "UPDATE requests SET replies = replies + 1 WHERE id = ? AND replies < ?", (rid, MAX_REPLIES)
+            )
+            self._c.commit()
+            if cur.rowcount == 0:
+                return -1
+            return self._c.execute("SELECT replies FROM requests WHERE id = ?", (rid,)).fetchone()[0]
+
+    def fail_stale_running(self) -> int:
+        with self._lock:
+            cur = self._c.execute(
+                "UPDATE requests SET status = 'failed', outcome_json = ? WHERE status = 'running'",
+                (json.dumps({"status": "service restarted", "landed": 0}),),
+            )
+            self._c.commit()
+            return cur.rowcount
+
+    def close(self) -> None:
+        with self._lock:
+            self._c.close()
+
+
+# --------------------------------------------------------------------------- runner
+
+
+@dataclass
+class RunResult:
+    returncode: int
+    stdout: str
+
+
+Runner = Callable[[dict[str, Any], list[str], Callable[[str], None]], Awaitable[RunResult]]
+
+
+async def subprocess_runner(
+    req: dict[str, Any], argv: list[str], on_run_id: Callable[[str], None], runs_dir: Path = Path("runs")
+) -> RunResult:
+    """Run `bureau run` as a subprocess, streaming stdout to runs/service-logs/ and spotting the run id early."""
+    log_dir = runs_dir / "service-logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=os.environ.copy()
+    )
+    lines: list[str] = []
+    seen = False
+
+    def found(rid: str) -> None:
+        nonlocal seen
+        if not seen:
+            seen = True
+            on_run_id(rid)
+
+    async def poll_dirs() -> None:  # the run id is only printed at the end, but its directory appears at once
+        while not seen:
+            await asyncio.sleep(1.0)
+            with contextlib.suppress(OSError):
+                for d in runs_dir.glob("bureau-*"):
+                    if d.is_dir() and d.stat().st_mtime >= started - 1 and RUN_ID_RE.fullmatch(d.name):
+                        found(d.name)
+                        return
+
+    poller = asyncio.create_task(poll_dirs())
+    try:
+        with open(log_dir / f"request-{req['id']}.log", "w") as f:
+            assert proc.stdout is not None
+            async for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace")
+                lines.append(line)
+                f.write(line)
+                f.flush()
+                if len(lines) > 20000:
+                    del lines[:5000]
+                m = RUN_ID_RE.search(line)
+                if m:
+                    found(m.group(0))
+        rc = await proc.wait()
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        raise
+    finally:
+        poller.cancel()
+    return RunResult(rc, "".join(lines))
+
+
+# --------------------------------------------------------------------------- service
+
+
+@dataclass
+class ServiceConfig:
+    size: str = "small"
+    sandbox: str = "host"
+    approval: str = "photon,email,ui"
+    lessons: str | None = None
+    port: int = 8800
+    gateway_url: str = "http://127.0.0.1:8790/"
+    public_url: str | None = None
+    db_path: str = "runs/service.db"
+    runs_dir: str = "runs"
+    extra_run_args: list[str] = field(default_factory=list)
+
+
+class Service:
+    def __init__(
+        self,
+        cfg: ServiceConfig,
+        settings: Any = None,
+        photon: Any = None,
+        email_client: Any = None,
+        approver_email: str | None = None,
+        runner: Runner | None = None,
+        now: Callable[[], float] = time.time,
+        store: RequestStore | None = None,
+    ):
+        self.cfg = cfg
+        self.settings = settings
+        self.photon = photon
+        self.email_client = email_client
+        self.approver_email = (approver_email or os.environ.get("APPROVER_EMAIL") or "").strip().lower()
+        self.now = now
+        self.store = store or RequestStore(cfg.db_path)
+        self.runner: Runner = runner or (lambda r, a, cb: subprocess_runner(r, a, cb, Path(cfg.runs_dir)))
+        self.active: dict[str, Any] | None = None  # {request_id, run_id, started_at}
+        self.last: dict[str, Any] | None = None  # {request_id, run_id, outcome, finished_at}
+        self._subs: set[asyncio.Queue] = set()
+        self._wake = asyncio.Event()
+        self._tasks: list[asyncio.Task] = []
+        self._email_since = now()
+        self.stopping = False
+        self.replies_sent: list[tuple[int, str, str]] = []  # (request id, kind, text) — for tests and the audit
+
+    # -- URLs and status
+    @property
+    def dashboard_url(self) -> str:
+        return self.cfg.public_url or f"http://localhost:{self.cfg.port}/"
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "last": self.last,
+            "queued": self.store.count("queued"),
+            "gateway_url": self.cfg.gateway_url,
+        }
+
+    # -- events (SSE)
+    def _emit(self, event: dict[str, Any]) -> None:
+        for q in list(self._subs):
+            q.put_nowait(event)
+
+    def _emit_request(self, req: dict[str, Any] | None) -> None:
+        if req:
+            self._emit({"type": "request", "request": req})
+        self._emit({"type": "status", **self.status()})
+
+    async def sse_iter(self, heartbeat_s: float = 15.0) -> AsyncIterator[str]:
+        """Server-sent events: a snapshot first, then one event per change. Cancel to end."""
+        q: asyncio.Queue = asyncio.Queue()
+        self._subs.add(q)
+        try:
+            snap = {"type": "snapshot", "requests": self.store.list(), **self.status()}
+            yield f"data: {json.dumps(snap)}\n\n"
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), heartbeat_s)
+                except TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield f"data: {json.dumps(ev)}\n\n"
+        finally:
+            self._subs.discard(q)
+
+    # -- intake
+    async def submit(
+        self, channel: str, raw_sender: str | None, text: str, external_id: str | None = None
+    ) -> dict[str, Any] | None:
+        text = (text or "").strip()
+        if not text or (channel != "ui" and is_approval_shaped(text)):
+            return None
+        idle = self.active is None and self.store.count("queued") == 0
+        req = self.store.add(channel, mask_sender(channel, raw_sender), text, self.now(), external_id)
+        if req is None:
+            return None
+        log.info("request #%s queued via %s from %s", req["id"], channel, req["sender"])
+        self._emit_request(req)
+        n = req["id"]
+        await self._reply(
+            req, "queued", f"{'On it' if idle else f'Got it — queued #{n}'}. Follow along: {self.dashboard_url}"
+        )
+        self._wake.set()
+        return req
+
+    async def _photon_loop(self) -> None:
+        assert self.photon is not None
+        phone = getattr(self.settings, "approver_phone", None)
+        while not self.stopping:
+            text = await self.photon.next_objective()
+            await self.submit("imessage", phone, text)
+
+    async def poll_email_once(self) -> int:
+        """One Primitive poll; returns how many new requests were queued."""
+        if self.email_client is None:
+            return 0
+        from personalagents.bureau import email_channel as ec
+
+        since = self._email_since
+        self._email_since = self.now()
+        try:
+            objs = await asyncio.to_thread(
+                ec.intake, self.email_client, since - 30, self.approver_email or None, self.settings
+            )
+        except Exception as e:  # transient API trouble: keep polling, retry the same window next time
+            self._email_since = since
+            log.warning("email poll failed: %s", type(e).__name__)
+            return 0
+        queued = 0
+        for o in objs:
+            if await self.submit("email", o.sender, o.text, external_id=o.email_id):
+                queued += 1
+        return queued
+
+    async def _email_loop(self) -> None:
+        while not self.stopping:
+            await self.poll_email_once()
+            await asyncio.sleep(EMAIL_POLL_S)
+
+    # -- replies (at most MAX_REPLIES per request, enforced in the store)
+    async def _reply(self, req: dict[str, Any], kind: str, text: str) -> bool:
+        channel = req["channel"]
+        if channel == "ui" or any(r[0] == req["id"] and r[1] == kind for r in self.replies_sent):
+            return False
+        if channel == "imessage" and self.photon is None:
+            return False
+        if channel == "email" and (self.email_client is None or not self.approver_email):
+            return False
+        if self.store.bump_replies(req["id"]) < 0:
+            return False
+        try:
+            if channel == "imessage":
+                await self.photon.send(text)
+            else:
+                await asyncio.to_thread(self.email_client.send, self.approver_email, f"Bureau #{req['id']}", text)
+        except Exception as e:
+            log.warning("reply %s for #%s failed: %s", kind, req["id"], type(e).__name__)
+            return False
+        self.replies_sent.append((req["id"], kind, text))
+        return True
+
+    # -- the run queue
+    def build_argv(self, req: dict[str, Any]) -> list[str]:
+        c = self.cfg
+        argv = [
+            sys.executable,
+            "-m",
+            "personalagents.bureau.cli",
+            "run",
+            "--objective",
+            req["text"],
+            "--size",
+            c.size,
+            "--sandbox",
+            c.sandbox,
+            "--approval",
+            c.approval,
+        ]
+        if c.lessons:
+            argv += ["--lessons", c.lessons]
+        return argv + list(c.extra_run_args)
+
+    async def run_one(self, req: dict[str, Any]) -> None:
+        rid = req["id"]
+        started = self.now()
+        self.active = {"request_id": rid, "run_id": None, "started_at": started}
+        self._emit_request(self.store.update(rid, status="running"))
+        loop = asyncio.get_running_loop()
+        announced: list[str] = []
+
+        def on_run_id(run_id: str) -> None:
+            if announced or self.active is None:
+                return
+            announced.append(run_id)
+            self.active["run_id"] = run_id
+            self._emit_request(self.store.update(rid, run_id=run_id))
+            loop.create_task(self._reply(req, "start", f"Working on it: {run_id}"))
+
+        result: RunResult | None = None
+        outcome: dict[str, Any]
+        try:
+            result = await self.runner(req, self.build_argv(req), on_run_id)
+            parsed = parse_run_output(result.stdout)
+            extra = await self._receipt_figures(parsed)
+            outcome = build_outcome(parsed, result.returncode, extra)
+            run_id = parsed.get("run_id") or (announced[0] if announced else None)
+            ok = bool(parsed.get("summary")) and outcome["status"] == "done" and result.returncode == 0
+        except asyncio.CancelledError:
+            self.store.update(rid, status="failed", outcome={"status": "service stopped", "landed": 0})
+            raise
+        except Exception as e:  # a broken runner must not stop the queue
+            log.exception("run for #%s crashed", rid)
+            outcome, run_id, ok = {"status": f"crashed: {type(e).__name__}", "landed": 0}, None, False
+        updated = self.store.update(rid, status="done" if ok else "failed", run_id=run_id, outcome=outcome)
+        self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
+        self.active = None
+        self._emit_request(updated)
+        # the "Working on it" reply is spawned as a task; let it settle so the finish line is third, not racing
+        await asyncio.sleep(0)
+        await self._reply(req, "finish", outcome_line(outcome))
+
+    async def _receipt_figures(self, parsed: dict[str, Any]) -> dict[str, Any]:
+        """Spent / cap / monthly savings from the finished run's own database (never from model text)."""
+        s = parsed.get("summary") or {}
+        run_dir = s.get("run_dir")
+        if not run_dir or not (Path(run_dir) / "bureau.db").exists():
+            return {}
+        from personalagents.bureau import email_channel as ec
+
+        try:
+            data, _landed = await asyncio.to_thread(ec.run_receipt_data, Path(run_dir) / "bureau.db", s.get("run_id"))
+        except Exception as e:
+            log.warning("receipt figures unavailable: %s", type(e).__name__)
+            return {}
+        return {k: data.get(k) for k in ("spent_cents", "cap_cents", "savings_cents")}
+
+    async def _worker(self) -> None:
+        while not self.stopping:
+            req = self.store.next_queued()
+            if req is None:
+                self._wake.clear()
+                if self.store.next_queued() is None:
+                    await self._wake.wait()
+                continue
+            await self.run_one(req)
+
+    # -- lifecycle
+    async def start(self) -> None:
+        stale = self.store.fail_stale_running()
+        if stale:
+            log.warning("%d request(s) were running when the service last stopped: marked failed", stale)
+        self._tasks.append(asyncio.create_task(self._worker()))
+        if self.photon is not None:
+            try:
+                await self.photon.start()
+                self._tasks.append(asyncio.create_task(self._photon_loop()))
+            except Exception as e:
+                log.warning("photon unavailable: %s", type(e).__name__)
+        if self.email_client is not None:
+            self._tasks.append(asyncio.create_task(self._email_loop()))
+
+    async def stop(self) -> None:
+        self.stopping = True
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self._tasks.clear()
+        if self.photon is not None:
+            with contextlib.suppress(Exception):
+                await self.photon.stop()
+
+
+# --------------------------------------------------------------------------- web app
+
+
+def create_app(service: Service):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await service.start()
+        try:
+            yield
+        finally:
+            await service.stop()
+
+    app = FastAPI(title="Bureau Live", lifespan=lifespan)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> str:
+        return UI_PATH.read_text()
+
+    @app.get("/api/requests")
+    async def requests_feed() -> JSONResponse:
+        return JSONResponse({"requests": service.store.list(), **service.status()})
+
+    @app.post("/api/requests")
+    async def new_request(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "json body required") from None
+        text = str((body or {}).get("text") or "").strip() if isinstance(body, dict) else ""
+        if not text or len(text) > 2000:
+            raise HTTPException(400, "text required (max 2000 chars)")
+        req = await service.submit("ui", None, text)
+        return JSONResponse({"request": req}, status_code=202)
+
+    @app.get("/api/status")
+    async def status() -> JSONResponse:
+        return JSONResponse(service.status())
+
+    @app.get("/api/events")
+    async def events() -> StreamingResponse:
+        return StreamingResponse(
+            service.sse_iter(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    return app
