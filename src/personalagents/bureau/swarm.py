@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from . import outcomes
 from .broker import CycleError, FanoutExceeded, _j
 
-# Propagated through asyncio.to_thread. The agent cannot choose the identity.
+# Set per request by the gateway. Broker work runs inline in that context. The agent cannot choose the identity.
 assignment = ContextVar("assignment", default=None)
 
 

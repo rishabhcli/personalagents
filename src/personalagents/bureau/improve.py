@@ -145,12 +145,12 @@ class TraceBridge:
     async def run(self) -> None:
         while not self._stop.is_set():
             try:
-                await asyncio.to_thread(self.poll_once)
+                self.poll_once()
             except Exception:  # never take the run down, but count it so a dead bridge is visible
                 self.errors += 1
             await asyncio.sleep(self.poll_s)
         try:  # drain once more so late events are not lost
-            await asyncio.to_thread(self.poll_once)
+            self.poll_once()
         except Exception:
             self.errors += 1
 

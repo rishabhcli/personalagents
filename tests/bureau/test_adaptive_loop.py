@@ -230,3 +230,42 @@ def test_restart_after_handoff_does_not_reseed(tmp_path):
     assert c.execute("SELECT COUNT(*) FROM tasks WHERE kind='objective'").fetchone()[0]==1
     assert c.execute("SELECT COUNT(*) FROM world_writes").fetchone()[0]==0
     c.close()
+
+
+def test_broker_connection_is_only_used_on_the_event_loop_thread(tmp_path, monkeypatch):
+    """The gateway, swarm, scheduler and trace bridge share one SQLite connection. Statements from worker
+    threads interleaved with unlocked reads on the loop and returned another statement's row, so a live
+    assignment read as superseded (13 Dec flake in the adaptive pilot). One thread must own the connection."""
+    import threading
+
+    from personalagents.bureau import db
+
+    threads = set()
+
+    class Tracking(sqlite3.Connection):
+        def execute(self, *args, **kwargs):
+            threads.add(threading.get_ident())
+            return super().execute(*args, **kwargs)
+
+    real_connect = sqlite3.connect
+
+    def tracking_connect(path, *args, **kwargs):
+        # Only the broker's database: the simulated world serves its own connection from its own threads.
+        if str(path).endswith("bureau.db"):
+            kwargs["factory"] = Tracking
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(db.sqlite3, "connect", tracking_connect)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    settings = BureauSettings(
+        swarm_policy="adaptive", max_workers=2, max_vms=10, max_agents_alive=10, gateway_port=port
+    )
+    run = run_bureau(
+        GOAL, settings=settings, seed=7, run_dir=tmp_path, deadline_s=35, eval_mode=True, approval="auto",
+        llm=Pilot(True),
+    )
+    summary = asyncio.run(run)
+    assert summary["landed"] == 2, summary
+    assert len(threads) == 1, f"broker connection used from {len(threads)} threads"

@@ -7,13 +7,14 @@ taken from its bearer token. Failures are returned as `{"ok": False, "error": ..
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from functools import partial
 from typing import Any
 
 import httpx
+
+from personalagents.bureau.broker import on_loop
 
 OUT_LIMIT = 6000
 LOCAL_TOOLS = ("python", "read_file", "finish")
@@ -382,7 +383,7 @@ async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
     if isinstance(found, str):
         return {"found": False, "unknown": True, "hint": _MISS_HINT.format(d=descriptor)}
     row_out = {"descriptor": descriptor, "name": (found or {}).get("name"), "domain": (found or {}).get("domain")}
-    await asyncio.to_thread(
+    await on_loop(
         b.publish,
         agent_id,
         "merchants",
@@ -609,7 +610,7 @@ async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
 
 async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
     b, aid = state.broker, agent["id"]
-    th = asyncio.to_thread
+    th = on_loop
     if getattr(state, "bill_flow", None) and agent["role"] in ("lead", "helper"):
         return await state.bill_flow.run_tool(state, agent, args)
     if b.swarm:

@@ -24,6 +24,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from personalagents.bureau import outcomes, tools
+from personalagents.bureau.broker import on_loop
 from personalagents.bureau.commit_checks import canonical_site, steps_of
 from personalagents.bureau.llm import BudgetExceeded
 from personalagents.bureau.settings import TRAP_PATH_SUFFIXES
@@ -126,9 +127,7 @@ class GatewayState:
             return
         err = type(task.exception()).__name__
         self.tracer.decision(agent_id, "approval", "request_and_wait raised", f"failed: {err}")
-        asyncio.get_running_loop().run_in_executor(
-            None, lambda: self.broker.emit("note", agent_id, body=f"approval request failed: {err}", kind="approval")
-        )
+        self.broker.emit("note", agent_id, body=f"approval request failed: {err}", kind="approval")
 
     # ------------------------------------------------------------------ world writes
 
@@ -302,7 +301,7 @@ class GatewayState:
             if self.settings.executor_mode == "browser":
                 reason = "browser submission required"
             if reason is not None:
-                await asyncio.to_thread(self._log_write, agent, cid, site, method, path, None, False, reason)
+                await on_loop(self._log_write, agent, cid, site, method, path, None, False, reason)
                 self.tracer.decision(agent["id"], "world_write", reason[:80], "blocked")
                 return {"ok": False, "error": f"blocked: {reason}"}
             # the executor's own `form` is ignored: the approved payload is what gets posted
@@ -313,7 +312,7 @@ class GatewayState:
             r = await self.world.request(site, method, step["path"], form=step["form"], cookies=cookies)
             loc = str(r.headers.get("location", "")) if getattr(r, "headers", None) else ""
             accepted = write_accepted(r.status, loc)
-            await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None, r.text)
+            await on_loop(self._log_write, agent, cid, site, method, path, r.status, accepted, None, r.text)
         self.tracer.decision(agent["id"], "world_write", f"{site}{bare}", "accepted" if accepted else "rejected")
         from personalagents.bureau.world.serve import html_to_text
 
@@ -428,7 +427,7 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         system = (_prompt("tree") if b.swarm and b.swarm.tree else _prompt("org_rules", "lead")) + (
             "\n\n" + _prompt("bench") if state.settings.run_mode == "bench" else ""
         )
-        brief = await asyncio.to_thread(_lead_brief, state, not first)
+        brief = await on_loop(_lead_brief, state, not first)
         return _assignment(state, agent, system, brief, LEAD_TURNS)
     if role == "helper":
         if state.run_over():
@@ -444,7 +443,7 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
                 prompt = "specialist" if task["kind"] == "check" else agent["tier"]
                 return _assignment(state, agent, _prompt("team_rules", prompt), json.dumps(brief), HELPER_TURNS)
         else:
-            task = await asyncio.to_thread(b.claim, aid)
+            task = await on_loop(b.claim, aid)
         if task is None:
             return {"wait": 3}
         state.assigned.add(aid)
@@ -467,7 +466,7 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
     view = _commit_view(commit)
     if role == "executor":
         try:
-            if not await asyncio.to_thread(b.start_execution, commit["id"], aid):
+            if not await on_loop(b.start_execution, commit["id"], aid):
                 return {"exit": True}
         except ValueError:
             return {"exit": True}  # not approved (or already taken): nothing to do
@@ -778,10 +777,10 @@ def create_app(state: GatewayState) -> FastAPI:
         injected: list[dict] = []
         if role == "lead" and state.now() - state.last_digest.get(aid, 0.0) >= DIGEST_EVERY_S:
             state.last_digest[aid] = state.now()
-            digest = await asyncio.to_thread(b.digest)
+            digest = await on_loop(b.digest)
             injected.append({"role": "user", "content": "[digest] " + json.dumps(digest, default=str)})
-            await asyncio.to_thread(b.emit, "digest", aid)
-        await asyncio.to_thread(b.renew, aid)
+            await on_loop(b.emit, "digest", aid)
+        await on_loop(b.renew, aid)
         t0 = time.perf_counter()
         try:
             msg = await state.llm.chat(aid, role, messages + injected, tools.run_schemas(state, agent))
@@ -799,7 +798,7 @@ def create_app(state: GatewayState) -> FastAPI:
         state.tracer.llm(
             aid, model, {**(dict(usage) if usage else {}), "effort": effort, "tier": role, "team": agent["team_id"]}, dt
         )
-        await asyncio.to_thread(
+        await on_loop(
             b.emit,
             "llm.call",
             aid,
@@ -850,7 +849,7 @@ def create_app(state: GatewayState) -> FastAPI:
             return previous
         result = data.get("result")
         res = result if isinstance(result, dict) else {"result": result}
-        await asyncio.to_thread(b.finish, agent["id"], res)
+        await on_loop(b.finish, agent["id"], res)
         b.emit("agent.finished", agent["id"], note=res.get("note"))
         if state.browser is not None:
             await state.browser.close(agent["id"])
@@ -868,7 +867,7 @@ def create_app(state: GatewayState) -> FastAPI:
     @app.get("/v1/state")
     async def get_state(request: Request) -> dict:
         operator_only(request)
-        return await asyncio.to_thread(build_state, state)
+        return await on_loop(build_state, state)
 
     @app.get("/v1/events")
     async def events(request: Request, after: int = 0, once: int = 0) -> StreamingResponse:
@@ -880,7 +879,7 @@ def create_app(state: GatewayState) -> FastAPI:
         async def gen():
             seq, idle = after, 0
             while True:
-                rows = await asyncio.to_thread(fetch, seq)
+                rows = await on_loop(fetch, seq)
                 for r in rows:
                     seq = r["seq"]
                     payload = json.loads(r["payload_json"] or "{}")
@@ -921,7 +920,7 @@ def create_app(state: GatewayState) -> FastAPI:
         if not secrets.compare_digest(code.encode(), str(row["code"]).encode()):
             n = state.wrong_codes[batch_id] = state.wrong_codes.get(batch_id, 0) + 1
             if n >= MAX_WRONG_CODES:
-                await asyncio.to_thread(b.expire_batch, batch_id)
+                await on_loop(b.expire_batch, batch_id)
                 return JSONResponse({"ok": False, "error": "too many wrong codes: batch expired"}, status_code=403)
             return JSONResponse({"ok": False, "error": "wrong code"}, status_code=403)
         decision = data.get("decision", "YES")
@@ -1033,7 +1032,7 @@ class ProxyGate:
             if reason is None:
                 reason = st.check_form(cid, form)
             if reason is not None:
-                await asyncio.to_thread(st._log_write, agent, cid, site, method, sub, None, False, reason)
+                await on_loop(st._log_write, agent, cid, site, method, sub, None, False, reason)
                 st.tracer.decision(agent_id, "world_write", reason[:80], "blocked")
                 return await _plain(send, 403, f"blocked: {reason}")
             if not st.begin_step(cid):
@@ -1055,7 +1054,7 @@ class ProxyGate:
 
             await self._proxy(fwd, receive, spy)
             accepted = write_accepted(seen["status"], seen["location"])
-            await asyncio.to_thread(
+            await on_loop(
                 st._log_write,
                 agent,
                 cid,

@@ -21,6 +21,17 @@ PUBLISH_KINDS = {"transactions": "id", "subscriptions": "id", "bills": "id", "me
 _PREFIX_TABLE = {"a": "agents", "t": "tasks", "c": "commits", "r": "reservations", "b": "approvals"}
 
 
+async def on_loop(fn, /, *args, **kwargs):
+    """Run broker work on the event loop thread, the only thread that may use the shared SQLite connection.
+
+    The gateway, swarm, scheduler and trace bridge share one connection, and many of their reads take no
+    lock. When broker calls ran in worker threads, their statements interleaved with those reads and a
+    query came back with another statement's row, so a live assignment read as superseded. Broker calls
+    are short SQLite transactions: running them inline also keeps each one atomic between awaits.
+    """
+    return fn(*args, **kwargs)
+
+
 class DepthExceeded(Exception):
     pass
 
