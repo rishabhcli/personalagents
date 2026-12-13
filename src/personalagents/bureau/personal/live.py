@@ -1,6 +1,7 @@
 """Private jobs. Only fixed status messages and aggregate counts may leave the Mac."""
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Callable
@@ -11,7 +12,7 @@ from . import PersonalError, github, memory, reports, save_report
 from .review import Counts
 
 GITHUB = "Review open GitHub work"
-BILLS = "Find bill clues in Aside"
+BILLS = "Review possible bills"
 BRIEF = "Prepare a private brief"
 LOGIN = "Verify an enrolled sign-in"
 INBOX = "Check remembered email context"
@@ -56,23 +57,42 @@ class Job:
         self.goal = goal
         self.agents = {}
         self.steps = []
-        self.frame = None
         self.frame_no = 0
+        self.frames: dict[int, bytes] = {}
+        self.captures: dict[int, int] = {}
+        self.page = self.pages = 0
+        self.browsing = False
+        self.phone_reply = ""
         self.team = None
         self.counts = None
         self.result: Path | None = None
         self.status = "queued"
         self.summary = "Waiting to start."
 
+    @property
+    def frame(self):
+        return self.frames.get(self.frame_no)
+
     def view(self, run_id: str) -> dict:
         # Only the status review is public. Never serialize the goal, note synthesis or report.
         return {
             "run": {"id": run_id, "mode": "personal", "status": self.status, "objective": self.kind},
             "steps": self.steps,
-            "agents": list(self.team.agents.values()) if self.team and self.team.agents else list(self.agents.values()),
+            "agents": list(self.team.agents.values()) if self.team else [],
             "review": self.team.digest if self.team else "",
             "review_problem": self.team.problem if self.team else "",
-            "browsers": [{"agent_id": "browser", "frame": self.frame_no}] if self.frame else [],
+            "browsers": [
+                {
+                    "agent_id": "browser",
+                    "frame": self.frame_no,
+                    "page": self.page,
+                    "total": self.pages,
+                    "live": self.browsing,
+                    "captures": self.captures.copy(),
+                }
+            ]
+            if self.browsing or self.frames
+            else [],
             "has_result": self.result is not None,
         }
 
@@ -101,6 +121,13 @@ class Job:
             self._step(*args, **kwargs)
             notify()
 
+        # Launch the real review tree alongside data collection. The model gateway waits for verified counts.
+        review = None
+        if team and self.kind != LOGIN:
+            self.team = team
+            category = {GITHUB: "GitHub", BILLS: "Billing", BRIEF: "Brief", INBOX: "Inbox"}[self.kind]
+            facts = asyncio.get_running_loop().create_future()
+            review = asyncio.create_task(team.run(category, facts, notify))
         try:
             if self.kind == LOGIN:
                 from . import notte
@@ -115,25 +142,23 @@ class Job:
                 step("Login", "Sign-in verified. The temporary browser is closed.", "done")
                 summary = "Notte verified the enrolled sign-in."
             elif self.kind == GITHUB:
-                summary = await self._github(step)
+                summary = await self._github(step, notify)
             else:
                 summary = await self._brief(step)
             step("Planner", summary, "done")
-            if team and self.counts:
-                self.team = team
-                category = {GITHUB: "GitHub", BILLS: "Billing", BRIEF: "Brief", INBOX: "Inbox"}[self.kind]
-                self.summary = summary + " Reviewing the results in smol."
+            if review:
+                if not facts.done():
+                    facts.set_result(self.counts)
+                self.summary = summary
                 notify()
                 try:
-                    await team.run(category, self.counts, notify)
+                    await review
                 except Exception:
-                    team.problem = "Report ready · partial team review."
-                if team.digest:
-                    summary = team.digest + " Full report in Bureau Live."
-                    if category in {"Inbox", "Billing"}:
+                    team.problem = "The team review was interrupted. The source report is available."
+                if team.digest and self.kind != GITHUB:
+                    summary = team.digest
+                    if self.kind in {INBOX, BILLS}:
                         summary += " Confirm against the latest inbox records."
-                if team.problem:
-                    summary += " " + team.problem
             self.status = "done"
             self.summary = summary
             notify()
@@ -146,13 +171,17 @@ class Job:
             step("Planner", summary, "failed")
         finally:
             self.goal = ""
+            if review and not review.done():
+                review.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await review
         outcome = {"status": self.status, "personal": True, "summary": self.summary, "landed": 0}
         if self.run_id:
             snapshot = self.view(self.run_id)
             outcome["activity"] = {k: snapshot[k] for k in ("agents", "steps", "review", "review_problem")}
         return outcome
 
-    async def _github(self, step) -> str:
+    async def _github(self, step, notify) -> str:
         step("Planner", "Review open GitHub work and rank what needs attention.")
         step(
             "Triage",
@@ -163,23 +192,33 @@ class Job:
         step("Triage", f"Verified account identity and result counts. Found {len(items)} unique open items.", "done")
         checked = []
         expected = 0
-        if re.search(r"\b(?:watch|browser|visible)\b", self.goal, re.I):
-            from .public_check import check, targets
+        from .public_check import check, targets
 
-            expected = len(targets(items))
-            step("Browser", "Connecting to a signed-out Notte cloud browser.", machine="Notte cloud")
+        skip_browser = re.search(
+            r"\b(?:no browser|skip (?:the )?browser|api only|without (?:a |the )?browser)\b", self.goal, re.I
+        )
+        if not skip_browser and (expected := len(targets(items))):
+            self.browsing, self.pages = True, expected
+            step("Browser", "Opening the public pull requests in Notte.", machine="Notte cloud")
 
             def progress(n, total):
+                self.page = n + 1
                 step(
                     "Browser",
                     f"Checking public pull request {n + 1} of {total} in Notte.",
                     machine="Notte cloud",
                 )
 
-            def frame(data):
-                self.frame = data
+            def frame(data, *, verified=False):
                 self.frame_no += 1
-                step("Browser", f"Confirmed public page {self.frame_no} of {expected} in Notte.")
+                self.frames[self.frame_no] = data
+                if verified:
+                    self.captures[self.page] = self.frame_no
+                # Keep one still per verified page and two frames to cover in-flight image requests.
+                for number in list(self.frames):
+                    if number < self.frame_no - 1 and number not in self.captures.values():
+                        del self.frames[number]
+                notify()
 
             try:
                 checked = await check(items, progress, frame)
@@ -195,17 +234,28 @@ class Job:
                     "failed",
                 )
             finally:
-                self.frame = None
+                self.browsing = False
+                self.frames = {k: self.frames[k] for k in self.captures.values()}
+                self.frame_no = max(self.frames, default=0)
+                notify()
         notes = []
         if items:
-            step("Memory", "Looking for project priorities in local Aside Markdown.")
+            step("Memory", "Matching repositories to your project notes.")
             try:
                 notes = await asyncio.to_thread(reports._context, items)
                 step("Memory", f"{len(notes)} sources matched repository names. Older work stays separate.", "done")
             except PersonalError:
-                step("Memory", "Aside unavailable. The checklist uses only GitHub evidence.", "failed")
+                step("Memory", "Project notes unavailable. Ranking work from GitHub activity.", "failed")
         step("Writer", "Putting assignments and requested reviews first, then recent work.", machine="On-device · Mac")
-        lines = reports.checklist(items, notes, datetime.now().astimezone())
+        now = datetime.now().astimezone()
+        recommendation = ""
+        if items:
+            first = next(iter(reports._priorities(items, notes, now.date()).values()))[0]
+            if first.description or first.last_comment:
+                step("Triage", "Reading the top ticket and checking for a more recent update.")
+                recommendation = await asyncio.to_thread(reports.recommended_step, first, now.date())
+                step("Triage", "Checked the top ticket against the latest GitHub activity.", "done")
+        lines = reports.checklist(items, notes, now, recommendation)
         if checked:
             lines += [
                 "",
@@ -233,8 +283,20 @@ class Job:
             drafts=sum(x.draft for x in items),
             conflicts=sum(x.merge == "DIRTY" for x in items),
             changes_requested=sum(x.review == "CHANGES_REQUESTED" for x in items),
+            older_items=sum(reports.older(x, now.date()) for x in items),
+            older_failing_ci=sum(reports.older(x, now.date()) and x.checks in {"FAILURE", "ERROR"} for x in items),
+            draft_conflicts=sum(x.draft and x.merge == "DIRTY" for x in items),
+            assigned_blockers=sum(x.role.startswith("assigned") and x.blocking for x in items),
+            recent_failing_ci=sum(not reports.older(x, now.date()) and x.checks in {"FAILURE", "ERROR"} for x in items),
+            recent_conflicts=sum(not reports.older(x, now.date()) and x.merge == "DIRTY" for x in items),
+            non_draft_conflicts=sum(not x.draft and x.merge == "DIRTY" for x in items),
+            recent_items=sum(not reports.older(x, now.date()) for x in items),
+            matched_recent_projects=sum(
+                not reports.older(x, now.date()) and bool(reports._relevant(x, notes)) for x in items
+            ),
         )
-        return f"Reviewed {len(items)} open items. See the prioritized checklist in Bureau Live."
+        self.phone_reply = reports.github_reply(items, notes, now.date(), recommendation)
+        return f"Reviewed {len(items)} open GitHub items."
 
     async def _brief(self, step) -> str:
         mail = self.kind in {INBOX, BILLS}
@@ -243,18 +305,18 @@ class Job:
             raise PersonalError("Enter a short goal without credentials (up to 800 characters).")
         step(
             "Planner",
-            "Find leads in Aside and flag the records to verify in your inbox."
+            "Find leads in your notes and flag the records to verify in your inbox."
             if mail
-            else "Build a brief from relevant Aside sources.",
+            else "Build a brief from relevant project notes.",
         )
         queries = [self.goal]
         if bills:
             queries += ["invoice amount due unpaid upcoming bill statement", "payment due reminder receipt autopay"]
-        step("Memory", "Searching Aside and reading relevant passages from the matching Markdown.")
+        step("Memory", "Reading relevant passages from your notes.")
         notes = await asyncio.to_thread(memory.search, queries)
-        step("Memory", f"Read {len(notes)} matching Aside notes.", "done")
+        step("Memory", f"Read {len(notes)} matching notes.", "done")
         source_count = len(notes)
-        warning = "Source · Aside notes. Confirm each lead against current inbox records."
+        warning = "Source · Past notes. Confirm each lead against current inbox records."
         if bills:
             notes = _bill_candidates(notes)
             step(

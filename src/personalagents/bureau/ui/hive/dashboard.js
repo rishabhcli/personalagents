@@ -1,3 +1,4 @@
+import {browserPanel} from './browsers.js';
 import {Swarm,job} from './swarm.js';
 
 const $ = id => document.getElementById(id);
@@ -76,15 +77,17 @@ export function dashboard({live=false,preview=false}={}) {
         <div id="recent" popover><strong>Recent tasks</strong><div id="requests"></div></div>`:''}
       <button class="round" id="toggle" title="Toggle activity" aria-expanded="true" aria-label="Toggle activity" aria-controls="notes">${symbols.side}</button>
     </div>
-    <h1 id="objective"></h1>
-    <section id="reasoning" hidden aria-live="polite"><b></b><p></p></section>`;
+    <h1 id="objective"></h1>`;
   $('app').prepend(header);
   sidebar.insertAdjacentHTML('afterbegin',`
     <div class="note-head"><img src="hive/star.webp" alt=""><h2>Evidence & decisions</h2></div>
+    <section id="reasoning" hidden aria-live="polite"><b></b><p></p></section>
+    <section id="browser" hidden aria-label="Cloud browser"></section>
     <button id="machines" hidden></button>
     <div id="thoughts" aria-live="polite"></div>
     <div id="team" hidden></div>
     <div id="receipts"></div>`);
+  const browser=browserPanel($('browser'));
   $('toggle').onclick=()=>{
     sidebar.hidden=!sidebar.hidden;
     $('toggle').setAttribute('aria-expanded',String(!sidebar.hidden));
@@ -93,7 +96,7 @@ export function dashboard({live=false,preview=false}={}) {
   if($('report'))$('machines').after($('report'));
   let previous='';
   return function render(data,request=null) {
-    const agents=data?.agents||[];
+    const agents=(data?.agents||[]).filter(a=>a.tier!=='tool');
     const lead=agents.find(a=>a.role==='lead');
     const pending=data?.approval?.status==='pending';
     const status=request?.status==='failed'?'failed':data?.run?.status||request?.status;
@@ -155,10 +158,9 @@ export function dashboard({live=false,preview=false}={}) {
       }else team.append(...items.values());
     }
     if(!prevHadTeam&&reviewers.length)sidebar.scrollTop=0;
-    const liveCount=data?.browsers?.length||0;
+    browser(data);
     $('machines').hidden=!agents.length;
-    text($('machines'),(privateRun?(reviewers.length?'smol review':'Private tools'):'Simulation')+' · '+agents.length+' tasks · '+
-      (liveCount?liveCount+' Notte browser'+(liveCount===1?'':'s'):'Computers')+' ›');
+    text($('machines'),'Computers · '+agents.length+' ›');
     text(state,label);
     state.dataset.mood=pending?'wait':failed?'error':ended?'done':!request&&!data?'idle':'busy';
     const title=(data?.run?.objective||request?.text||'').trim();
@@ -170,10 +172,12 @@ export function dashboard({live=false,preview=false}={}) {
     // Surface the latest decision and its basis beside the hive, even with the inspector closed.
     const panel=$('reasoning');
     const recent=agents.filter(a=>a.history?.length).sort((a,b)=>(b.history[0].ts||0)-(a.history[0].ts||0));
-    const current=recent[0];
+    const current=recent.find(a=>a.status==='done'||a.history.length>1);
+    const step=privateRun&&data?.steps?.at(-1);
     const reason=data?.review||lead?.reconciliation||lead?.review_limit||
-      (privateRun ? current?.history[0].text : list.at(-1)?.body)||list[0]?.body;
-    const titleText=data?.review?'Astra · Summary':current&&privateRun?job(current)+' · '+(current.status==='done'?'Finding':'In progress'):'Astra · Decision';
+      (privateRun ? current?.history[0].text||step?.text : list.at(-1)?.body)||list[0]?.body;
+    const titleText=data?.review?'Astra · Summary':current&&privateRun?job(current)+' · '+(current.status==='done'?'Finding':'In progress'):
+      step?step.job+' · '+(ended?'Result':'In progress'):'Astra · Decision';
     panel.hidden=!reason;
     text(panel.querySelector('b'),titleText);
     text(panel.querySelector('p'),reason||'');
@@ -182,7 +186,6 @@ export function dashboard({live=false,preview=false}={}) {
     if(key!==previous){
       previous=key;
       const box=$('thoughts');
-      const track=sidebar.scrollHeight-sidebar.clientHeight-sidebar.scrollTop<55;
       box.replaceChildren();
       if(!list.length&&!reviewers.length){
         const p=document.createElement('p');
@@ -205,7 +208,6 @@ export function dashboard({live=false,preview=false}={}) {
       if(privateRun&&!data?.review && box.firstChild){
         box.firstChild.classList.add('digest');
       }
-      if(privateRun&&track&&!ended&&!reviewers.length)sidebar.scrollTop=sidebar.scrollHeight;
       if((privateRun&&ended)||data?.review)sidebar.scrollTop=0;
       const proof=$('receipts');
       proof.replaceChildren();
@@ -217,6 +219,6 @@ export function dashboard({live=false,preview=false}={}) {
       }
     }
     const empty=!data&&!request?'Astra’s hive':ended?'Activity summary':status==='queued'?'Waiting to start':'Gathering the swarm…';
-    swarm.update(data,empty);
+    swarm.update(data?{...data,agents,browsers:[]}:null,empty);
   };
 }

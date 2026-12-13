@@ -162,7 +162,7 @@ class Swarm:
         ):
             raise ValueError("required evidence is pending")
 
-    def delegate(self, aid, parent, parts):
+    def delegate(self, aid, parent, parts, *, paired=False):
         a = self.guard(aid)
         parent = parent or a["task_id"]
         t = self.task(parent)
@@ -210,6 +210,9 @@ class Swarm:
             key = p.get("work_key")
             if contract.get("source") and contract.get("site") and contract.get("entity"):
                 key = [contract[k] for k in ("source", "site", "entity")]
+            # Only the broker can split the same evidence scope into two distinct questions.
+            if paired:
+                key = [parent, key, p["goal"]]
             # Always include evidence scope. An item and a read-only check cannot share an intent.
             work = outcomes.digest([tier, key or [parent, p["title"].casefold(), p.get("goal")], kind, contract])
             existing = self.row("SELECT * FROM tasks WHERE work_key=?", work)
@@ -237,7 +240,7 @@ class Swarm:
         return ids
 
     def start_check(self, a, task):
-        """Queue one bounded evidence check from the assigned Luna before item synthesis."""
+        """Queue both independent checks atomically before Luna synthesizes an item."""
         if not (self.tree and self.glm and a["tier"] == "worker" and task["kind"] == "item"
                 and task["phase"] == "investigate" and task["attempts"] == 0):
             return False
@@ -251,17 +254,25 @@ class Swarm:
         if source not in {"bill", "charge", "subscription", "bank", "inbox"}:
             return False
         scope = {k: contract[k] for k in ("source", "site", "entity")}
-        part = dict(title=f"Check {source} at {scope['site']}", kind="check", contract=scope,
-                    goal="Independently read the contracted source and return its evidence reference.")
-        with self.b._lock, self.db:
-            try:
-                self.delegate(a["id"], task["id"], [part])
-            except (ValueError, CycleError, FanoutExceeded, DepthExceeded):
-                self.b._emit("tier.unavailable", a["id"], task["id"], tier="specialist", reason="check unavailable")
-                return False
-            self.help(a["id"], "yield_for_children", {
-                "checkpoint": "Review the specialist evidence. Inspect the item yourself before deciding or proposing."
-            })
+        questions = (
+            ("Identity", "Match the entity, provider and dates against the assigned source."),
+            ("Status", "Check the amount and current state, flagging any discrepancy or missing value."),
+        )
+        parts = [
+            dict(title=f"{name} of {source} at {scope['site']}", kind="check", contract=scope,
+                 goal=question + " Return the source evidence reference.")
+            for name, question in questions
+        ]
+        try:
+            with self.b._lock, self.db:
+                self.delegate(a["id"], task["id"], parts, paired=True)
+                self.help(a["id"], "yield_for_children", {
+                    "checkpoint": "Compare both findings. Inspect the item yourself before deciding or proposing."
+                })
+        except (ValueError, CycleError, FanoutExceeded, DepthExceeded):
+            with self.b._lock, self.db:
+                self.b._emit("tier.unavailable", a["id"], task["id"], tier="specialist", reason="checks unavailable")
+            return False
         return True
 
     def membership(self, aid, team, manager, reason):

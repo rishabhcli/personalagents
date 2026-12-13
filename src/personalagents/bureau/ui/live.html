@@ -8,7 +8,7 @@
 </head>
 <body>
 <main id="app" aria-label="BUREAU LIVE">
-  <section id="swarm" aria-label="Agent swarm"></section>
+  <section id="swarm" style="visibility:hidden" aria-label="Agent swarm"></section>
   <aside id="notes">
     <div id="approval" hidden><strong>Awaiting iMessage approval</strong></div>
     <details id="report" hidden><summary>Full report</summary><article></article></details>
@@ -24,6 +24,9 @@ let timeout,controller,loadedRun=null;
 const current=()=>requests.get(selected);
 const report=$('report'), article=report.querySelector('article');
 let reportFetch;
+let requestedRun=new URLSearchParams(location.search).get('run');
+let openReport=location.hash==='#report'&&requestedRun;
+let received=false, pending=false;
 function clearReport(){
   reportFetch?.abort();
   report.open=false;
@@ -38,8 +41,14 @@ function reportBody(markdown){
     if(line.startsWith('- [ ] '))row.className='task';
     // Render untrusted Markdown as plain text, preserving the GitHub item reference.
     const plain=line.replace(/^(?:##? |[-] (?:\[ \] )?)/,'').replaceAll('**','').replace(/\\([\\[\]<>!\x60*_~|&])/g,'$1');
-    const link=/\[([\w.-]+\/[\w.-]+#\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+)\)/.exec(plain);
-    row.textContent=link&&row.className==='task'?plain.replace(link[0],link[1]):plain;
+    const link=/\[([\w-]+\/[\w.-]+)#([1-9]\d*)\]\((https:\/\/github\.com\/\1\/(?:pull|issues)\/\2)\)$/.exec(plain);
+    if(link&&row.className==='task'&&/^[-\w ]+ · $/.test(plain.slice(0,link.index))){
+      const a=document.createElement('a');
+      a.href=link[3];
+      a.textContent=link[1]+'#'+link[2];
+      a.target='_blank';a.rel='noopener noreferrer';
+      row.append(plain.slice(0,link.index),a);
+    }else row.textContent=plain;
     body.append(row);
   }
   article.replaceChildren(body);
@@ -59,16 +68,24 @@ report.ontoggle=async ()=>{
 };
 function show(){
   render(view,current());
+  if(view||(received&&!loadedRun))$('swarm').style.visibility='';
   report.hidden=!view?.has_result;
+  if(openReport===loadedRun&&view?.has_result){openReport=null;report.open=true}
   $('approval').hidden=view?.approval?.status!=='pending';
 }
 function choose(id,track){
-  selected=id;follow=track;
+  selected=id;follow=track;requestedRun=openReport=null;
+  history.replaceState(null,'',track?location.pathname:'?run='+encodeURIComponent(current().run_id));
   $('recent').hidePopover();
   refresh(true);
 }
 function refresh(force=false){
   const list=[...requests.values()].sort((a,b)=>b.id-a.id);
+  if(received&&requestedRun){
+    const target=list.find(r=>r.run_id===requestedRun);
+    if(target){selected=target.id;follow=false}
+    requestedRun=null;
+  }
   if(follow)selected=active?.request_id??list[0]?.id??null;
   $('follow').hidden=follow;
   $('history').hidden=!list.length;
@@ -81,7 +98,8 @@ function refresh(force=false){
   }));
   const run=current()?.run_id||null;
   if(run!==loadedRun||force){
-    controller?.abort();clearTimeout(timeout);
+    if(run===loadedRun&&controller){pending=true;show();return}
+    controller?.abort();clearTimeout(timeout);pending=false;controller=null;
     if(run!==loadedRun){view=null;clearReport()}
     loadedRun=run;
     if(run)poll(run);
@@ -103,7 +121,11 @@ async function poll(run){
     if(signal.aborted)return;
     $('conn').textContent='Waiting for run data…';
   }finally{
-    if(!signal.aborted)timeout=setTimeout(()=>poll(run),current()?.status==='running'?850:15000);
+    if(!signal.aborted){
+      controller=null;
+      timeout=setTimeout(()=>poll(run),pending?40:current()?.status==='running'?850:15000);
+      pending=false;
+    }
   }
 }
 $('follow').onclick=()=>choose(null,true);
@@ -113,6 +135,7 @@ es.onopen=()=>$('conn').textContent='';
 es.onerror=()=>$('conn').textContent='Reconnecting…';
 es.onmessage=e=>{
   const ev=JSON.parse(e.data);
+  if(ev.type==='snapshot')received=true;
   if(ev.type==='snapshot')requests=new Map(ev.requests.map(r=>[r.id,r]));
   if(ev.type==='request')requests.set(ev.request.id,ev.request);
   if(ev.type==='snapshot'||ev.type==='status'){

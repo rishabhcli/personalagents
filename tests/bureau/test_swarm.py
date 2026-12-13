@@ -377,7 +377,7 @@ def test_a_runaway_agent_query_does_not_stall_the_gateway(sw):
     assert ticks >= 10, f"the event loop stalled while the query ran ({ticks} ticks in about 1 s)"
 
 
-def test_worker_starts_one_read_only_check_and_rejoins(sw):
+def test_worker_starts_two_read_only_checks_and_rejoins(sw):
     team = task(sw, sw.lead, "Utilities", "area")
     captain, _ = spawn(sw, team)
     scope = dict(source="bill", site="baypower", entity="bill_baypower_dec")
@@ -386,13 +386,20 @@ def test_worker_starts_one_read_only_check_and_rejoins(sw):
     sw.b.finish(captain, {})
     assert sw.start_check(sw.agent(worker), sw.task(item))
     checks = [r for r in sw.ready() if r["required_tier"] == "specialist"]
-    assert len(checks) == 1 and sw.manager(checks[0]) == worker
-    specialist, _ = spawn(sw, checks[0]["id"])
-    assert sw.agent(specialist)["parent_id"] == worker
+    assert len(checks) == 2 and all(sw.manager(check) == worker for check in checks)
+    assert {check["title"].split()[0] for check in checks} == {"Identity", "Status"}
     assert sw.agent(worker)["parent_id"] == captain
     assert sw.agent(captain)["parent_id"] == sw.lead
-    evidence = sw.observe(specialist, **scope)
-    sw.b.finish(specialist, {"outcome": "observed", "evidence_refs": [evidence["ref"]]})
+    refs = set()
+    for check in checks:
+        assert item not in {t["id"] for t in sw.ready()}
+        specialist, _ = spawn(sw, check["id"])
+        assert sw.agent(specialist)["parent_id"] == worker
+        with pytest.raises(ValueError, match="delegation not permitted"):
+            sw.delegate(specialist, check["id"], [{"kind": "check", "title": "Another", "contract": scope}])
+        evidence = sw.observe(specialist, **scope)
+        refs.add(evidence["ref"])
+        sw.b.finish(specialist, {"outcome": "observed", "evidence_refs": [evidence["ref"]]})
     assert sw.b.claim(worker, item)["phase"] == "synthesize"
     assert not sw.start_check(sw.agent(worker), sw.task(item))
-    assert sw.brief(sw.agent(worker))["evidence"][0]["ref"] == evidence["ref"]
+    assert {e["ref"] for e in sw.brief(sw.agent(worker))["evidence"]} == refs

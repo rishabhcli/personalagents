@@ -309,8 +309,8 @@ async def test_returned_message_fed_back_has_no_extra_keys():
     "tier,model,effort",
     [
         ("lead", "gpt-6.3-astra", "xhigh"),
-        ("captain", "gpt-6.2-sol", "medium"),
-        ("worker", "gpt-6-luna", "low"),
+        ("captain", "gpt-6.2-sol", "high"),
+        ("worker", "gpt-6-luna", "medium"),
         ("specialist", "zai.glm-5", "high"),
     ],
 )

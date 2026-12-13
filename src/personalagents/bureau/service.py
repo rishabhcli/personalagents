@@ -529,7 +529,7 @@ class Service:
         reply = imessage.greeting(command, bool(self.cfg.bill_id))
         if self.cfg.personal and command in {"help", "what can you do", "how does this work"}:
             reply = (
-                "Ask about your Aside notes, say “Review my GitHub work” or “Find bill clues”. "
+                "Ask about your project notes, say “Review my GitHub work” or “Find bill clues”. "
                 "Follow progress and read your report in Bureau Live. "
                 "Start a test request with DEMO."
             )
@@ -549,9 +549,7 @@ class Service:
             reply = job.summary
             if command == "why":
                 if job.team and job.team.outputs:
-                    reply = "\n".join(
-                        f"{name} · {result}" for name, result in job.team.outputs.items()
-                    )
+                    reply = "\n".join(f"{name} · {result}" for name, result in job.team.outputs.items())
                 else:
                     reply = "\n".join(f"{s['job']} · {s['text']}" for s in job.steps[-4:]) or job.summary
         elif command in {"status", "update", "any updates", "how is it going", "how's it going", "what's the status"}:
@@ -657,7 +655,7 @@ class Service:
                 await asyncio.sleep(self.loop_retry_s)
 
     # -- replies (at most MAX_REPLIES per request, enforced in the store)
-    async def _reply(self, req: dict[str, Any], kind: str, text: str) -> bool:
+    async def _reply(self, req: dict[str, Any], kind: str, text: str, *, audit: str | None = None) -> bool:
         if req["channel"] != "imessage" or self.photon is None:
             return False
         if any(r[0] == req["id"] and r[1] == kind for r in self.replies_sent):
@@ -669,8 +667,9 @@ class Service:
         except Exception as e:
             log.warning("reply %s for #%s failed: %s", kind, req["id"], type(e).__name__)
             return False
-        self.replies_sent.append((req["id"], kind, text))
-        self.store.add_reply(req["id"], kind, text, self.now())
+        recorded = text if audit is None else audit
+        self.replies_sent.append((req["id"], kind, recorded))
+        self.store.add_reply(req["id"], kind, recorded, self.now())
         return True
 
     # -- the run queue
@@ -732,7 +731,13 @@ class Service:
             self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
             self.active = None
             self._emit_request(self.store.update(rid, status=outcome["status"], outcome=outcome))
-            await self._reply(req, "finish", outcome["summary"])
+            # Never copy private GitHub names, titles or URLs to the activity feed or reply audit.
+            direct = job.phone_reply if job and outcome["status"] == "done" else ""
+            try:
+                await self._reply(req, "finish", direct or outcome["summary"], audit=outcome["summary"])
+            finally:
+                if job:
+                    job.phone_reply = ""
             for key, old in list(self.personal_jobs.items())[:-100]:
                 if old.status in {"failed", "done"}:
                     del self.personal_jobs[key]
@@ -906,13 +911,14 @@ def create_app(service: Service):
             return response
 
         @app.get("/api/personal/{run_id}/browser")
-        async def public_browser_frame(run_id: str):
+        async def public_browser_frame(run_id: str, frame: int | None = None):
             from fastapi import Response
 
             job = service.personal_jobs.get(run_id)
-            if not job or not job.frame:
+            data = job.frames.get(frame if frame is not None else job.frame_no) if job else None
+            if not data:
                 raise HTTPException(404, "no public browser frame")
-            return Response(job.frame, media_type="image/jpeg")
+            return Response(data, media_type="image/jpeg", headers={"X-Content-Type-Options": "nosniff"})
 
         @app.get("/api/personal/{run_id}/report")
         async def read_report(run_id: str, request: Request):
@@ -921,8 +927,10 @@ def create_app(service: Service):
             if not PRIVATE_RUN.fullmatch(run_id) or request.headers.get("x-bureau") != "report":
                 raise HTTPException(404, "Unknown report")
             job = service.personal_jobs.get(run_id)
-            ready = job.result if job else any(
-                r["run_id"] == run_id and r["status"] == "done" for r in service.store.list()
+            ready = (
+                job.result
+                if job
+                else any(r["run_id"] == run_id and r["status"] == "done" for r in service.store.list())
             )
             if not ready:
                 raise HTTPException(404, "Report pending")

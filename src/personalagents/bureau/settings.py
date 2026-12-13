@@ -30,7 +30,7 @@ class BureauSettings:
     swarm_policy: str = "flat"
     max_captains: int = 3
     max_workers: int = 6
-    max_specialists: int = 2
+    max_specialists: int = 12
     glm_high_verified: bool = False
     bedrock_run_ceiling_usd: float = 3.0
     bedrock_run_tokens: int = 2_000_000
@@ -80,7 +80,7 @@ class BureauSettings:
             swarm_policy=_env("BUREAU_SWARM_POLICY", "flat"),
             max_captains=int(os.getenv("BUREAU_MAX_CAPTAINS", "3")),
             max_workers=int(os.getenv("BUREAU_MAX_WORKERS", "6")),
-            max_specialists=int(os.getenv("BUREAU_MAX_SPECIALISTS", "2")),
+            max_specialists=int(os.getenv("BUREAU_MAX_SPECIALISTS", str(cls.max_specialists))),
             glm_high_verified=os.getenv("BUREAU_GLM_HIGH_VERIFIED") == "1",
             bedrock_run_tokens=int(os.getenv("BUREAU_BEDROCK_RUN_TOKENS", "2000000")),
             bedrock_run_ceiling_usd=float(os.getenv("BUREAU_BEDROCK_RUN_USD", "3")),
@@ -119,8 +119,8 @@ class BureauSettings:
         if self.swarm_policy != "flat":
             return {
                 "lead": ("xhigh", 6000, 100),
-                "captain": ("medium", 3200, 60),
-                "worker": ("low", 2400, 45),
+                "captain": ("high", 4800, 75),
+                "worker": ("medium", 3200, 45),
                 "specialist": ("high" if self.glm_high_verified else None, 2400, 45),
                 "verifier": ("low", 1800, 45),
                 "executor": (None, 1200, 35),

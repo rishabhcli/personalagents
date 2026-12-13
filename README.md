@@ -12,7 +12,7 @@ The hackathon demo uses test accounts and simulated payments. [Personal mode](do
 
 ## Use your own context
 
-Run `make personal` to start [Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Find bill clues” for a search of Aside Markdown or “Watch GitHub in the browser” for a prioritized checklist with public pull request checks in Notte.
+Run `make personal` to start [Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Any bills coming up?” to search your notes or “What on GitHub is worth tackling tomorrow?” for a prioritized checklist. Bureau checks up to three public pull requests in Notte unless you ask for “API only”.
 
 Bureau Live is read-only. The hive shows Astra coordinating three Sol branches, six Luna workers and six GLM-5 checks when capacity permits. Select a bee for its assignment and findings or open **Computers** for an overview. **Full report** loads the private report inside the local site on demand. The live event stream carries task status and aggregate findings.
 

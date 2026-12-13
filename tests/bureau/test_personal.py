@@ -229,7 +229,7 @@ def test_github_pages_and_sources_are_bound_to_each_item(monkeypatch):
     data = job.result.read_text()
     assert data.count("- [ ]") == 2 and data.count(first.url) == data.count(second.url) == 1
     assert data.index(first.url) < data.index(second.url)
-    assert "Investigate failing checks" in data and "Aside source 1" in data
+    assert "Investigate failing checks" in data and "Note 1" in data
     assert "https://example" not in data and "bravo" not in json.dumps(job.view("run"))
 
 
@@ -272,7 +272,7 @@ def test_notte_only_public_pages_and_no_mac_fallback(monkeypatch):
     monkeypatch.setattr(public_check, "_session", lambda: session)
     monkeypatch.setattr(github, "open_work", lambda: items)
     monkeypatch.setattr(reports, "_context", lambda _: [])
-    job = live.Job("Watch GitHub")
+    job = live.Job("What on GitHub is worth tackling tomorrow?")
     assert asyncio.run(job.execute(lambda: None))["status"] == "done"
     assert events == ["start", "cdp", "stop"]
     assert job.agents["Browser"]["status"] == "failed"
@@ -289,6 +289,7 @@ def test_review_gets_counters_only(monkeypatch):
         problem = ""
 
         async def run(self, category, counts, notify):
+            counts = await counts
             assert category == "Billing"
             assert counts == Counts(1, 1, 1, amount_signals=1)
             assert all(type(v) is int for v in counts.public().values())
@@ -335,13 +336,43 @@ def test_parallel_review_rolls_each_finding_up_its_own_branch(tmp_path, category
     team._ask = ask
     asyncio.run(team._tree(category))
 
-    assert len(questions) == 17 and questions[0] == ("lead", {}) and questions[-1][0] == "lead"
+    assert len(questions) == 23 and questions[0] == ("lead", {}) and questions[-1][0] == "lead"
     assert peak == 2 and not running and team.digest == "Finding from lead"
-    assert Counter(a["tier"] for a in team.agents.values()) == {"lead": 1, "captain": 3, "worker": 6, "specialist": 6}
-    assert len({a["job"] for a in team.agents.values() if " " not in a["job"]}) == 16
+    assert Counter(a["tier"] for a in team.agents.values()) == {"lead": 1, "captain": 3, "worker": 6, "specialist": 12}
+    assert len({a["job"] for a in team.agents.values() if " " not in a["job"]}) == 22
     for aid, evidence in questions[1:]:
         node = team.agents[aid]
         children = [a for a in team.agents.values() if a["parent_id"] == aid]
-        assert len(children) == {"lead": 3, "captain": 2, "worker": 1, "specialist": 0}[node["tier"]]
+        assert len(children) == {"lead": 3, "captain": 2, "worker": 2, "specialist": 0}[node["tier"]]
         assert evidence == {a["job"]: f"Finding from {a['id']}" for a in children}
         assert node["status"] == "done"
+
+
+def test_review_duration_does_not_authorize_invented_counts():
+    from personalagents.bureau.personal.review import supported_numbers
+
+    facts = {"older_items": 28, "matches": 36}
+    assert supported_numbers("28 of 36 items are older than 90 days.", facts)
+    assert not supported_numbers("90 records are older than 90 days.", facts)
+    assert not supported_numbers("90 days", {"matches": 36})
+
+
+def test_unverified_review_gets_one_bounded_retry(tmp_path):
+    from personalagents.bureau.personal.review import Team
+    from personalagents.bureau.settings import BureauSettings
+
+    team = Team(BureauSettings(), "personal-" + "2" * 24, tmp_path, 8800)
+    team.notify = lambda: None
+    team.tracer = SimpleNamespace(end_agent=lambda aid: None)
+    agent = team.agents["queue"] = {"calls": 0, "history": [], "assignment": "Check the queue"}
+
+    async def ask(aid, question, findings):
+        agent["calls"] += 1
+        assert aid == "queue" and findings == {}
+        return "One assignment." if agent["calls"] == 2 else None
+
+    team._ask = ask
+    assert asyncio.run(team._finish("queue", {})) == "One assignment."
+    assert agent["calls"] == 2 and agent["status"] == "done"
+    assert asyncio.run(team._finish("queue", {})) is None
+    assert agent["calls"] == 4 and agent["status"] == "failed"

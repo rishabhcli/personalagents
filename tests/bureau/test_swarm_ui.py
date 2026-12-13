@@ -252,7 +252,7 @@ def test_sponsor_chain_shows_the_hive_tasks_and_public_explanations():
         page.route("http://local.test/api/runs/*", lambda r: r.fulfill(json=view))
         page.goto("http://local.test/")
         expect(page.locator("#reasoning")).to_contain_text(summary)
-        expect(page.locator(".h-bee b")).to_have_text(["Summary", "Coverage", "Prioritizing", "Audit"])
+        expect(page.locator(".h-bee b")).to_have_text(["Billing", "Sources", "Statements", "Balances"])
         expect(page.locator(".h-queen img")).to_have_attribute("src", "hive/star.webp")
         expect(page.locator(".h-queen img")).to_be_hidden()
         assert page.locator(".h-bee").evaluate_all("bees=>bees.map(b=>b.dataset.parent)") == ["", *tiers[:3]]
@@ -269,7 +269,7 @@ def test_sponsor_chain_shows_the_hive_tasks_and_public_explanations():
 def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
     import json
 
-    from personalagents.bureau.personal.review import BRANCHES
+    from personalagents.bureau.personal.review import BRANCHES, CROSS_CHECKS
 
     agents = []
 
@@ -294,6 +294,7 @@ def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
         for worker, _, specialist, _ in tasks:
             agent(worker, "worker", captain)
             agent(specialist, "specialist", worker)
+            agent(CROSS_CHECKS["Billing"][worker][0], "specialist", worker)
     req = {"id": 1, "status": "done", "run_id": "personal-" + "2" * 24}
     view = {
         "run": {"id": req["run_id"], "status": "done", "mode": "personal", "objective": "Bill review"},
@@ -316,14 +317,14 @@ def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
         )
         page.route("http://local.test/api/runs/*", lambda r: r.fulfill(json=view))
         page.goto("http://local.test/")
-        expect(page.locator(".h-bee")).to_have_count(16)
-        expect(page.locator(".h-count")).to_have_text("16 bees")
+        expect(page.locator(".h-bee")).to_have_count(22)
+        expect(page.locator(".h-count")).to_have_text("22 bees")
         expect(page.locator("#team > button b")).to_have_text(["Discovery", "Statements", "Payments"])
         expect(page.locator("#team details")).to_have_count(3)
         expect(page.locator("#team button:visible")).to_have_count(3)
         page.locator("#team summary").first.click()
-        expect(page.locator("#team details[open] button b")).to_have_text(["Sources", "Scope", "Matches", "Coverage"])
-        expect(page.locator(".h-bee[data-parent=Sources] b")).to_have_text("Scope")
+        expect(page.locator("#team details[open] button b")).to_have_text(["Sources", "Scope", "Recency", "Matches", "Coverage", "Criteria"])
+        expect(page.locator(".h-bee[data-parent=Sources] b")).to_have_text(["Scope", "Recency"])
         assert not page.locator("form,input,textarea,a[target=_blank],[contenteditable=true]").count()
         for width in (1280, 390):
             page.set_viewport_size({"width": width, "height": 844})

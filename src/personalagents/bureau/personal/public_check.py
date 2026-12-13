@@ -4,6 +4,7 @@ import asyncio
 import re
 from urllib.parse import urlsplit
 
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 from ..browser import _default_client
@@ -71,20 +72,43 @@ async def check(items: list[Work], progress, frame) -> list[Work]:
                 await route.continue_()
 
             await context.route("**/*", read_only)
-            for item in pages:
-                progress(len(confirmed), len(pages))
-                allowed = item.url
-                response = await page.goto(allowed, wait_until="load", timeout=20000)
-                if not response or response.status != 200 or page.url != allowed:
-                    break
-                heading = " ".join((await page.locator("h1").first.inner_text(timeout=4000)).split())
-                status = page.locator('main [class*="StateLabel"]').filter(has_text="Open")
-                if item.title not in heading or f"#{item.number}" not in heading or not await status.count():
-                    break
-                if (await status.first.inner_text()).strip() != "Open":
-                    break
-                confirmed.append(item)
-                frame(await page.screenshot(type="jpeg", quality=68, timeout=5000))
+            await page.set_viewport_size({"width": 1160, "height": 760})
+
+            async def stream():
+                while True:
+                    await asyncio.sleep(0.32)
+                    target = allowed
+                    if target and page.url == target:
+                        try:
+                            image = await page.screenshot(type="jpeg", quality=62, timeout=2000)
+                        except PlaywrightError:
+                            # Navigation can replace the document mid-capture.
+                            continue
+                        if page.url == allowed == target:
+                            frame(image)
+
+            async with asyncio.TaskGroup() as tasks:
+                capture = tasks.create_task(stream())
+                try:
+                    for item in pages:
+                        progress(len(confirmed), len(pages))
+                        allowed = item.url
+                        response = await page.goto(allowed, wait_until="load", timeout=20000)
+                        if not response or response.status != 200 or page.url != allowed:
+                            break
+                        heading = " ".join((await page.locator("h1").first.inner_text(timeout=4000)).split())
+                        status = page.locator('main [class*="StateLabel"]').filter(has_text="Open")
+                        if item.title not in heading or f"#{item.number}" not in heading or not await status.count():
+                            break
+                        if (await status.first.inner_text()).strip() != "Open":
+                            break
+                        image = await page.screenshot(type="jpeg", quality=72, timeout=5000)
+                        if page.url != allowed:
+                            break
+                        frame(image, verified=True)
+                        confirmed.append(item)
+                finally:
+                    capture.cancel()
     finally:
         await asyncio.to_thread(session.stop)
     return confirmed

@@ -17,17 +17,23 @@ _FILTERS = {
     "my issue": "is:issue author:@me",
 }
 _QUERY = """
-query BureauWork($filter: String!, $after: String) {
+query BureauWork($filter: String!, $after: String, $details: Boolean!) {
   viewer { login databaseId }
   search(query: $filter, type: ISSUE, first: 50, after: $after) {
     issueCount
     pageInfo { hasNextPage endCursor }
     nodes {
       __typename
-      ... on Issue { number title state updatedAt repository { nameWithOwner visibility } author { login } }
+      ... on Issue {
+        number title state updatedAt repository { nameWithOwner visibility } author { login }
+        bodyText @include(if: $details)
+        comments(last: 1) @include(if: $details) { nodes { bodyText createdAt } }
+      }
       ... on PullRequest {
         number title state updatedAt repository { nameWithOwner visibility } author { login }
         isDraft reviewDecision mergeStateStatus
+        bodyText @include(if: $details)
+        comments(last: 1) @include(if: $details) { nodes { bodyText createdAt } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
     }
@@ -82,6 +88,12 @@ class Work:
     checks: str = ""
     draft: bool = False
     public: bool = False
+    description: str = ""
+    last_comment: str = ""
+
+    @property
+    def blocking(self) -> bool:
+        return bool(re.search(r"(?i)\b(?:blocked|blocking|blocker|blocks|regression|outage)\b", self.description))
 
     @property
     def ref(self) -> str:
@@ -129,6 +141,7 @@ def _work(node: dict, role: str, login: str) -> Work:
         raise PersonalError(_PARTIAL)
     commits = [] if issue else node["commits"]["nodes"]
     rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
+    comments = (node.get("comments") or {}).get("nodes") or []
     return Work(
         repo,
         node["number"],
@@ -140,12 +153,17 @@ def _work(node: dict, role: str, login: str) -> Work:
         rollup["state"] if rollup else "",
         bool(node.get("isDraft")),
         node["repository"].get("visibility") == "PUBLIC",
+        clean(node.get("bodyText") or "", 4000),
+        clean(comments[-1].get("bodyText") or "", 1000) if comments else "",
     )
 
 
 def _group(role: str, grant: dict) -> list[Work]:
     items = {}
-    variables = {"filter": f"is:open {_FILTERS[role]} sort:updated-desc"}
+    variables = {
+        "filter": f"is:open {_FILTERS[role]} sort:updated-desc",
+        "details": role.startswith("assigned") or role == "review",
+    }
     for _ in range(20):  # GitHub search caps each query at 1,000 results.
         result = json.loads(
             run_local(

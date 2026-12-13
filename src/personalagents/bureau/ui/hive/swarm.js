@@ -19,19 +19,13 @@ const clamp = (v,lo,hi) => Math.max(lo,Math.min(hi,v));
 const sprites = {tool:'star',lead:'astra',captain:'soul',worker:'luna',specialist:'glm5',executor:'glm5',verifier:'astra'};
 const active = a => ['working','starting','running'].includes(a.status);
 export function job(a) {
-  if(a.machine==='smol microVM'&&a.job&&!a.assignment){
-    if(a.tier==='lead')return a.status==='done'?'Summary':a.history?.[0]?.text?.startsWith('Checking the team')?'Summarizing':'Planning';
-    if(a.tier==='captain')return 'Coverage';
-    if(a.tier==='worker')return 'Prioritizing';
-    if(a.tier==='specialist')return 'Audit';
-  }
   if(a.job)return a.job;
   const task=a.task||a.last_task||'';
   if(a.role==='lead'&&!task)return 'Planner';
   if(a.role==='verifier')return /pay|bill/i.test(task)?'Receipts':'Verification';
   if(a.role==='executor')return /pay|bill/i.test(task)?'Payment':/cancel/i.test(task)?'Cancellation':task?'Submission':'Executor';
   if(a.tier==='specialist'){
-    for(const [re,label] of [[/bank/i,'Transfers'],[/inbox|mail/i,'Receipts'],[/bill/i,'Balance'],
+    for(const [re,label] of [[/^Identity /i,'Identity'],[/^Status /i,'Status'],[/bank/i,'Transfers'],[/inbox|mail/i,'Receipts'],[/bill/i,'Balance'],
       [/subscription/i,'Usage'],[/charge/i,'Charges'],[/preview/i,'Preview']])if(re.test(task))return label;
   }
   const subject=task.match(/\b[A-Z][a-z]+[A-Z][A-Za-z]+\b/)?.[0];
@@ -147,7 +141,8 @@ function formation(roots, w, h, count) {
   // Reserve enough space for wrapped captions when the fit is width-limited.
   const narrow=w<580;
   const widthFit=narrow?clamp((w-12)/(cols*146),.35,1):1;
-  const rowH = clamp((h-16)/rows/widthFit,narrow?128:106,narrow?205:192);
+  const paired=cols===4&&rows>=10&&count<=26;
+  const rowH = clamp((h-16)/rows/widthFit,paired?78:narrow?128:106,narrow?205:192);
   const height = rows*rowH;
   const verticalFit = Math.min(1,(h-8)/height);
   const colW = clamp((w-40)/cols/verticalFit,w<580?146:202,cols<4?358:420);
@@ -163,13 +158,14 @@ function formation(roots, w, h, count) {
         n.x+=((i%2)-.5)*Math.min(36,colW*.17);
         n.packed=n.x-n.parent.x>colW*1.2;
       }
-      n.y=(.6*(i+.5)*pitch+.4*mid)*rowH-17;
+      const leaf=paired&&n.depth===3;
+      n.y=(.6*(i+.5)*pitch+.4*mid)*rowH-(leaf?10:17);
       const room = rowH*(.6*pitch+.4);
-      n.size = Math.round(Math.min(room-(narrow?64:42),colW*(n.role==='lead'?.82:.65),n.role==='lead'?204:n.sprite==='soul'?125:110));
+      n.size = Math.round(Math.min(room-(leaf?28:narrow?64:42),colW*(n.role==='lead'?.82:.65),n.role==='lead'?204:n.sprite==='soul'?125:110));
       next=mid+1;
     });
   });
-  return {width,height,fit,colW};
+  return {width,height,fit,colW,paired};
 }
 
 // A shallow swoop of pollen, with a different bend for each departure.
@@ -206,7 +202,7 @@ export class Swarm {
           <svg class="h-routes" aria-hidden="true"></svg>
         </div></div></div>
         <div class="h-idle">
-          <div class="h-home"><img src="hive/star.webp" alt="Astra’s hive"><span></span><span></span><span></span></div>
+          <div class="h-home"><img src="hive/star.webp" alt="Astra’s hive"></div>
           <strong></strong><p></p>
         </div>
         <div class="h-tip" hidden></div>
@@ -415,7 +411,7 @@ export class Swarm {
     const {pan,plane,items}=this;
     if(!pan||!items.size||!pan.clientWidth||!pan.clientHeight)return;
     const w=pan.clientWidth,h=pan.clientHeight;
-    const {width,height,fit,colW}=formation(this.roots,w,h,items.size);
+    const {width,height,fit,colW,paired}=formation(this.roots,w,h,items.size);
     this.maxZoom=2.2/fit;
     this.zoom=Math.min(this.zoom,this.maxZoom);
     const scale=fit*this.zoom;
@@ -432,7 +428,8 @@ export class Swarm {
     this.pan.style.setProperty('--ph',projectedH+'px');
     this.el.classList.toggle('h-dense',scale<.75);
     this.el.style.setProperty('--type-scale',Math.min(1.35,1/scale));
-    this.el.classList.toggle('h-tiny',scale<.39);
+    this.el.classList.toggle('h-paired',paired);
+    this.el.classList.toggle('h-tiny',scale<(paired?.32:.39));
     this.el.classList.toggle('h-zoomed',this.zoom>1);
     this.el.querySelector('[data-action=minus]').disabled=this.zoom<=1;
     this.el.querySelector('[data-action=plus]').disabled=this.zoom>=this.maxZoom;
@@ -446,6 +443,7 @@ export class Swarm {
       item.line.classList.toggle('h-packed',!!n.packed);
       el.style.setProperty('--bee',n.size+'px');
       el.style.width=Math.min(colW-12-(n.parent?.lanes>1?36:0),298)+'px';
+      if(!item.pos&&(!n.parent||!active(n)))item.pos={x:n.x,y:n.y};
       if(!item.pos) {
         const from=n.parent||{x:n.x-65,y:n.y+26};
         item.pos={x:from.x,y:from.y};
