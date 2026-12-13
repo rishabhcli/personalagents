@@ -119,6 +119,11 @@ def make_ledger(broker: Any, day: DayLedger | None = None, now: Callable[[], flo
     return ledger, spent_usd
 
 
+def budget_hit(spent: Callable[[str], float], settings: BureauSettings) -> bool:
+    """True when the run ceiling or the day ceiling is reached (the gateway already answers 402 to agents)."""
+    return spent("openai_run") >= settings.run_ceiling_usd or spent("openai_day") >= settings.openai_day_ceiling_usd
+
+
 async def run_bureau(
     objective: str | None,
     *,
@@ -134,6 +139,8 @@ async def run_bureau(
     llm: Any = None,
     spend_dir: str | Path = "runs",
 ) -> dict:
+    if approval == "auto" and not eval_mode:
+        raise SystemExit("--approval auto is only allowed with --eval")
     import uvicorn
     import yaml
 
@@ -172,79 +179,98 @@ async def run_bureau(
         photon = PhotonChannel(s)
         channels = [photon, *channels]
     elif approval == "auto":
-        if not eval_mode:
-            raise SystemExit("--approval auto is only allowed with --eval")
         channels = [AutoChannel(broker)]
     approvals = ApprovalService(broker, channels)
 
-    sb: Any
+    sb: Any = None
     identity = None
-    if sandbox == "smol":
-        from personalagents.bureau.smol_sandbox import SmolSandbox
-
-        sb = SmolSandbox(s, run_dir)
-        await sb.start()
-        identity = sb.identity_for_port
-    else:
-        from personalagents.bureau.sandbox import HostSandbox
-
-        sb = HostSandbox(run_dir)
-
     tunnel_proc = None
     browser = None
-    if tunnel:
-        from personalagents.bureau import browser as browser_mod
-
-        tunnel_proc, url = browser_mod.start_tunnel(s.gateway_port)
-        s = replace(s, public_base_url=url)
-        browser = browser_mod.BrowserPool(s, url)
-        if hasattr(llm, "settings"):
-            llm.settings = s
-
-    state = GatewayState(broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity)
-    app = create_app(state)
-    server = uvicorn.Server(
-        uvicorn.Config(app, host=s.gateway_host, port=s.gateway_port, log_level="warning", lifespan="on")
-    )
-    server_task = asyncio.create_task(server.serve())
-    while not server.started:
-        if server_task.done():
-            server_task.result()
-        await asyncio.sleep(0.05)
-    gateway_url = f"http://{s.gateway_host}:{s.gateway_port}"
-
-    deadline = deadline_s or DEADLINES_S.get(size, 300.0)
-    sched = Scheduler(
-        broker,
-        sb,
-        s,
-        approvals,
-        gateway_url,
-        run_id=run_id,
-        budget_exceeded=lambda: spent("openai_run") >= s.run_ceiling_usd,
-    )
-    if hasattr(state, "on_stop"):
-        state.on_stop = lambda: sched.stop("user")
-    if photon is not None:
-        await photon.start()
-        photon.run_active = True
-    tracer.start_run(run_id, objective)
+    server = None
+    server_task: asyncio.Task | None = None
+    sched: Scheduler | None = None
+    started_photon = False
+    summary: dict = {}
     try:
-        summary = await sched.run(objective, {"cap_cents": key.get("cap_cents", s.cap_cents)}, deadline)
+        if sandbox == "smol":
+            from personalagents.bureau.smol_sandbox import SmolSandbox
+
+            sb = SmolSandbox(s, run_dir)
+            await sb.start()
+            identity = sb.identity_for_port
+        else:
+            from personalagents.bureau.sandbox import HostSandbox
+
+            sb = HostSandbox(run_dir)
+
+        if tunnel:
+            from personalagents.bureau import browser as browser_mod
+
+            tunnel_proc, url = browser_mod.start_tunnel(s.gateway_port)
+            s = replace(s, public_base_url=url)
+            browser = browser_mod.BrowserPool(s, url)
+            if hasattr(llm, "settings"):
+                llm.settings = s
+
+        state = GatewayState(broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity)
+        app = create_app(state)
+        server = uvicorn.Server(
+            uvicorn.Config(app, host=s.gateway_host, port=s.gateway_port, log_level="warning", lifespan="on")
+        )
+        server_task = asyncio.create_task(server.serve())
+        while not server.started:
+            if server_task.done():
+                server_task.result()
+                raise RuntimeError("gateway server exited before starting")
+            await asyncio.sleep(0.05)
+        gateway_url = f"http://{s.gateway_host}:{s.gateway_port}"
+
+        run_s = s
+        sched = Scheduler(
+            broker,
+            sb,
+            run_s,
+            approvals,
+            gateway_url,
+            run_id=run_id,
+            budget_exceeded=lambda: budget_hit(spent, run_s),
+        )
+        if hasattr(state, "on_stop"):
+            state.on_stop = lambda: sched.stop("user")
+        if photon is not None:
+            await photon.start()
+            started_photon = True
+            photon.run_active = True
+        tracer.start_run(run_id, objective)
+        summary = await sched.run(
+            objective, {"cap_cents": key.get("cap_cents", s.cap_cents)}, deadline_s or DEADLINES_S.get(size, 300.0)
+        )
     finally:
         if photon is not None:
             photon.run_active = False
-            with contextlib.suppress(Exception):
-                await photon.stop()
-        day.record_run(sched.run_id, spent("openai_run"))
-        await sb.shutdown()
-        if browser is not None:
-            await browser.close_all()
-        if tunnel_proc is not None:
-            browser_mod.stop_tunnel(tunnel_proc)
-        server.should_exit = True
+            if started_photon:
+                with contextlib.suppress(Exception):
+                    await photon.stop()
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(server_task, 10)
-        tracer.flush()
+            day.record_run(run_id, spent("openai_run"))
+        if sb is not None:
+            with contextlib.suppress(Exception):
+                await sb.shutdown()
+        if browser is not None:
+            with contextlib.suppress(Exception):
+                await browser.close_all()
+        if tunnel_proc is not None:
+            with contextlib.suppress(Exception):
+                browser_mod.stop_tunnel(tunnel_proc)
+        if server is not None:
+            server.should_exit = True
+        if server_task is not None:
+            if not server_task.done():
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.wait_for(server_task, 10)
+            elif not server_task.cancelled():
+                server_task.exception()  # retrieve, so it is never "never retrieved"
+        with contextlib.suppress(Exception):
+            tracer.flush()
     summary["run_dir"] = str(run_dir)
     return summary

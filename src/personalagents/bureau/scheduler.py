@@ -25,6 +25,7 @@ TICK_S = 0.5
 APPROVAL_LEAD_S = 60.0  # ask for approval at the latest this long before the deadline
 APPROVAL_RETRY_S = 10.0  # after a failed send, wait this long before asking again
 CLOSE_HOLD_S = 15.0  # default: all work final and the lead idle for this long before the root is verified
+MAX_ATTEMPTS = 3  # agents spawned per commit and role before the commit is failed
 TERMINAL = ("done", "failed", "killed")
 
 
@@ -58,8 +59,9 @@ class Scheduler:
         self._quiet_since: float | None = None
         self._approval: asyncio.Task | None = None
         self._approval_retry_at = 0.0
-        self._executor_for: set[str] = set()  # commit ids that already got an executor
-        self._verifier_for: set[str] = set()  # commit ids that already got a verifier
+        self._assigned: dict[tuple[str, str], str] = {}  # (role, commit id) -> the agent that has it now
+        self._attempts: dict[tuple[str, str], int] = {}  # (role, commit id) -> agents spawned for it
+        self._unverified_reason: str | None = None
 
     # ------------------------------------------------------------------ control
 
@@ -105,8 +107,9 @@ class Scheduler:
         self.broker.reap_expired()
         self._reap_dead()
         await self._spawn_helpers()
-        await self._spawn_for_commits("approved", "executor", self._executor_for)
-        await self._spawn_for_commits("executed", "verifier", self._verifier_for)
+        self._recover_commit_agents()
+        await self._spawn_for_commits("approved", "executor")
+        await self._spawn_for_commits("executed", "verifier")
         self._maybe_request_approval()
         self._maybe_close_root()
 
@@ -115,6 +118,8 @@ class Scheduler:
             row = self._rows("SELECT status FROM tasks WHERE id = ?", (self.root_id,))
             if row and row[0][0] == "verified":
                 return "done"
+            if row and row[0][0] == "done":
+                return "done: unverified"
         if self._stop_reason is not None:
             return f"stopped: {self._stop_reason}"
         if self.now() >= self.deadline:
@@ -155,13 +160,58 @@ class Scheduler:
         )
         return max(0, self.settings.max_browsers - busy)
 
-    async def _spawn_for_commits(self, status: str, role: str, done: set[str]) -> None:
-        """One executor per approved commit, one verifier per executed commit; never a second one."""
+    async def _spawn_for_commits(self, status: str, role: str) -> None:
+        """One executor per approved commit, one verifier per executed commit. A replacement is spawned only
+        after `_recover_commit_agents` released the commit because its agent died or never started."""
         rows = self._rows("SELECT id, proposer_id FROM commits WHERE status = ? ORDER BY created_at, id", (status,))
-        todo = [r for r in rows if r[0] not in done][: min(self._room(), self._browser_room())]
+        todo = [r for r in rows if (role, r[0]) not in self._assigned][: min(self._room(), self._browser_room())]
         for commit_id, _ in todo:
-            done.add(commit_id)
-        await asyncio.gather(*(self._spawn(role, parent_id=proposer, commit_id=cid) for cid, proposer in todo))
+            self._assigned[(role, commit_id)] = ""  # reserve the slot before awaiting
+            self._attempts[(role, commit_id)] = self._attempts.get((role, commit_id), 0) + 1
+        ids = await asyncio.gather(*(self._spawn(role, parent_id=proposer, commit_id=cid) for cid, proposer in todo))
+        for (cid, _), aid in zip(todo, ids, strict=True):
+            self._assigned[(role, cid)] = aid
+
+    def _recover_commit_agents(self) -> None:
+        """An executor or verifier that died (or whose spawn failed) is replaced, at most MAX_ATTEMPTS times."""
+        for (role, cid), aid in list(self._assigned.items()):
+            if not aid:
+                continue
+            row = self._rows("SELECT status FROM agents WHERE id = ?", (aid,))
+            if not row or row[0][0] not in ("failed", "killed"):
+                continue
+            c = self._rows("SELECT status, executor_id, reservation_id FROM commits WHERE id = ?", (cid,))[0]
+            if role == "executor" and c["status"] == "executing":
+                if self._count("SELECT COUNT(*) FROM world_writes WHERE commit_id = ? AND accepted = 1", (cid,)):
+                    # the write may have landed: a second executor could double-submit, so do not retry
+                    self._fail_commit(cid, "executor died after an accepted write; not retried (no double spend)")
+                    continue
+                self._set_commit(cid, "approved", executor_id=None)
+            elif c["status"] != ("approved" if role == "executor" else "executed"):
+                continue  # the commit moved on (or ended) without this agent
+            if self._attempts.get((role, cid), 0) >= MAX_ATTEMPTS:
+                self._fail_commit(cid, f"{role} failed {MAX_ATTEMPTS} times")
+            else:
+                del self._assigned[(role, cid)]  # next tick spawns a replacement
+
+    def _set_commit(self, cid: str, status: str, **cols: Any) -> None:
+        sets = "".join(f", {k} = ?" for k in cols)
+        with self.broker._lock, self.broker.conn:
+            self.broker.conn.execute(
+                f"UPDATE commits SET status = ?, updated_at = ?{sets} WHERE id = ?",
+                (status, self.now(), *cols.values(), cid),
+            )
+
+    def _fail_commit(self, cid: str, why: str) -> None:
+        """Give up on a commit: mark it failed and release its reservation."""
+        self._set_commit(cid, "failed")
+        with self.broker._lock, self.broker.conn:
+            self.broker.conn.execute(
+                "UPDATE reservations SET status = 'released' WHERE status = 'reserved'"
+                " AND id = (SELECT reservation_id FROM commits WHERE id = ?)",
+                (cid,),
+            )
+        self.broker.emit("note", commit_id=cid, body=f"commit {cid} failed: {why}")
 
     async def _spawn(self, role: str, parent_id: str | None = None, commit_id: str | None = None) -> str:
         b = self.broker
@@ -241,8 +291,24 @@ class Scheduler:
             return
         if self.now() - self._quiet_since < self.close_hold_s:
             return
+        reason = self._unverified()
+        self._unverified_reason = reason
         with self.broker._lock, self.broker.conn:
-            self.broker._set_task(self.root_id, "verified")
+            self.broker._set_task(self.root_id, "done" if reason else "verified")
+
+    def _unverified(self) -> str | None:
+        """Why the finished run cannot claim `verified` (None when it can). Rejected and checks_failed commits are
+        legitimate outcomes (the user said no, a guardrail blocked it); a failed commit or zero landings are not."""
+        n = self._commit_counts()
+        if n["failed"]:
+            return f"{n['failed']} commit(s) failed"
+        if not n["verified"]:
+            return "no commit was verified"
+        return None
+
+    def _commit_counts(self) -> dict[str, int]:
+        c = {k: int(v) for k, v in self._rows("SELECT status, COUNT(*) FROM commits GROUP BY status")}
+        return {k: c.get(k, 0) for k in ("verified", "failed", "rejected", "checks_failed")}
 
     # ------------------------------------------------------------------ approval
 
@@ -305,7 +371,7 @@ class Scheduler:
         with b._lock, b.conn:
             b.conn.execute(
                 "UPDATE runs SET status = ?, ended_at = ? WHERE id = ?",
-                ("done" if status == "done" else "stopped", ended, self.run_id),
+                ("done" if status.startswith("done") else "stopped", ended, self.run_id),
             )
         summary = self.summary(status, ended)
         b.emit("run.finished", **summary)
@@ -329,6 +395,8 @@ class Scheduler:
             "commits_by_status": by("SELECT status, COUNT(*) FROM commits GROUP BY status"),
             "batches": by("SELECT status, COUNT(*) FROM approvals GROUP BY status"),
             "landed": self._count("SELECT COUNT(*) FROM landed"),
+            **self._commit_counts(),
+            "unverified_reason": self._unverified_reason if status == "done: unverified" else None,
             "openai_usd": round(float(spend[0]), 4),
             "bedrock_usd": round(float(spend[1]), 4),
         }

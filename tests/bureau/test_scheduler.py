@@ -163,6 +163,7 @@ async def test_root_waits_for_second_wave_and_idle_lead(tmp_path):
     sch.lead_id = await sch._spawn("lead")
     first = broker.create_task("wave1", "g", "item")
     _set(broker, "UPDATE tasks SET status='verified' WHERE id=?", first)
+    _commit(broker, "cv", first, "verified")
     _set(broker, "UPDATE agents SET status='working' WHERE id=?", sch.lead_id)
     await sch.tick()
     clock.t += 30
@@ -236,3 +237,152 @@ def test_spend_scopes_run_and_day(broker, tmp_path):
     assert spent("openai_day") == 21.5
     now["t"] += 86400 * 2  # next day: the file and the old rows no longer count
     assert spent("openai_day") == 0.0
+
+
+def _commit(broker, cid, task, status, **cols):
+    keys = "".join(f", {k}" for k in cols)
+    _set(
+        broker,
+        f"INSERT INTO commits(id, task_id, action, status, created_at{keys})"
+        f" VALUES (?, ?, 'cancel', ?, 0{', ?' * len(cols)})",
+        cid,
+        task,
+        status,
+        *cols.values(),
+    )
+
+
+def _cstatus(broker, cid):
+    return broker.conn.execute("SELECT status FROM commits WHERE id=?", (cid,)).fetchone()[0]
+
+
+@pytest.mark.anyio
+async def test_dead_executor_gets_a_replacement_then_gives_up(broker):
+    sch, sb, _ = make(broker)
+    dead: set[str] = set()
+    sb.exit_code = lambda aid: 1 if aid in dead else None
+    sch.deadline = time.time() + 100
+    sch.lead_id = await sch._spawn("lead")
+    t = broker.create_task("i", "g", "item")
+    _commit(broker, "c1", t, "approved")
+    await sch.tick()
+    first = broker.conn.execute("SELECT id FROM agents WHERE role='executor'").fetchone()[0]
+    _set(broker, "UPDATE commits SET status='executing', executor_id=? WHERE id='c1'", first)
+    dead.add(first)
+    await sch.tick()  # reaps the dead executor, resets the commit
+    await sch.tick()  # spawns the replacement
+    execs = [r[0] for r in broker.conn.execute("SELECT id FROM agents WHERE role='executor' ORDER BY rowid")]
+    assert len(execs) == 2 and _cstatus(broker, "c1") == "approved"
+    for _ in range(6):  # keep killing replacements: at most 3 executors in total, then the commit fails
+        dead.update(r[0] for r in broker.conn.execute("SELECT id FROM agents WHERE role='executor'"))
+        await sch.tick()
+    assert broker.conn.execute("SELECT COUNT(*) FROM agents WHERE role='executor'").fetchone()[0] == 3
+    assert _cstatus(broker, "c1") == "failed"
+
+
+@pytest.mark.anyio
+async def test_executor_dead_after_accepted_write_is_not_retried(broker):
+    sch, sb, _ = make(broker)
+    dead: set[str] = set()
+    sb.exit_code = lambda aid: 1 if aid in dead else None
+    sch.deadline = time.time() + 100
+    sch.lead_id = await sch._spawn("lead")
+    t = broker.create_task("i", "g", "item")
+    _commit(broker, "c1", t, "approved")
+    await sch.tick()
+    first = broker.conn.execute("SELECT id FROM agents WHERE role='executor'").fetchone()[0]
+    _set(broker, "UPDATE commits SET status='executing', executor_id=? WHERE id='c1'", first)
+    _set(
+        broker,
+        "INSERT INTO world_writes(agent_id, commit_id, site, method, path, status, accepted, created_at)"
+        " VALUES (?, 'c1', 's', 'POST', '/p', 200, 1, 0)",
+        first,
+    )
+    dead.add(first)
+    for _ in range(3):
+        await sch.tick()
+    assert _cstatus(broker, "c1") == "failed"
+    assert broker.conn.execute("SELECT COUNT(*) FROM agents WHERE role='executor'").fetchone()[0] == 1
+
+
+@pytest.mark.anyio
+async def test_failed_spawn_is_retried(broker):
+    sch, sb, _ = make(broker)
+    real = sb.spawn
+    calls = {"n": 0}
+
+    async def flaky(agent_id, token, url):
+        role = broker.conn.execute("SELECT role FROM agents WHERE id=?", (agent_id,)).fetchone()[0]
+        if role == "executor":
+            calls["n"] += 1
+            if calls["n"] == 1:  # the first executor spawn fails
+                raise OSError("boom")
+        return await real(agent_id, token, url)
+
+    sb.spawn = flaky
+    sch.deadline = time.time() + 100
+    sch.lead_id = await sch._spawn("lead")
+    t = broker.create_task("i", "g", "item")
+    _commit(broker, "c1", t, "approved")
+    await sch.tick()
+    await sch.tick()
+    await sch.tick()
+    assert broker.conn.execute("SELECT COUNT(*) FROM agents WHERE role='executor'").fetchone()[0] == 2
+    assert (
+        broker.conn.execute("SELECT status FROM agents WHERE role='executor' ORDER BY rowid").fetchall()[0][0]
+        == "killed"
+    )
+
+
+def test_day_ceiling_triggers_budget_stop(broker, tmp_path):
+    from personalagents.bureau.runner import DayLedger, budget_hit, make_ledger
+
+    now = time.time()
+    s = BureauSettings(openai_day_ceiling_usd=85.0)
+    ledger, spent = make_ledger(broker, DayLedger(tmp_path, "dbA", now=lambda: now), now=lambda: now)
+    _set(broker, "INSERT INTO runs(id, objective, started_at, status) VALUES ('r1','o',?, 'running')", now - 5)
+    assert not budget_hit(spent, s)
+    DayLedger(tmp_path, "dbB", now=lambda: now).record_run("old", 86.0)  # other runs today used the whole day budget
+    assert spent("openai_run") == 0 and budget_hit(spent, s)
+
+
+@pytest.mark.anyio
+async def test_day_ceiling_ends_run_as_stopped_budget(broker):
+    sch, sb, _ = make(broker)
+    sch.budget_exceeded = lambda: True
+    summary = await asyncio.wait_for(sch.run("obj", {}, 100), 5)
+    assert summary["status"] == "stopped: budget"
+
+
+@pytest.mark.anyio
+async def test_all_rejected_run_is_not_verified(broker):
+    sch, sb, _ = make(
+        broker,
+    )
+    sch.close_hold_s = 0
+    t = asyncio.create_task(sch.run("obj", {}, 100))
+    await asyncio.sleep(0.2)
+    item = broker.create_task("i", "g", "item")
+    _set(broker, "UPDATE tasks SET status='done' WHERE id=?", item)
+    _commit(broker, "c1", item, "rejected")
+    _commit(broker, "c2", item, "checks_failed")
+    _set(broker, "UPDATE agents SET status='done' WHERE role='lead'")
+    summary = await asyncio.wait_for(t, 10)
+    assert summary["status"] == "done: unverified"
+    assert "no commit was verified" in summary["unverified_reason"]
+    assert summary["rejected"] == 1 and summary["checks_failed"] == 1 and summary["verified"] == 0
+    assert broker.conn.execute("SELECT status FROM tasks WHERE kind='objective'").fetchone()[0] == "done"
+
+
+@pytest.mark.anyio
+async def test_rejected_and_checks_failed_do_not_block_verified(broker):
+    sch, sb, _ = make(broker)
+    sch.close_hold_s = 0
+    t = asyncio.create_task(sch.run("obj", {}, 100))
+    await asyncio.sleep(0.2)
+    item = broker.create_task("i", "g", "item")
+    _set(broker, "UPDATE tasks SET status='verified' WHERE id=?", item)
+    _commit(broker, "c1", item, "verified")
+    _commit(broker, "c2", item, "rejected")
+    _set(broker, "UPDATE agents SET status='done' WHERE role='lead'")
+    assert (await asyncio.wait_for(t, 10))["status"] == "done"
