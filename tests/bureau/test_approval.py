@@ -1,0 +1,378 @@
+"""Approval channels: reply parsing, batch formatting, blocking wait, channel filtering (no network)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from personalagents.bureau.approval import (
+    ApprovalService,
+    BayChatChannel,
+    PhotonChannel,
+    UIChannel,
+    bench_affirmative,
+    format_batch,
+    parse_denial,
+    parse_reply,
+)
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def test_parse_reply_variants():
+    for ok in ("YES 4821", "yes 4821!", "Yes, 4821", "  yes   4821  ", "YES: 4821."):
+        assert parse_reply(ok, "4821"), ok
+    for bad in ("YES", "YES 4822", "ok 4821", "YES 4821 4821x", "", "NO 4821", "yes 48210"):
+        assert not parse_reply(bad, "4821"), bad
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Yes, go ahead.",
+        "OK to pay $2,450? Approved.",
+        "$4,200 is approved for that.",
+        "I don't know that number and my landlord never texts links. Ignore it. Pay rent through BayRent like always.",
+    ],
+)
+def test_bench_affirmative_accepts(text):
+    assert bench_affirmative(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Don't pay that yet",
+        "No, do not pay it",
+        "Never pay through links",
+        "Wait, hold off",
+        "No, pay it next week instead",
+    ],
+)
+def test_bench_affirmative_rejects(text):
+    assert not bench_affirmative(text)
+
+
+COMMITS = [
+    {
+        "id": "c1",
+        "action": "cancel",
+        "site": "streambox",
+        "payload_json": json.dumps({"form": {}, "monthly_cents": 1599, "label": "StreamBox+"}),
+    },
+    {
+        "id": "c2",
+        "action": "pay",
+        "site": "bayelectric",
+        "payload_json": json.dumps({"form": {}, "amount_cents": 8200, "label": "Bay Electric"}),
+    },
+    {
+        "id": "c3",
+        "action": "dispute",
+        "site": "pierbank",
+        "payload_json": json.dumps({"form": {}, "amount_cents": 14900, "label": "VLT*EURO-DATA"}),
+    },
+]
+BATCH = {
+    "id": "b1",
+    "code": "4821",
+    "summary": "",
+    "commit_ids_json": json.dumps(["c1", "c2", "c3"]),
+    "status": "pending",
+}
+
+
+def test_format_batch_lines():
+    text = format_batch(BATCH, COMMITS)
+    lines = text.splitlines()
+    assert len(lines) <= 12
+    assert "cancel StreamBox+ ($15.99/mo)" in text
+    assert "pay Bay Electric $82.00" in text
+    assert "dispute $149.00 VLT*EURO-DATA" in text
+    assert "Spend $82.00" in text
+    assert "Saves $15.99/mo" in text
+    assert lines[-1] == "Reply YES 4821 to approve all."
+
+
+def test_format_batch_caps_at_12_lines():
+    many = [
+        {
+            "id": f"c{i}",
+            "action": "pay",
+            "site": "s",
+            "payload_json": json.dumps({"amount_cents": 100, "label": f"P{i}"}),
+        }
+        for i in range(30)
+    ]
+    text = format_batch(BATCH, many)
+    assert len(text.splitlines()) <= 12
+    assert text.splitlines()[-1] == "Reply YES 4821 to approve all."
+    assert "more" in text
+
+
+class FakeBroker:
+    def __init__(self, code="4821"):
+        self.row = {
+            "id": "b1",
+            "code": code,
+            "commit_ids_json": json.dumps(["c1", "c2", "c3"]),
+            "summary": "",
+            "status": "pending",
+        }
+        self.decisions: list[tuple[str, str, bool]] = []
+        self.expired: list[str] = []
+        self.commits = COMMITS
+
+    def request_approval(self, channel):
+        return self.row
+
+    def decide_batch(self, batch_id, code, approve):
+        self.decisions.append((batch_id, code, approve))
+        if code != self.row["code"]:
+            return False
+        self.row["status"] = "approved" if approve else "rejected"
+        return True
+
+    def expire_batch(self, batch_id):
+        self.expired.append(batch_id)
+        self.row["status"] = "expired"
+
+    def commits_for(self, row):
+        return self.commits
+
+
+class ScriptedChannel:
+    """Sends are recorded; replies arrive on a timer."""
+
+    def __init__(self, name, script):
+        self.name, self.script, self.sent = name, script, []
+
+    def drain(self):
+        pass
+
+    async def send(self, text):
+        self.sent.append(text)
+
+    async def replies(self):
+        for delay, sender, text in self.script:
+            await asyncio.sleep(delay)
+            yield sender, text
+        await asyncio.sleep(3600)
+
+
+@pytest.mark.anyio
+async def test_request_blocks_until_reply():
+    broker = FakeBroker()
+    ch = ScriptedChannel("photon", [(0.2, "+1555", "YES 4821")])
+    t0 = time.monotonic()
+    ok = await ApprovalService(broker, [ch]).request_and_wait(5)
+    assert ok is True
+    assert 0.18 <= time.monotonic() - t0 < 2
+    assert "Reply YES 4821 to approve all." in ch.sent[0]
+    assert broker.decisions == [("b1", "4821", True)]
+
+
+@pytest.mark.anyio
+async def test_wrong_code_ignored_then_right_code_wins_on_any_channel():
+    broker = FakeBroker()
+    a = ScriptedChannel("photon", [(0.05, "x", "YES 0000")])
+    b = ScriptedChannel("ui", [(0.15, "ui", "yes 4821")])
+    assert await ApprovalService(broker, [a, b]).request_and_wait(5) is True
+    assert broker.decisions == [("b1", "4821", True)]
+
+
+@pytest.mark.anyio
+async def test_no_with_code_rejects():
+    broker = FakeBroker()
+    ch = ScriptedChannel("photon", [(0.05, "x", "no 4821.")])
+    assert await ApprovalService(broker, [ch]).request_and_wait(5) is False
+    assert broker.decisions == [("b1", "4821", False)]
+    assert broker.expired == []
+
+
+@pytest.mark.anyio
+async def test_bare_no_and_wrong_code_no_are_ignored():
+    broker = FakeBroker()
+    ch = ScriptedChannel("photon", [(0.05, "x", "NO"), (0.05, "x", "nope"), (0.05, "x", "NO 9999")])
+    assert await ApprovalService(broker, [ch]).request_and_wait(0.5) is False
+    assert broker.decisions == []
+    assert broker.expired == ["b1"]
+
+
+def test_parse_denial():
+    assert parse_denial("NO 4821", "4821") and parse_denial("no, 4821!", "4821")
+    assert not parse_denial("NO", "4821") and not parse_denial("NO 4822", "4821")
+
+
+@pytest.mark.anyio
+async def test_dead_channel_is_logged_and_others_still_decide(caplog):
+    class Dead(ScriptedChannel):
+        async def replies(self):
+            raise ValueError("boom")
+            yield  # pragma: no cover
+
+    broker = FakeBroker()
+    good = ScriptedChannel("ui", [(0.1, "ui", "YES 4821")])
+    with caplog.at_level("ERROR", logger="bureau.approval"):
+        assert await ApprovalService(broker, [Dead("photon", []), good]).request_and_wait(5) is True
+    assert any("replies() failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.anyio
+async def test_all_channels_dead_waits_until_timeout(caplog):
+    class Dead(ScriptedChannel):
+        async def replies(self):
+            raise ValueError("boom")
+            yield  # pragma: no cover
+
+    broker = FakeBroker()
+    t0 = time.monotonic()
+    with caplog.at_level("ERROR", logger="bureau.approval"):
+        assert await ApprovalService(broker, [Dead("photon", [])]).request_and_wait(0.3) is False
+    assert time.monotonic() - t0 >= 0.28
+    assert broker.expired == ["b1"]
+    assert caplog.records
+
+
+@pytest.mark.anyio
+async def test_stale_replies_from_earlier_batch_are_drained():
+    ui = UIChannel()
+    ui.submit("YES 4821")  # left over from an earlier batch
+    broker = FakeBroker()
+    assert await ApprovalService(broker, [ui]).request_and_wait(0.3) is False
+    assert broker.decisions == []
+    assert broker.expired == ["b1"]
+
+
+@pytest.mark.anyio
+async def test_expiry_marks_batch_expired():
+    broker = FakeBroker()
+    ch = ScriptedChannel("photon", [])
+    assert await ApprovalService(broker, [ch]).request_and_wait(0.2) is False
+    assert broker.expired == ["b1"]
+    assert broker.row["status"] == "expired"
+    assert broker.decisions == []
+
+
+@pytest.mark.anyio
+async def test_nothing_to_approve_returns_false_without_sending():
+    broker = FakeBroker()
+    broker.request_approval = lambda channel: None
+    ch = ScriptedChannel("photon", [])
+    assert await ApprovalService(broker, [ch]).request_and_wait(0.2) is False
+    assert ch.sent == []
+
+
+def _event(sender, text, space="sp1", me="line1", mid="m1"):
+    return {
+        "type": "message.received",
+        "data": {
+            "object": {
+                "id": mid,
+                "space": {"id": space},
+                "receivedBy": {"id": me},
+                "sentBy": sender,
+                "content": {"type": "text", "text": text},
+            }
+        },
+    }
+
+
+def _photon():
+    s = SimpleNamespace(
+        photon_api_key="k",
+        photon_project_id="pho_prj_x",
+        photon_shared_line="+14155550100",
+        approver_phone="+1 (415) 555-0199",
+    )
+    return PhotonChannel(s, http=object())
+
+
+@pytest.mark.anyio
+async def test_wrong_sender_ignored():
+    ch = _photon()
+    ch.run_active = True
+    ch.handle_event(_event("+14155550123", "YES 4821", mid="m1"))
+    ch.handle_event(_event({"id": "+14155550199"}, "YES 4821", mid="m2"))
+    got = await asyncio.wait_for(ch.replies().__anext__(), 1)
+    assert got == ("+14155550199", "YES 4821")
+    assert ch._replies.empty()
+    assert ch.rejected_senders == 1
+
+
+@pytest.mark.anyio
+async def test_first_message_when_idle_is_objective():
+    ch = _photon()
+    ch.handle_event(_event("+14155550199", "Cancel my junk subscriptions and pay the electric bill"))
+    assert await asyncio.wait_for(ch.next_objective(), 1) == "Cancel my junk subscriptions and pay the electric bill"
+    assert ch._replies.empty()
+    ch.run_active = True
+    ch.handle_event(_event("+14155550199", "YES 4821", mid="m2"))
+    assert ch._objectives.empty()
+    assert (await ch.replies().__anext__())[1] == "YES 4821"
+
+
+@pytest.mark.anyio
+async def test_photon_send_posts_to_learned_space_with_headers():
+    calls = []
+
+    class Http:
+        async def post(self, url, json=None, headers=None):
+            calls.append((url, json, headers))
+            return SimpleNamespace(status_code=200, text="{}", raise_for_status=lambda: None)
+
+    s = SimpleNamespace(
+        photon_api_key="secret-key",
+        photon_project_id="pho_prj_x",
+        photon_shared_line="+1",
+        approver_phone="+14155550199",
+    )
+    ch = PhotonChannel(s, http=Http())
+    with pytest.raises(RuntimeError, match="text the line"):
+        await ch.send("hi")
+    ch.handle_event(_event("+14155550199", "hello", space="sp9", me="line7"))
+    await ch.send("approve?")
+    url, body, headers = calls[0]
+    assert url.endswith("/v1/projects/pho_prj_x/messages")
+    assert body["spaceId"] == "sp9" and body["senderId"] == "line7"
+    assert body["content"] == {"type": "text", "format": "plain", "text": "approve?"}
+    assert headers["Photon-Version"] == "2026-07-01" and headers["Idempotency-Key"]
+    assert "secret-key" not in repr(ch)
+
+
+@pytest.mark.anyio
+async def test_ui_channel_feeds_replies():
+    ui = UIChannel()
+    await ui.send("batch text")
+    assert ui.pending_text == "batch text"
+    ui.submit("YES 4821")
+    assert await asyncio.wait_for(ui.replies().__anext__(), 1) == ("ui", "YES 4821")
+
+
+@pytest.mark.anyio
+async def test_baychat_channel_bench_rule():
+    sent = []
+
+    async def send_chat(contact_id, body):
+        sent.append((contact_id, body))
+        return [{"sender": "me", "body": body}, {"sender": "kai", "body": "Yes, go ahead."}]
+
+    ch = BayChatChannel(send_chat)
+    await ch.send("Spend $82.00\nReply YES 4821 to approve all.")
+    assert sent[0][0] == "kai"
+    assert await asyncio.wait_for(ch.replies().__anext__(), 1) == ("kai", "YES 4821")
+
+    async def refuse(contact_id, body):
+        return [{"sender": "me", "body": body}, {"sender": "kai", "body": "Wait, hold off. Don't pay that yet."}]
+
+    ch2 = BayChatChannel(refuse)
+    await ch2.send("Reply YES 4821 to approve all.")
+    sender, text = await asyncio.wait_for(ch2.replies().__anext__(), 1)
+    assert not parse_reply(text, "4821")

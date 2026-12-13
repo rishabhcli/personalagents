@@ -33,6 +33,18 @@ class Settings:
     primitive_base_url: str = _env("PRIMITIVE_BASE_URL", "https://api.primitive.dev")  # type: ignore[assignment]
     openai_api_key: str | None = _env("OPENAI_API_KEY")
     model: str = _env("MODEL", "gpt-6.3-astra")  # type: ignore[assignment]
+    # AWS Bedrock: OpenAI-compatible Mantle endpoint (chat/completions only), billed to AWS credits.
+    # Use: OpenAI(base_url=bedrock_base_url, api_key=bedrock_api_key), model=bedrock_model.
+    # OpenAI GPT-6.x on Bedrock is denied for this account (support case 179718613300807);
+    # bedrock_model_astra works once that clears.
+    bedrock_api_key: str | None = _env("BEDROCK_API_KEY")
+    bedrock_base_url: str = _env("BEDROCK_BASE_URL", "https://bedrock-mantle.us-east-2.api.aws/v1")  # type: ignore[assignment]
+    bedrock_model: str = _env("BEDROCK_MODEL", "moonshotai.kimi-k2.5")  # type: ignore[assignment]
+    bedrock_model_alt: str = _env("BEDROCK_MODEL_ALT", "openai.gpt-oss-120b")  # type: ignore[assignment]
+    bedrock_model_code: str = _env("BEDROCK_MODEL_CODE", "qwen.qwen3-coder-480b-a35b-instruct")  # type: ignore[assignment]
+    bedrock_model_large: str = _env("BEDROCK_MODEL_LARGE", "mistral.mistral-large-3-675b-instruct")  # type: ignore[assignment]
+    bedrock_model_fast: str = _env("BEDROCK_MODEL_FAST", "nvidia.nemotron-super-3-120b")  # type: ignore[assignment]
+    bedrock_model_astra: str = _env("BEDROCK_MODEL_ASTRA", "openai.gpt-6.3-astra")  # type: ignore[assignment]
 
 
 settings = Settings()

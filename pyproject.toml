@@ -7,6 +7,8 @@ authors = [
 ]
 requires-python = ">=3.12,<3.14"
 dependencies = [
+    "bayline",
+    "fastapi>=0.168.0",
     "httpx>=0.29.0",
     "notte-sdk>=1.10.35",
     "openai>=3.68",
@@ -19,6 +21,7 @@ dependencies = [
     "rich>=15.0.0",
     "smolmachines>=1.40.5",
     "traceroot>=0.5.2",
+    "uvicorn>=0.56.0",
 ]
 
 [project.scripts]
@@ -37,9 +40,14 @@ dev = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+extend-exclude = ["scripts/spike_*.py"]  # throwaway spikes; results live in runs/spikes/
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+
+[tool.uv.sources]
+bayline = { path = "vendor/personal-agent-bench", editable = true }
