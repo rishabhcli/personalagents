@@ -224,6 +224,19 @@ def test_batch_hash_denial_or_change(sw):
     assert sw.unverified()
 
 
+def test_phones_smart_punctuation_and_electric_bill_scope(sw):
+    from personalagents.bureau.objectives import require_scope
+
+    power = {"site": "baypower", "entity": "bill_baypower_dec"}
+    water = {"site": "baywater", "entity": "bill_baywater_dec"}
+    for label in ("electric bill", "electricity bill", "power bill"):
+        require_scope(sw.b.world, f"pay my {label}", "pay", power)
+        with pytest.raises(ValueError, match="outside named targets"):
+            require_scope(sw.b.world, f"pay my {label}", "pay", water)
+        with pytest.raises(ValueError, match="outside objective"):
+            require_scope(sw.b.world, f"don’t pay my {label}", "pay", power)
+
+
 def test_balance_disagreement_and_limit(sw):
     w = sw.b.world
     w.store._db.execute("""UPDATE objects SET data=json_set(data,'$.body','remaining balance $200.00')

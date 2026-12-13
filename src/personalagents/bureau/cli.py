@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Later groups register on import. Read the registry from the canonical module: under `python -m`
     # this file runs as __main__, while cli_bench registers into personalagents.bureau.cli.
     from personalagents.bureau import cli as canonical
-    from personalagents.bureau import cli_bench, cli_improve, cli_inbox, cli_run, cli_serve  # noqa: F401
+    from personalagents.bureau import cli_bench, cli_improve, cli_inbox, cli_personal, cli_run, cli_serve  # noqa: F401
 
     for reg in canonical.GROUPS:
         reg(sub)

@@ -444,23 +444,33 @@ def run_receipt_data(db_path: str | Path, run_id: str | None = None) -> tuple[di
         landed: list[dict] = []
         savings = 0
         q = (
-            "SELECT l.confirmation, l.verifier_id, k.action, k.site, k.payload_json FROM landed l "
-            "LEFT JOIN commits k ON k.id = l.commit_id ORDER BY l.id"
+            "SELECT l.confirmation, l.verifier_id, k.action, k.site, k.payload_json, k.predicate, k.status "
+            "FROM landed l LEFT JOIN commits k ON k.id = l.commit_id ORDER BY l.id"
         )
         for r in c.execute(q):
             p = json.loads(r["payload_json"] or "{}")
+            proof = json.loads(r["predicate"] or "{}")
             monthly = int(p.get("monthly_cents") or 0) if r["action"] == "cancel" else 0
             savings += monthly
             landed.append(
                 {
                     "action": r["action"] or "other",
-                    "label": p.get("label") or r["site"] or "",
-                    "amount_cents": int(p.get("amount_cents") or 0),
+                    "label": proof.get("display_name") or p.get("label") or r["site"] or "",
+                    "amount_cents": int(proof.get("amount_cents") or p.get("amount_cents") or 0),
                     "monthly_cents": monthly,
                     "confirmation": r["confirmation"],
                     "verifier_id": r["verifier_id"],
                 }
             )
+            if r["action"] == "pay" and r["status"] == "verified" and r["confirmation"] and b:
+                if proof.get("type") == "payment_posted" and proof.get("method") == "bank":
+                    landed[-1]["payment"] = {
+                        "confirmation": r["confirmation"],
+                        "paid_cents": proof["amount_cents"],
+                        "pending_cents": sum(proof["pending"].values()),
+                        "due_cents": proof["due_cents"],
+                        "remaining_cap_cents": b["cap_cents"] - spent,
+                    }
         summary = {
             "run_id": run_id or (run["id"] if run else "?"),
             "status": run["status"] if run else None,

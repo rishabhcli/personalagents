@@ -70,7 +70,8 @@ class Swarm:
             team_calls_left=self.row("SELECT allowance-used FROM teams WHERE id=?", t["team_id"])[0],
         )
         if a["tier"] == "captain" and self.b.world:
-            from .objectives import names,requested
+            from .objectives import names, requested
+
             w = self.b.world
             goal=data["goal"].lower()
             sites=set()

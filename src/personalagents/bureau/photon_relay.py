@@ -22,17 +22,24 @@ class PhotonRelay:
     def __init__(self, photon: PhotonChannel):
         self.photon = photon
         self.pending: tuple[str, float, asyncio.StreamWriter] | None = None
+        self._sent = asyncio.Event()
 
-    def reply(self, text: str, created_at: float | None) -> bool:
-        if not self.pending:
+    async def reply(self, text: str, created_at: float | None) -> bool:
+        prompt = self.pending
+        if not prompt:
             return False
-        code, opened, writer = self.pending
+        code, opened, writer = prompt
         if created_at is None or created_at < opened or writer.is_closing():
             return False
         if not (parse_reply(text, code) or parse_denial(text, code)):
             return False
+        # A very fast answer can arrive while Photon is still returning the POST response.
+        await self._sent.wait()
+        if self.pending is not prompt:
+            return False
         self.pending = None
         writer.write(json.dumps(text).encode() + b"\n")
+        await writer.drain()
         return True
 
     @contextlib.asynccontextmanager
@@ -45,6 +52,7 @@ class PhotonRelay:
                 yield child
             finally:
                 self.pending = None
+                self._sent.set()
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, OSError):
                     await task
@@ -56,18 +64,22 @@ class PhotonRelay:
         while line := await reader.readline():
             self.pending = None
             text = json.loads(line)
-            match = re.search(r"Reply YES ([0-9]+) to approve all\.$", text)
+            match = re.fullmatch(r"Reply YES ([0-9]{4})(?: to approve all| or NO \1)\.", text.splitlines()[-1])
             if not match:
                 raise ValueError("missing approval instruction")
-            opened = time.time()
+            self._sent.clear()
+            self.pending = (match[1], time.time(), writer)
             try:
-                await self.photon.send(text)
+                async with asyncio.timeout(30):
+                    await self.photon.send(text)
             except Exception as exc:
                 log.warning("iMessage approval unavailable (%s). Use Mission Control.", type(exc).__name__)
+                self.pending = None
                 writer.write(b"false\n")
             else:
-                self.pending = (match[1], opened, writer)
                 writer.write(b"true\n")
+            finally:
+                self._sent.set()
             await writer.drain()
 
 

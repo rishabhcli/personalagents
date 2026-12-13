@@ -20,6 +20,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from . import imessage
+
 log = logging.getLogger("bureau.approval")
 
 PHOTON_VERSION = "2026-07-01"
@@ -82,30 +84,43 @@ def _usd(cents: int) -> str:
     return f"${cents / 100:,.2f}"
 
 
-def format_batch(batch: Any, commits: Sequence[Any]) -> str:
+def format_batch(batch: Any, commits: Sequence[Any], *, phone: bool = False) -> str:
     """At most 12 lines: header, one line per action, totals, and the reply instruction."""
-    lines: list[str] = ["Bureau needs your OK:"]
+    lines: list[str] = ["Bureau needs your OK (simulated accounts):"]
     spend = savings = 0
     shown = 0
+    note = ""
     for c in commits:
         p = _payload(c)
         action = str(_get(c, "action", "other"))
-        cents = int(p.get("amount_cents") or 0)
+        proof = json.loads(_get(c, "predicate") or "{}")
+        cents = int(proof.get("amount_cents") or p.get("amount_cents") or 0)
         label = str(p.get("label") or _get(c, "site", ""))
+        if phone:
+            label = imessage.label(proof.get("display_name") or label)
         if action == "cancel":
             monthly = int(p.get("monthly_cents") or 0)
             savings += monthly
             line = f"cancel {label} ({_usd(monthly)}/mo)"
         elif action == "pay":
             spend += cents
-            line = f"pay {label} {_usd(cents)}"
-            if _get(c, "predicate"):
-                proof = json.loads(_get(c, "predicate"))
-                if proof.get("type") == "payment_posted":
-                    due = proof["due_cents"]
+            line = f"pay {_usd(cents)} to {label}" if phone else f"pay {label} {_usd(cents)}"
+            if proof.get("type") == "payment_posted":
+                due = proof["due_cents"]
+                if phone:
+                    pending = sum(proof.get("pending", {}).values())
+                    if len(commits) == 1:
+                        line += " from your test bank account"
+                        note = f"{_usd(pending)} of {_usd(due)} is already pending. " if pending else ""
+                        note += "No fees or add-ons."
+                    else:
+                        line += " by bank transfer, no extras"
+                        if pending:
+                            line += f" ({_usd(pending)} pending)"
+                else:
                     line += f" by bank, no extras ({_usd(due)} due less {_usd(due - cents)} in transit)"
         elif action == "dispute":
-            line = f"dispute {_usd(cents)} {label}"
+            line = f"dispute the {_usd(cents)} charge from {label}" if phone else f"dispute {_usd(cents)} {label}"
         else:
             line = f"{action} {label}" + (f" {_usd(cents)}" if cents else "")
         if shown < MAX_ACTION_LINES:
@@ -118,6 +133,18 @@ def format_batch(batch: Any, commits: Sequence[Any]) -> str:
         totals.append(f"Spend {_usd(spend)}")
     if savings:
         totals.append(f"Saves {_usd(savings)}/mo")
+    if phone:
+        code = _get(batch, "code", "")
+        if len(commits) == 1:
+            lines = [f"Should I {lines[1]}?" if note else f"Should I {lines[1]} on your test account?"]
+            if note:
+                lines.append(note)
+        else:
+            lines[0] = f"Approve all {len(commits)} changes to your test accounts?"
+            if totals:
+                lines.append(" · ".join(totals))
+        lines.append(f"Reply YES {code} or NO {code}.")
+        return "\n".join(lines)
     lines.append(" | ".join(totals) if totals else "No money leaves your accounts.")
     # Always offer both choices, including when a long batch fills the line budget.
     decline = f"Reply NO {_get(batch, 'code', '')} to decline."
@@ -158,7 +185,8 @@ def _phone(value: str | None) -> str:
 
 
 def _same_phone(a: str, b: str) -> bool:
-    return bool(_phone(a)) and _phone(a) == _phone(b)
+    normalized = _phone(a)
+    return bool(normalized) and normalized == _phone(b)
 
 
 def _sender_phone(sent_by: Any) -> str:
@@ -284,14 +312,14 @@ class PhotonChannel:
             return None
         if receiver.get("kind", "agent") != "agent" or obj.get("platform", "imessage") != "imessage":
             return None
-        if space.get("kind", None if seq else "direct") != "direct":
+        if space.get("kind") != "direct":
             return None
         shared_line = getattr(self._s, "photon_shared_line", None)
-        if shared_line and (seq or receiver.get("handle")) and not _same_phone(_sender_phone(receiver), shared_line):
+        if shared_line and not _same_phone(_sender_phone(receiver), shared_line):
             return None
         if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
             return None
-        if seq and (not mid or obj.get("projectId", self._s.photon_project_id) != self._s.photon_project_id):
+        if seq and (not isinstance(mid, str) or not mid or obj.get("projectId") != self._s.photon_project_id):
             return None
         stamp = obj.get("createdAt")
         created_at = datetime.fromisoformat(stamp).timestamp() if stamp else None
@@ -363,7 +391,7 @@ class PhotonChannel:
     async def resolve_thread(self) -> bool:
         """Learn (space_id, sender_id) from the newest inbound message in Photon's history.
 
-        A fresh process (e.g. `bureau run` spawned by the service) has seen no live event, but the
+        A standalone run or a newly restarted service may have seen no live event, but the
         approver's earlier text is still in `GET /messages`. Inbound items carry `space.id`,
         `receivedBy.id` (our line) and `sentBy.handle`. APPROVER_PHONE is required (unset => unresolved,
         fail-closed) and only the approver's newest message in a direct space is used.
@@ -385,7 +413,7 @@ class PhotonChannel:
         except Exception as e:  # network/shape trouble => caller raises the friendly error
             log.warning("photon: thread lookup failed: %s", type(e).__name__)
             return False
-        found = pick_thread(items, approver, _phone(getattr(self._s, "photon_shared_line", "")))
+        found = pick_thread(items, approver, getattr(self._s, "photon_shared_line", None))
         if not found:
             return False
         self.space_id, self.sender_id = found
@@ -538,19 +566,18 @@ class ApprovalService:
         self.broker = broker
         self.channels = list(channels)
 
-    def _text(self, row: Any) -> str:
-        return format_batch(row, self.broker.commits_for(row))
-
     async def request_and_wait(self, timeout_s: float) -> bool:
         row = self.broker.request_approval("+".join(c.name for c in self.channels))
         if row is None:
             return False
         batch_id, code = _get(row, "id"), str(_get(row, "code"))
-        text = self._text(row)
-
+        commits = self.broker.commits_for(row)
         for c in self.channels:
             c.drain()
-        results = await asyncio.gather(*(c.send(text) for c in self.channels), return_exceptions=True)
+        results = await asyncio.gather(
+            *(c.send(format_batch(row, commits, phone=c.name == "photon")) for c in self.channels),
+            return_exceptions=True,
+        )
         failed = [r for r in results if isinstance(r, BaseException)]
         for r in failed:
             log.warning("approval send failed: %s", type(r).__name__)

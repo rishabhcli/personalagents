@@ -87,7 +87,7 @@ async def test_one_forward_plus_text_one_request_one_receipt():
     client.reply.assert_called_once_with("m1", ec.payment_receipt(payment))
     client.send.assert_not_called()
     assert not await s.submit("imessage", PHONE, "WHY")
-    assert "80.00" in photon.send.await_args.args[0]
+    assert photon.send.await_args.args[0] == "The bill was $200. $80 was already pending, leaving $120."
     assert s.store.count("queued") == 0 and runner.await_count == 1
 
 

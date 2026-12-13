@@ -175,7 +175,7 @@ async def test_request_blocks_until_reply():
     ok = await ApprovalService(broker, [ch]).request_and_wait(5)
     assert ok is True
     assert 0.18 <= time.monotonic() - t0 < 2
-    assert "Reply YES 4821 to approve all." in ch.sent[0]
+    assert "Reply YES 4821 or NO 4821." in ch.sent[0]
     assert broker.decisions == [("b1", "4821", True)]
 
 
@@ -276,8 +276,8 @@ def _event(sender, text, space="sp1", me="line1", mid="m1"):
         "data": {
             "object": {
                 "id": mid,
-                "space": {"id": space},
-                "receivedBy": {"id": me},
+                "space": {"id": space, "kind": "direct"},
+                "receivedBy": {"id": me, "handle": "+14155550100"},
                 "sentBy": sender,
                 "content": {"type": "text", "text": text},
             }
@@ -331,7 +331,7 @@ async def test_photon_send_posts_to_learned_space_with_headers():
     s = SimpleNamespace(
         photon_api_key="secret-key",
         photon_project_id="pho_prj_x",
-        photon_shared_line="+1",
+        photon_shared_line="+14155550100",
         approver_phone="+14155550199",
     )
     ch = PhotonChannel(s, http=Http())
@@ -399,7 +399,10 @@ async def test_photon_send_resolves_thread_from_history():
             return SimpleNamespace(raise_for_status=lambda: None)
 
     s = SimpleNamespace(
-        photon_api_key="k", photon_project_id="pho_prj_x", photon_shared_line="+1", approver_phone="+1 (415) 555-0199"
+        photon_api_key="k",
+        photon_project_id="pho_prj_x",
+        photon_shared_line="+14155550100",
+        approver_phone="+1 (415) 555-0199",
     )
     ch = PhotonChannel(s, http=Http())
     await ch.send("approve?")

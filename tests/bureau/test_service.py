@@ -22,7 +22,7 @@ def photon_event(text, sender=PHONE):
         "data": {
             "object": {
                 "sentBy": {"address": sender},
-                "space": {"id": "sp1"},
+                "space": {"id": "sp1", "kind": "direct"},
                 "receivedBy": {"id": "me"},
                 "content": {"text": text},
             }
@@ -193,29 +193,29 @@ def test_done_run_status_and_crashing_runner_does_not_stop_queue():
     asyncio.run(go())
 
 
-def test_replies_limited_to_three_and_ordered():
+def test_phone_only_sends_the_result_and_keeps_run_details_internal():
     async def go():
         ph = FakePhoton()
-        s = make(ok_runner(), photon=ph)
+        s = make(ok_runner(), photon=ph, public_url="https://bureau.example.org/")
         await s.start()
         ph.handle_event(photon_event("cancel streaming"))
         await asyncio.sleep(0.4)
         await s.stop()
-        assert len(ph.sent) == 3
-        assert ph.sent[0].startswith("On it") and "Simulated accounts" in ph.sent[0]
-        assert "localhost" not in ph.sent[0]
-        assert ph.sent[1] == "Working on it: bureau-small-1-20261213-115912"
-        assert ph.sent[2].startswith("Run stopped: deadline")
+        assert ph.sent == ["I ran out of time before I could confirm the result."]
         req = s.store.get(1)
-        assert req["replies"] == 3
-        # a fourth send is refused by the store
-        assert await s._reply(req, "extra", "spam") is False
-        assert len(ph.sent) == 3
+        assert req["run_id"] == "bureau-small-1-20261213-115912"
+        assert req["replies"] == 1 and s.store.replies()[0]["kind"] == "finish"
+        assert not await s._reply(req, "finish", "duplicate")
+        # Keep the independent store limit as a backstop for any future reply kinds.
+        for _ in range(svc.MAX_REPLIES - 1):
+            assert s.store.bump_replies(1) > 0
+        assert not await s._reply(req, "extra", "spam")
+        assert len(ph.sent) == 1
 
     asyncio.run(go())
 
 
-def test_second_request_says_queued_number():
+def test_second_request_waits_without_queue_texts():
     async def go():
         ph = FakePhoton()
         gate = asyncio.Event()
@@ -225,7 +225,7 @@ def test_second_request_says_queued_number():
         await asyncio.sleep(0.1)
         ph.handle_event(photon_event("second"))
         await asyncio.sleep(0.1)
-        assert any(t.startswith("Got it — queued #2") for t in ph.sent)
+        assert not ph.sent and s.store.get(2)["status"] == "queued"
         gate.set()
         await asyncio.sleep(0.2)
         await s.stop()

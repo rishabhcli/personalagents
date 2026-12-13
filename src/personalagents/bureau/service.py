@@ -1,18 +1,20 @@
 """Bureau Live: an always-on service that queues requests (iMessage, email, dashboard) and runs them one at a time.
 
 Each request becomes a `bureau run` subprocess (never in-process: a crashed run cannot take the service down).
-The service keeps a feed in `runs/service.db`, streams it to `ui/live.html` over SSE, and texts the requester at
-most three times per request: received, started, finished. Senders are masked everywhere (feed, logs, DB).
+The service streams progress to the dashboard over SSE. iMessage gets approvals and results.
+Email also gets queue and start notices. Senders are masked in the feed, logs and queue.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import sys
 import threading
@@ -26,6 +28,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import imessage
 from .photon_relay import PhotonRelay
 
 log = logging.getLogger("bureau.service")
@@ -35,11 +38,6 @@ MAX_REPLIES = 3
 EMAIL_POLL_S = 5.0
 RUN_ID_RE = re.compile(r"\bbureau-(?:small|stage|full)-\d+-\d{8}-\d{6}(?:-(?:tree|adaptive)-[a-f0-9]{6})?\b(?!-)")
 APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*\d+\W*", re.I | re.A)
-GREETING = re.compile(
-    r"(?:(?:hi|hey|hello)(?: bureau)?[, ]*)?(?:(?:are )?you (?:ready|there|online|listening)|"
-    r"ready|help|what can you do|how does this work|ping|test)?[.!?]*",
-    re.I,
-)
 STATUSES = ("queued", "running", "done", "failed")
 
 SCHEMA = """
@@ -138,6 +136,13 @@ def build_outcome(parsed: dict[str, Any], returncode: int | None, extra: dict[st
 
 
 def outcome_line(o: dict[str, Any]) -> str:
+    if o.get("payment") and o.get("status") == "done":
+        from .email_channel import payment_receipt
+
+        line = "Simulation complete. " + payment_receipt(o["payment"])
+        if o.get("receipt_status"):
+            line += f" Email {o['receipt_status']}."
+        return line
     if o.get("status") == "declined":
         return "Declined. Nothing was submitted."
     if o.get("status") == "approval expired":
@@ -315,7 +320,12 @@ async def subprocess_runner(
             pass_fds = (child.fileno(),)
             env["BUREAU_PHOTON_FD"] = str(child.fileno())
         proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env, pass_fds=pass_fds
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+            pass_fds=pass_fds,
+            start_new_session=True,
         )
         if child:
             child.close()
@@ -323,14 +333,16 @@ async def subprocess_runner(
             return await _read_run(proc, runs_dir, req["id"], on_run_id)
         finally:
             if proc.returncode is None:
+                # asyncio.run unwinds on SIGINT, giving the runner time to release its detached VMs.
+                # SIGTERM can exit the interpreter before the sandbox's finally block runs.
                 with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
+                    proc.send_signal(signal.SIGINT)
                 try:
-                    await asyncio.wait_for(proc.wait(), 5)
+                    await asyncio.wait_for(proc.communicate(), 15)
                 except TimeoutError:
                     with contextlib.suppress(ProcessLookupError):
                         proc.kill()
-                    await proc.wait()
+                    await proc.communicate()
 
 
 async def _read_run(proc, runs_dir: Path, request_id: int, on_run_id: Callable[[str], None]) -> RunResult:
@@ -403,6 +415,7 @@ class Service:
         self._wake = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
         self._email_since = now()
+        self._ownership = None
         self.stopping = False
         self.loop_retry_s = 1.0
         self._reply_tasks: set[asyncio.Task] = set()
@@ -439,6 +452,11 @@ class Service:
                 "email": self.email_client is not None,
                 "traceroot": bool(getattr(self.settings, "traceroot_api_key", None)),
                 "notte": bool(getattr(self.settings, "notte_api_key", None)),
+                "executor_mode": (
+                    "browser"
+                    if "--tunnel" in self.cfg.extra_run_args
+                    else getattr(self.settings, "executor_mode", "http")
+                ),
                 "sandbox": self.cfg.sandbox,
                 "approval": self.cfg.approval,
             },
@@ -492,48 +510,58 @@ class Service:
             self._subs.discard(q)
 
     # -- intake
+    async def _phone_notice(self, text: str) -> None:
+        # Photon already retries transient sends with a stable key. Replaying this control
+        # message would mint a new key and block newer decisions behind a failed notice.
+        try:
+            await self.photon.send(text)
+        except Exception as exc:
+            log.warning("iMessage notice unavailable: %s", type(exc).__name__)
+
+    async def _phone_hint(self) -> None:
+        await self._phone_notice("Reply YES or NO with the latest four-digit code.")
+
+    async def _phone_command(self, text: str) -> bool:
+        """Conversation controls never start a model run or enter the public request feed."""
+        command = " ".join(text.casefold().split()).rstrip(".?!").replace("’", "'")
+        reply = imessage.greeting(command, bool(self.cfg.bill_id))
+        if reply:
+            await self._phone_notice(reply)
+            return True
+        if command in {"status", "update", "any updates", "how is it going", "how's it going", "what's the status"}:
+            if self.active:
+                reply = "I’m waiting for your approval." if self.relay and self.relay.pending else "I’m still on it."
+            elif self.last:
+                reply = imessage.outcome(self.last["outcome"])
+            else:
+                reply = "Nothing in progress."
+        elif command == "why":
+            reply = imessage.why((self.last or {}).get("outcome", {}).get("payment"))
+        elif command in {"thanks", "thank you"}:
+            return True
+        elif re.fullmatch(r"(?:yes|no|approve|decline|okay|ok)(?: please)?|[0-9]{4}", command) or (
+            re.match(r"^(?:yes|no|approve|decline)\b[\s,.:!-]*[0-9]", command)
+        ):
+            if self.relay and self.relay.pending:
+                await self._phone_hint()
+            return True
+        else:
+            return False
+        await self._phone_notice(reply)
+        return True
+
     async def submit(
         self, channel: str, raw_sender: str | None, text: str, external_id: str | None = None
     ) -> dict[str, Any] | None:
         text = (text or "").strip()
         if not text or (channel != "ui" and is_approval_shaped(text)):
             return None
-        command = " ".join(text.casefold().split()).rstrip(".?!")
-        status = command in {"status", "update", "any updates", "how is it going", "what’s the status"}
-        if channel == "imessage" and self.photon and (status or GREETING.fullmatch(command)):
-            if not status and self.cfg.bill_id:
-                reply = "Bureau is ready. Forward the statement to the test inbox, then text “Pay my forwarded bill”."
-            elif not status:
-                reply = (
-                    "Bureau is ready. Try “Pay my power bill” or “Pay my water bill”. "
-                    "I’ll ask before making changes to simulated accounts. Text STATUS for an update."
-                )
-            elif self.active:
-                reply = "Waiting for your coded YES or NO." if self.relay and self.relay.pending else "Working on it."
-                reply += f" {self.store.count('queued')} queued."
-            elif self.last:
-                reply = outcome_line(self.last["outcome"])
-            else:
-                reply = "Bureau is listening. No active request."
-            await self.photon.send(reply)
-            return None
-        if channel == "imessage" and re.fullmatch(
-            r"(?:(?:yes|no|approve|decline|okay|ok)(?: please)?|[0-9]{4}|thanks|thank you)[.!?]*", text, re.I
-        ):
-            if self.relay and self.relay.pending:
-                await self.photon.send("Please reply YES or NO followed by the four-digit code in the request.")
+        if channel == "imessage" and self.photon and await self._phone_command(text):
             return None
         if self.cfg.bill_id:
             from . import email_channel as ec
 
             if channel != "imessage" or not self.email_client or not self.approver_email:
-                return None
-            if text.upper() == "WHY":
-                if self.last and (payment := self.last["outcome"].get("payment")):
-                    await self.photon.send(
-                        f"{_usd(payment['due_cents'])} due less {_usd(payment['pending_cents'])} already "
-                        f"in transit. {ec.payment_receipt(payment)}"
-                    )
                 return None
             if not re.fullmatch(r"pay my forwarded bill[.!]?", text, re.I):
                 return None
@@ -545,21 +573,20 @@ class Service:
                 max(self._email_since, self.now() - 600),
             )
             if not statement:
-                await self.photon.send("I need one fresh, verified statement for this bill. No payment started.")
+                await self._phone_notice("Please forward the latest statement so I can verify the bill.")
                 return None
             external_id, total = statement
             # Save a bounded request only. The external email ID stays out of the public dashboard.
             text = f"Pay {self.cfg.bill_id} by bank, no extras. Forwarded statement total {total} cents."
-        idle = self.active is None and self.store.count("queued") == 0
+        idle = channel == "email" and self.active is None and self.store.count("queued") == 0
         req = self.store.add(channel, mask_sender(channel, raw_sender), text, self.now(), external_id)
         if req is None:
             return None
         log.info("request #%s queued via %s from %s", req["id"], channel, req["sender"])
         self._emit_request(req)
-        n = req["id"]
-        follow = f" Follow along: {self.dashboard_url}" if self.cfg.public_url or channel != "imessage" else ""
-        ack = "On it" if idle else f"Got it — queued #{n}"
-        await self._reply(req, "queued", f"{ack}. Simulated accounts only.{follow}")
+        if channel == "email":
+            ack = "On it" if idle else f"Got it — queued #{req['id']}"
+            await self._reply(req, "queued", f"{ack}. Simulated accounts only. Follow along: {self.dashboard_url}")
         self._wake.set()
         return req
 
@@ -573,7 +600,9 @@ class Service:
                     message = await self.photon.next_message()
                 if is_approval_shaped(message.text):
                     if self.relay:
-                        self.relay.reply(message.text, message.created_at)
+                        accepted = await self.relay.reply(message.text, message.created_at)
+                        if not accepted and self.relay.pending:
+                            await self._phone_hint()
                 elif message.text:
                     await self.submit("imessage", phone, message.text, external_id=message.message_id)
                 self.photon.acknowledge(message.seq)
@@ -689,6 +718,8 @@ class Service:
             announced.append(run_id)
             self.active["run_id"] = run_id
             self._emit_request(self.store.update(rid, run_id=run_id))
+            if req["channel"] != "email":
+                return
             t = loop.create_task(self._reply(req, "start", f"Working on it: {run_id}"))
             self._reply_tasks.add(t)  # keep a reference so it is not garbage collected mid-send
             t.add_done_callback(self._reply_tasks.discard)
@@ -733,9 +764,7 @@ class Service:
         self._emit_request(updated)
         if self._reply_tasks:  # the start reply must be out before the finish reply
             await asyncio.gather(*list(self._reply_tasks), return_exceptions=True)
-        message = outcome_line(outcome)
-        if outcome.get("payment"):
-            message += f". Confirmation {outcome['payment']['confirmation']}. Email {outcome['receipt_status']}."
+        message = imessage.outcome(outcome) if req["channel"] == "imessage" else outcome_line(outcome)
         await self._reply(req, "finish", message)
 
     async def _receipt_figures(self, parsed: dict[str, Any]) -> dict[str, Any]:
@@ -752,7 +781,12 @@ class Service:
             log.warning("receipt figures unavailable: %s", type(e).__name__)
             return {}
         extra = {k: data.get(k) for k in ("spent_cents", "cap_cents", "savings_cents")}
+        extra["results"] = [
+            {key: row.get(key) for key in ("action", "label", "amount_cents", "monthly_cents")} for row in landed[:3]
+        ]
         extra["confirmations"] = [r["confirmation"] for r in landed if r.get("confirmation")][:8]
+        if not self.cfg.bill_id and len(landed) == 1 and landed[0].get("payment"):
+            extra["payment"] = landed[0]["payment"]
         return extra
 
     async def _worker(self) -> None:
@@ -767,6 +801,15 @@ class Service:
 
     # -- lifecycle
     async def start(self) -> None:
+        if self.cfg.db_path != ":memory:":
+            # A second server must not mark a live request as interrupted or race its worker.
+            lock = Path(f"{self.cfg.db_path}.lock").open("a")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.close()
+                raise RuntimeError("Bureau Live is already running with this queue") from None
+            self._ownership = lock
         stale = self.store.fail_stale_running()
         if stale:
             log.warning("%d request(s) were running when the service last stopped: marked failed", stale)
@@ -788,9 +831,15 @@ class Service:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         self._tasks.clear()
+        for t in self._reply_tasks:
+            t.cancel()
+        await asyncio.gather(*self._reply_tasks, return_exceptions=True)
         if self.photon is not None:
             with contextlib.suppress(Exception):
                 await self.photon.stop()
+        if self._ownership:
+            self._ownership.close()
+            self._ownership = None
 
 
 # --------------------------------------------------------------------------- web app

@@ -95,7 +95,7 @@ async def test_message_through_subprocess_to_verified_result(tmp_path, decision)
         phone.handle_event(event("Cancel Streamly", "goal"), 12)
         await until(lambda: service.relay.pending or service.last, 25)
         assert service.relay.pending, service.last
-        assert "Reply NO" in phone.sent[-1] and "cancel" in phone.sent[-1]
+        assert len(phone.sent) == 1 and "or NO" in phone.sent[0] and "cancel Streamly" in phone.sent[0]
         code = re.search(r"Reply YES (\d{4})", phone.sent[-1])[1]
         root = tmp_path / "runs" / service.active["run_id"]
         old = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
@@ -110,15 +110,18 @@ async def test_message_through_subprocess_to_verified_result(tmp_path, decision)
             assert not c.execute("SELECT 1 FROM world_writes").fetchone()
         phone.handle_event(event(f"{decision} {code}", "decision"), 18)
         phone.handle_event(event("YES " + code, "second"), 19)
-        await until(lambda: service.last and service.store.replies()[-1]["kind"] == "finish", 25)
+        await until(
+            lambda: service.last and service.store.replies() and service.store.replies()[-1]["kind"] == "finish", 25
+        )
         out = service.last["outcome"]
         assert len(service.store.list()) == 1 and phone.cursor == 19
         assert out["status"] == ("done" if decision == "YES" else "declined")
         assert out["landed"] == int(decision == "YES")
         if decision == "YES":
             assert out["confirmations"][0] in phone.sent[-1]
+            assert "Canceled Streamly. You’ll save $15.99/month." in phone.sent[-1]
         else:
-            assert "Nothing was submitted" in phone.sent[-1]
+            assert phone.sent[-1] == "I didn’t submit anything."
         key = json.loads((root / "answer_key.json").read_text())
         result = grade(root / "world.db", root / "bureau.db", key)
         assert result["mutations"] == int(decision == "YES")
@@ -206,3 +209,124 @@ async def test_socket_acknowledgement_cursor_and_replay():
     second = Socket()
     await phone._session(second)
     assert second.start_seq == 51 and saved == [50, 51] and phone._objectives.empty()
+
+
+@pytest.mark.anyio
+async def test_phone_controls_and_malformed_replies_never_queue():
+    phone = Phone()
+    service = Service(ServiceConfig(db_path=":memory:"), settings=SETTINGS, photon=phone)
+    await service.start()
+    try:
+        for seq, body in enumerate(("Are you ready", "Hey Bureau, are you there?", "STATUS", "Yes 1234 please"), 1):
+            phone.handle_event(event(body, f"msg{seq}"), seq)
+        await until(lambda: phone.cursor == 4)
+        assert len(phone.sent) == 3
+        assert phone.sent == ["I’m ready.", "I’m here.", "Nothing in progress."]
+        assert service.store.list() == []
+    finally:
+        await service.stop()
+
+
+@pytest.mark.anyio
+async def test_failed_hint_does_not_block_next_approval():
+    from unittest.mock import AsyncMock
+
+    phone = Phone()
+    phone.send = AsyncMock(side_effect=httpx.ReadTimeout("notice send failed"))
+    service = Service(ServiceConfig(db_path=":memory:", approval="photon,ui"), settings=SETTINGS, photon=phone)
+    service.relay = AsyncMock(pending=True)
+    service.relay.reply.return_value = True
+    await service.start()
+    try:
+        phone.handle_event(event("YES", "missing-code"), 1)
+        phone.handle_event(event("YES 1234", "coded"), 2)
+        await until(lambda: phone.cursor == 2)
+        phone.send.assert_awaited_once()
+        service.relay.reply.assert_awaited_once()
+        assert service.relay.reply.await_args.args[0] == "YES 1234"
+        assert service.store.list() == []
+    finally:
+        await service.stop()
+        service.store.close()
+
+
+@pytest.mark.anyio
+async def test_only_one_service_can_claim_a_queue(tmp_path):
+    cfg = ServiceConfig(db_path=str(tmp_path / "live.db"))
+    first = Service(cfg)
+    second = Service(cfg)
+    await first.start()
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            await second.start()
+    finally:
+        await first.stop()
+    await second.start()
+    await second.stop()
+
+
+@pytest.mark.anyio
+async def test_immediate_reply_waits_for_send_confirmation():
+    from personalagents.bureau.photon_relay import PhotonRelay, RelayedPhotonChannel
+
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow(Phone):
+        async def send(self, text):
+            sending.set()
+            await release.wait()
+
+    relay = PhotonRelay(Slow())
+    async with relay.link() as sock:
+        channel = RelayedPhotonChannel(sock.detach())
+        await channel.start()
+        try:
+            prompt = asyncio.create_task(channel.send("Reply YES 0421 to approve all."))
+            await asyncio.wait_for(sending.wait(), 1)
+            answer = asyncio.create_task(relay.reply("YES 0421", datetime.now(UTC).timestamp()))
+            await asyncio.sleep(0)
+            assert not answer.done()
+            release.set()
+            await asyncio.wait_for(prompt, 1)
+            assert await answer
+            assert await asyncio.wait_for(anext(channel.replies()), 1) == ("photon", "YES 0421")
+        finally:
+            await channel.stop()
+
+
+def test_payment_and_followup_use_the_bill_instead_of_run_metadata():
+    from personalagents.bureau import imessage
+    from personalagents.bureau.approval import format_batch
+
+    proof = {
+        "type": "payment_posted",
+        "display_name": "Bay Power & Gas",
+        "due_cents": 20000,
+        "amount_cents": 12000,
+        "pending": {"private_id": 8000},
+        "method": "bank",
+    }
+    proposal = {
+        "action": "pay",
+        "predicate": json.dumps(proof),
+        "payload_json": json.dumps({"label": "baypower bill_baypower_dec", "amount_cents": 12000}),
+    }
+    text = format_batch({"code": "0314"}, [proposal], phone=True)
+    assert text == (
+        "Should I pay $120.00 to Bay Power & Gas from your test bank account?\n"
+        "$80.00 of $200.00 is already pending. No fees or add-ons.\n"
+        "Reply YES 0314 or NO 0314."
+    )
+    payment = {"paid_cents": 12000, "due_cents": 20000, "pending_cents": 8000, "confirmation": "ABC123"}
+    outcome = {
+        "status": "done",
+        "payment": payment,
+        "cap_cents": 30000,
+        "landed": 1,
+        "results": [{"action": "pay", "amount_cents": 12000, "label": proof["display_name"]}],
+    }
+    assert imessage.outcome(outcome) == "Paid $120 to Bay Power & Gas.\n$80 is still pending.\nConfirmation ABC123"
+    assert imessage.why(payment) == "The bill was $200. $80 was already pending, leaving $120."
+    assert imessage.outcome({"status": "stopped: no work delegated", "landed": 0}) == "What would you like me to do?"
+    assert imessage.greeting("hey astra, pay my power bill") is None

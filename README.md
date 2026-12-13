@@ -25,7 +25,7 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
  └───────▲──────────────▲───────────────────▲───────────────────────────────────────────────────────┘
          │ token a1     │ token a2          │ token aN         VM allowlist = gateway only
    [microVM a1: loop] [microVM a2: loop] … [microVM aN: loop]   one per agent, branched < 1 s (smol)
-                                  Notte cloud browsers ──► cloudflared tunnel ──► /world
+                             Notte cloud browsers ──► CDP or cloudflared ──► payment portal
 ```
 
 - Each VM runs a stdlib-only agent loop (`vm_agent.py`). Its model calls, org actions and world fetches all go to the gateway with a per-agent token.
@@ -37,17 +37,36 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
 | Host | What Bureau uses it for |
 |---|---|
 | **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
-| **Notte** | Executor and verifier browsers drive the real forms, with the live viewer on Mission Control and merchant resolution for disputes. Browsers reach the world through a cloudflared tunnel under a path capability. |
+| **Notte** | Separate browsers submit and verify simulated payments. In `browser-payments` mode, each session reaches only its assigned form over the existing browser connection. The optional `--tunnel` mode uses cloudflared. |
 | **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** (`bureau improve --loop run` after `traceroot login`) audits Bureau's own traces daily and records findings as Signals. |
-| **Photon** | Batched iMessage approval over the shared line: Bureau sends the batch summary and a code bound to the batch hash; the queue suspends until `YES <code>`. |
+| **Photon** | Bureau receives direct requests on the shared iMessage line, sends the proposed changes, and waits for `YES <code>` or `NO <code>`. It replies with the verified result or explains why the run stopped. |
 | **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
 | **AWS Bedrock** | Helper agents (cheap, many). |
 
+## Start from iMessage
+
+Use the test phone and the shared iMessage line configured in the ignored `.env`. Set `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `APPROVER_PHONE` and `PHOTON_SHARED_LINE`. Use full phone numbers with country codes. The command below also uses local smol machines, OpenAI, Bedrock, Notte and traceroot.
+
+```sh
+BUREAU_EXECUTOR_MODE=browser-payments uv run python -m personalagents.bureau.cli serve \
+  --sandbox smol --swarm-policy tree --no-email --approval photon,ui --db runs/imessage-service.db
+```
+
+1. Open [Bureau Live](http://127.0.0.1:8800/) on the Mac. Check [service status](http://127.0.0.1:8800/api/status) for `channels.imessage` set to `true`. The listener reports connected only after Photon acknowledges its subscription.
+2. Text **Are you ready?** from the approved phone to the shared line. A direct reply checks the connection without launching workers. Then text **Pay my power bill**. Each request uses a fresh simulated world.
+3. Review the proposed bank payment. In the default scenario, $200 is due and $80 is already in transit, leaving $120. Reply **YES** or **NO** followed by the four digits in the prompt. A bare YES cannot approve anything. The local [Mission Control](http://127.0.0.1:8790/) is available during the run.
+4. After approval, one Notte browser submits the form and a separate browser checks the posted payment. Check the confirmation in the reply or dashboard. Text **STATUS** for an update or **WHY** for the breakdown of the last verified single payment.
+
+With `browser-payments`, the gateway serves the assigned payment page over the existing browser connection. No public tunnel is needed. Other chores use the gateway's HTTP executor. Use `--tunnel` for the separate public browser proxy mode. Keep the dashboard private.
+
+The service owns one Photon subscription. It forwards a fresh coded answer to the active child over a private socket. Restart with the same queue database to resume from the saved Photon cursor. A repeated message ID cannot start another job. An interrupted running request is marked failed and needs review before retrying.
+
 ## Rehearse one verified payment
 
 ```sh
-uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --seed 7 --approval ui --no-receipt --deadline 150
+BUREAU_EXECUTOR_MODE=browser-payments uv run python -m personalagents.bureau.cli run \
+  --bill bill_baypower_dec --seed 7 --swarm-policy flat --approval ui --no-receipt --deadline 150
 ```
 
 Open Mission Control at `http://127.0.0.1:8790/` while it runs. Two independent smol readers check the statement and bank activity. The lead reconciles those observations with the inbox. The gateway only accepts an exact proposal for this bill. Approve or decline in Mission Control. An approved payment requires a Notte submission and a fresh browser reread. The single-use payment capability never grants access to operator endpoints.

@@ -10,6 +10,7 @@ dependencies = [
     "bayline",
     "fastapi>=0.168.0",
     "httpx>=0.29.0",
+    "mcp>=2.3.0,<3",
     "notte-sdk>=1.10.35",
     "openai>=3.68",
     "photonhq-api>=0.12.0",
