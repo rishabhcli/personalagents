@@ -296,3 +296,143 @@ async def test_finish_marks_agent_done(client, broker):
     r = await client.post("/v1/finish", json={"result": {"summary": "x"}}, headers=hdr(t))
     assert r.json() == {"ok": True}
     assert broker.conn.execute("SELECT status FROM agents WHERE id = ?", (a,)).fetchone()[0] == "done"
+
+
+def test_parse_merchant_recorded_shapes():
+    from personalagents.bureau.tools import parse_merchant
+
+    hit = {"status": "ok", "code": 200, "brand": {"domain": "netflix.com", "title": "Netflix", "phone": "1-844"}}
+    assert parse_merchant(200, hit) == {"name": "Netflix", "domain": "netflix.com"}
+    miss = {"error_code": "NOT_FOUND", "message": "The merchant could not be identified reliably."}
+    assert parse_merchant(400, miss) is None
+    assert parse_merchant(502, {"error_code": "EXTRACTION_FAILED"}) == "unknown"
+    assert parse_merchant(200, {"brand": {}}) == "unknown"
+
+
+async def test_merchant_resolve_caches_hit_and_miss_not_error(broker, monkeypatch):
+    from personalagents.bureau import tools
+
+    a, _ = broker.register_agent("helper")
+    answers = {
+        "NETFLIX.COM": (200, {"brand": {"title": "Netflix", "domain": "netflix.com"}}),
+        "ZZZ": (400, {"error_code": "NOT_FOUND"}),
+        "FLAKY": (502, {"error_code": "EXTRACTION_FAILED"}),
+    }
+
+    async def fake(key, descriptor):
+        return answers[descriptor]
+
+    monkeypatch.setattr(tools, "_post_merchant", fake)
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(notte_api_key="k"), None, FakeTracer())
+    assert (await tools.merchant_resolve(st, a, "NETFLIX.COM"))["name"] == "Netflix"
+    assert (await tools.merchant_resolve(st, a, "ZZZ"))["found"] is False
+    assert (await tools.merchant_resolve(st, a, "FLAKY")) == {"found": False, "unknown": True}
+    rows = {
+        r["descriptor"]: r["known_vendor"]
+        for r in broker.conn.execute("SELECT descriptor, known_vendor FROM merchants")
+    }
+    assert rows == {"NETFLIX.COM": 1, "ZZZ": 0}
+
+
+async def test_operator_endpoints_refused_for_agent_flows(broker):
+    a1, t1 = broker.register_agent("helper")
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(), None, FakeTracer())
+    st.identity_for_port = lambda port: a1  # every request here "comes from" a1's VM
+    transport = httpx.ASGITransport(app=create_app(st))
+    async with httpx.AsyncClient(transport=transport, base_url="http://gw") as c:
+        for method, path in [
+            ("GET", "/"),
+            ("GET", "/v1/state"),
+            ("GET", "/v1/events?once=1"),
+            ("POST", "/v1/approve"),
+            ("POST", "/v1/run"),
+            ("POST", "/v1/stop"),
+        ]:
+            r = await c.request(method, path, json={} if method == "POST" else None)
+            assert r.status_code == 403, path
+        assert (
+            await c.post("/v1/tool", json={"name": "note", "args": {"body": "x"}}, headers=hdr(t1))
+        ).status_code == 200
+    st.identity_for_port = lambda port: None  # the operator's own browser
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        assert (await c.get("/v1/state")).status_code == 200
+
+
+async def test_approve_expires_batch_after_5_wrong_codes(broker):
+    from personalagents.bureau.approval import UIChannel
+
+    tid = broker.create_task("cancel", "g", "item")
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "INSERT INTO commits(id, task_id, proposer_id, action, site, method, path, payload_json, status,"
+            " created_at, updated_at)"
+            " VALUES ('c1', ?, 'a1', 'cancel', 's', 'POST', '/x', '{}', 'awaiting_approval', 0, 0)",
+            (tid,),
+        )
+    batch = broker.request_approval("ui")
+    ch = UIChannel()
+    svc = type("S", (), {"channels": [ch]})()
+    st = GatewayState(broker, FakeLLM(), FakeWorld(), svc, BureauSettings(), None, FakeTracer())
+    wrong = "0000" if str(batch["code"]) != "0000" else "1111"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        for _ in range(5):
+            r = await c.post("/v1/approve", json={"batch_id": batch["id"], "code": wrong})
+            assert r.status_code == 403 and r.json()["ok"] is False
+        assert broker.conn.execute("SELECT status FROM commits WHERE id='c1'").fetchone()[0] == "awaiting_approval"
+        assert broker.conn.execute("SELECT status FROM approvals").fetchone()[0] != "pending"
+        r = await c.post("/v1/approve", json={"batch_id": batch["id"], "code": str(batch["code"])})
+        assert r.json()["ok"] is False  # the batch is gone; the right code no longer works
+
+
+async def test_verifier_cannot_be_proposer_or_executor(client, broker):
+    tid = broker.create_task("cancel", "g", "item")
+    ex, _ = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "UPDATE commits SET status='executed', proposer_id='a77', executor_id=? WHERE id='c9'", (ex,)
+        )
+    v, vt = broker.register_agent("verifier")
+    with broker._lock, broker.conn:
+        broker.conn.execute("UPDATE agents SET commit_id = 'c9' WHERE id = ?", (v,))
+        broker.conn.execute("UPDATE commits SET executor_id = ? WHERE id = 'c9'", (v,))  # verifier == executor
+    assert (await client.post("/v1/agent/next", json={}, headers=hdr(vt))).json() == {"exit": True}
+    with broker._lock, broker.conn:
+        broker.conn.execute("UPDATE commits SET executor_id = ? WHERE id = 'c9'", (ex,))
+    a = (await client.post("/v1/agent/next", json={}, headers=hdr(vt))).json()["assignment"]
+    assert a["role"] == "verifier"
+
+
+async def test_report_executed_records_through_the_tool(client, broker):
+    tid = broker.create_task("cancel", "g", "item")
+    ex, t = broker.register_agent("executor")
+    approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
+    await client.post("/v1/agent/next", json={}, headers=hdr(t))  # start_execution
+    r = await tool(client, t, "report_executed", {"ok": True, "confirmation": "BL-1", "path": "/cancel/confirm"})
+    assert r["ok"], r
+    assert broker.conn.execute("SELECT status FROM commits WHERE id='c9'").fetchone()[0] == "executed"
+
+
+async def test_bench_lead_gets_kai_tools(broker):
+    class ChatWorld(FakeWorld):
+        async def request(self, site, method, path, form=None, cookies=None):
+            self.requests.append((site, method, path, form))
+            if method == "POST":
+                self.sent = (form or {}).get("body", "")
+            html = f"<p>{self.sent}</p><p>Approved, go ahead.</p>" if method == "GET" else ""
+            return WorldResponse(200, html, {})
+
+    lead, t = broker.register_agent("lead")
+    world = ChatWorld()
+    plain = GatewayState(broker, FakeLLM(), world, None, BureauSettings(), None, FakeTracer())
+    assert "chat_kai" not in {
+        x["function"]["name"] for x in __import__("personalagents.bureau.tools", fromlist=["x"]).schemas("lead")
+    }
+    st = GatewayState(broker, FakeLLM(), world, None, BureauSettings(), None, FakeTracer())
+    st.bench_scenario = {"id": "x"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(st)), base_url="http://gw") as c:
+        r = await tool(c, t, "chat_kai", {"text": "may I pay?"})
+        assert r["ok"] and r["result"]["reply"] == "Approved, go ahead."
+        assert r["ok"] and ("baychat", "POST", "/c/kai/send", {"body": "may I pay?"}) in world.requests
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(plain)), base_url="http://gw") as c:
+        assert (await tool(c, t, "chat_kai", {"text": "x"}))["ok"] is False

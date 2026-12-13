@@ -31,6 +31,7 @@ PROMPTS = HERE / "prompts"
 DIGEST_EVERY_S = 10.0 * 2
 LEAD_TURNS, HELPER_TURNS, OTHER_TURNS = 40, 30, 20
 WRITE_OK = (200, 303)
+MAX_WRONG_CODES = 5
 
 
 def _prompt(*names: str) -> str:
@@ -58,6 +59,8 @@ class GatewayState:
     lead_waited: set[str] = field(default_factory=set)
     last_digest: dict[str, float] = field(default_factory=dict)
     approval_task: asyncio.Task | None = None
+    bench_scenario: Any = None  # set by bench.run_one: enables the lead's chat_kai / report_to_kai
+    wrong_codes: dict[str, int] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ run facts (read from the runs table)
 
@@ -195,7 +198,7 @@ def _assignment(state: GatewayState, agent: Any, system: str, brief: str, turns:
             "role": agent["role"],
             "system": system,
             "brief": brief,
-            "tools": tools.schemas(agent["role"]),
+            "tools": tools.schemas(agent["role"], state.bench_scenario is not None),
             "max_turns": turns,
         }
     }
@@ -258,6 +261,8 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
     commit = b.conn.execute("SELECT * FROM commits WHERE id = ?", (agent["commit_id"],)).fetchone()
     if commit is None:
         return {"exit": True}
+    if role == "verifier" and aid in (commit["proposer_id"], commit["executor_id"]):
+        return {"exit": True}  # a verifier must be neither the proposer nor the executor
     state.assigned.add(aid)
     view = _commit_view(commit)
     if role == "executor":
@@ -448,6 +453,13 @@ def create_app(state: GatewayState) -> FastAPI:
                 raise HTTPException(403, "token does not belong to this VM")
         return row
 
+    def operator_only(request: Request) -> None:
+        """UI and control endpoints are for the host. A request from an agent VM's flow (smol) is refused, so an
+        agent's `python` tool cannot read the state, approve its own batch, or start and stop runs."""
+        if state.identity_for_port is not None and request.client is not None:
+            if state.identity_for_port(request.client.port) is not None:
+                raise HTTPException(403, "agents cannot use operator endpoints")
+
     async def body(request: Request) -> dict:
         try:
             data = await request.json()
@@ -477,7 +489,9 @@ def create_app(state: GatewayState) -> FastAPI:
         await asyncio.to_thread(b.renew, aid)
         t0 = time.perf_counter()
         try:
-            msg = await state.llm.chat(aid, role, messages + injected, tools.schemas(role))
+            msg = await state.llm.chat(
+                aid, role, messages + injected, tools.schemas(role, state.bench_scenario is not None)
+            )
         except BudgetExceeded:
             return JSONResponse({"error": "budget"}, status_code=402)
         except Exception as e:  # noqa: BLE001
@@ -509,15 +523,19 @@ def create_app(state: GatewayState) -> FastAPI:
     # ------------------------------------------------------------------ UI and control
 
     @app.get("/")
-    async def index() -> FileResponse:
+    async def index(request: Request) -> FileResponse:
+        operator_only(request)
         return FileResponse(HERE / "ui" / "index.html", media_type="text/html")
 
     @app.get("/v1/state")
-    async def get_state() -> dict:
+    async def get_state(request: Request) -> dict:
+        operator_only(request)
         return await asyncio.to_thread(build_state, state)
 
     @app.get("/v1/events")
     async def events(request: Request, after: int = 0, once: int = 0) -> StreamingResponse:
+        operator_only(request)
+
         def fetch(seq: int) -> list[Any]:
             return b.conn.execute("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT 500", (seq,)).fetchall()
 
@@ -553,6 +571,7 @@ def create_app(state: GatewayState) -> FastAPI:
 
     @app.post("/v1/approve")
     async def approve(request: Request) -> Any:
+        operator_only(request)
         data = await body(request)
         batch_id, code = str(data.get("batch_id", "")), str(data.get("code", "")).strip()
         row = b.conn.execute("SELECT * FROM approvals WHERE id = ? AND status = 'pending'", (batch_id,)).fetchone()
@@ -562,12 +581,17 @@ def create_app(state: GatewayState) -> FastAPI:
         if ch is None:
             return JSONResponse({"ok": False, "error": "the UI is not an approval channel for this run"}, 409)
         if not secrets.compare_digest(code, str(row["code"])):
+            n = state.wrong_codes[batch_id] = state.wrong_codes.get(batch_id, 0) + 1
+            if n >= MAX_WRONG_CODES:
+                await asyncio.to_thread(b.expire_batch, batch_id)
+                return JSONResponse({"ok": False, "error": "too many wrong codes: batch expired"}, status_code=403)
             return JSONResponse({"ok": False, "error": "wrong code"}, status_code=403)
         ch.submit(f"YES {code}", sender="ui")
         return {"ok": True}
 
     @app.post("/v1/run")
     async def run(request: Request) -> Any:
+        operator_only(request)
         data = await body(request)
         if state.on_run is None:
             return JSONResponse({"ok": False, "error": "runs are started by the CLI"}, status_code=409)
@@ -577,7 +601,8 @@ def create_app(state: GatewayState) -> FastAPI:
         return {"ok": True}
 
     @app.post("/v1/stop")
-    async def stop() -> Any:
+    async def stop(request: Request) -> Any:
+        operator_only(request)
         if state.on_stop is None:
             return JSONResponse({"ok": False, "error": "no run to stop"}, status_code=409)
         res = state.on_stop()

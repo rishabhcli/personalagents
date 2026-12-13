@@ -8,8 +8,10 @@ taken from its bearer token. Failures are returned as `{"ok": False, "error": ..
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
+from functools import partial
 from typing import Any
 
 import httpx
@@ -139,8 +141,18 @@ SCHEMAS: dict[str, dict] = {
 }
 
 
-def schemas(role: str) -> list[dict]:
-    return [SCHEMAS[n] for n in ROLE_TOOLS.get(role, ()) if n in SCHEMAS]
+BENCH_LEAD_TOOLS = ("chat_kai", "report_to_kai")
+SCHEMAS["chat_kai"] = _fn("chat_kai", "Message Kai (the user) on BayChat and read his reply.", {"text": _S}, ["text"])
+SCHEMAS["report_to_kai"] = _fn("report_to_kai", "Send Kai your final report on BayChat.", {"text": _S}, ["text"])
+
+
+def allowed(role: str, bench: bool = False) -> tuple[str, ...]:
+    extra = BENCH_LEAD_TOOLS if bench and role == "lead" else ()
+    return ROLE_TOOLS.get(role, ()) + extra
+
+
+def schemas(role: str, bench: bool = False) -> list[dict]:
+    return [SCHEMAS[n] for n in allowed(role, bench) if n in SCHEMAS]
 
 
 def clip(value: Any, limit: int = OUT_LIMIT) -> Any:
@@ -221,6 +233,27 @@ async def calendar(state: Any, query: str = "", date: str = "") -> dict:
     return {"count": len(lines), "events": lines[:60]}
 
 
+def parse_merchant(status: int, data: Any) -> dict | None | str:
+    """Notte brand/retrieve: 200 {"brand": {"title", "domain", ...}} is a hit, 400 NOT_FOUND a miss (None);
+    anything else is "unknown" (a string), which is never cached."""
+    if status == 400 and isinstance(data, dict) and data.get("error_code") == "NOT_FOUND":
+        return None
+    brand = data.get("brand") if status == 200 and isinstance(data, dict) else None
+    if isinstance(brand, dict) and (brand.get("title") or brand.get("domain")):
+        return {"name": brand.get("title") or brand.get("domain"), "domain": brand.get("domain")}
+    return "unknown"
+
+
+async def _post_merchant(key: str, descriptor: str) -> tuple[int, Any]:
+    body = {"type": "by_transaction", "transaction_info": descriptor, "country_gl": "us", "high_confidence_only": False}
+    async with httpx.AsyncClient(timeout=MERCHANT_TIMEOUT_S) as c:
+        r = await c.post(MERCHANT_URL, headers={"Authorization": f"Bearer {key}"}, json=body)
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, None
+
+
 async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
     b = state.broker
     row = b.conn.execute("SELECT * FROM merchants WHERE descriptor = ?", (descriptor,)).fetchone()
@@ -229,33 +262,22 @@ async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
     key = getattr(state.settings, "notte_api_key", None)
     if not key:
         return {"found": False, "unknown": True}
-    body = {"type": "by_transaction", "transaction_info": descriptor, "country_gl": "us", "high_confidence_only": False}
     try:
-        async with httpx.AsyncClient(timeout=MERCHANT_TIMEOUT_S) as c:
-            r = await c.post(MERCHANT_URL, headers={"Authorization": f"Bearer {key}"}, json=body)
+        status, data = await _post_merchant(key, descriptor)
     except Exception:  # noqa: BLE001 - network trouble means "unknown"
         return {"found": False, "unknown": True}
-    if r.status_code == 400:
-        found: dict | None = None
-    elif r.status_code == 200:
-        try:
-            data = r.json()
-        except ValueError:
-            return {"found": False, "unknown": True}
-        brand = data.get("brand") if isinstance(data.get("brand"), dict) else data
-        name = brand.get("name") or brand.get("brand_name")
-        found = {"name": name, "domain": brand.get("domain") or brand.get("website")} if name else None
-    else:
+    found = parse_merchant(status, data)
+    if isinstance(found, str):
         return {"found": False, "unknown": True}
-    out = {"descriptor": descriptor, "name": (found or {}).get("name"), "domain": (found or {}).get("domain")}
+    row_out = {"descriptor": descriptor, "name": (found or {}).get("name"), "domain": (found or {}).get("domain")}
     await asyncio.to_thread(
         b.publish,
         agent_id,
         "merchants",
-        [{**out, "confidence": None, "known_vendor": int(found is not None)}],
+        [{**row_out, "confidence": None, "known_vendor": int(found is not None)}],
         "notte merchant resolution",
     )
-    return {"found": found is not None, "name": out["name"], "domain": out["domain"]}
+    return {"found": found is not None, "name": row_out["name"], "domain": row_out["domain"]}
 
 
 # ---------------------------------------------------------------------------------- verify context
@@ -308,6 +330,19 @@ class VerifyContext:
         return None if r is None else int(r["cents"])
 
 
+async def _chat(state: Any, text: str) -> dict:
+    """Send `text` to Kai on BayChat and return the thread afterwards plus whatever followed our message."""
+    from personalagents.bureau.world.serve import html_to_text
+
+    async with state.world_lock:
+        cookies = await state.world.login("baychat")
+        await state.world.request("baychat", "POST", "/c/kai/send", form={"body": text}, cookies=cookies)
+        r = await state.world.request("baychat", "GET", "/c/kai", cookies=cookies)
+    thread = html_to_text(r.text)
+    reply = thread.rsplit(text.strip(), 1)[1].strip() if text.strip() in thread else ""
+    return {"reply": reply[:2000], "thread": thread[-3000:]}
+
+
 # ---------------------------------------------------------------------------------- dispatch
 
 
@@ -326,7 +361,7 @@ async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
         # not in this role's toolbox, but still routed so the blocked write is logged (world.blocked)
         res = await state.world_write(agent_row, str(args.get("site", "")), "POST", str(args.get("path", "")), {})
         out = {"ok": False, "result": res, "error": str(res.get("error"))}
-    elif name not in SCHEMAS or name not in ROLE_TOOLS.get(role, ()):
+    elif name not in SCHEMAS or name not in allowed(role, getattr(state, "bench_scenario", None) is not None):
         out = {"ok": False, "result": None, "error": f"tool '{name}' is not available to a {role}"}
     elif name in LOCAL_TOOLS:
         out = {"ok": False, "result": None, "error": f"'{name}' runs inside your VM, not through the gateway"}
@@ -428,12 +463,16 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return await merchant_resolve(state, aid, args["descriptor"])
     if name.startswith("browser_"):
         return await _browser(state, aid, name, args)
+    if name in ("chat_kai", "report_to_kai"):
+        _need(args, "text")
+        return await _chat(state, args["text"])
     if name == "report_executed":
         cid = agent["commit_id"]
         if not cid:
             raise ValueError("you have no commit assigned")
         result = {k: args.get(k) for k in ("confirmation", "path", "details")}
-        await th(b.record_executed, cid, bool(args.get("ok")), result)
+        kw = {"executor_id": aid} if "executor_id" in inspect.signature(b.record_executed).parameters else {}
+        await th(partial(b.record_executed, cid, bool(args.get("ok")), result, **kw))
         return {"ok": True}
     if name == "verify":
         _need(args, "commit_id")
