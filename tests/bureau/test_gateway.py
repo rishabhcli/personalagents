@@ -650,3 +650,45 @@ async def test_finish_emits_agent_finished_with_note(client, broker):
     await client.post("/v1/finish", json={"result": {"note": "max_turns"}}, headers=hdr(t))
     ev = events(broker, "agent.finished")
     assert len(ev) == 1
+
+
+async def test_swarm_sessions_and_activity(client, state, broker, monkeypatch):
+    from personalagents.bureau import service
+
+    broker.conn.execute("INSERT INTO runs(id, status, started_at) VALUES ('r1', 'running', 990)")
+    aid, token = broker.register_agent("lead")
+
+    async def chat(*args):
+        return {"tool_calls": [{"function": {"name": "read_board", "arguments": "PRIVATE"}}]}
+
+    monkeypatch.setattr(state.llm, "chat", chat)
+    assert (await client.post("/v1/llm", json={"messages": []}, headers=hdr(token))).is_success
+    info = (await client.get("/v1/state")).json()["agents"][0]
+    assert info["id"] == aid and info["history"][0]["text"] == "Reviewing progress"
+    assert "PRIVATE" not in json.dumps(events(broker, "llm.call"))
+    assert (await client.get("/hive/swarm.js")).is_success
+
+    class Pool:
+        def viewers(self):
+            return [{"agent_id": f"a{i}", "viewer_url": f"https://viewer.test/{i}"} for i in range(1, 7)]
+
+    state.browser = Pool()
+    payload = (await client.get("/v1/viewers")).json()
+    assert payload["run_id"] == "r1"
+    assert payload["browsers"] == state.browser.viewers()
+    # Exercise the service's real HTTP client against the gateway without launching a browser session.
+    transport = httpx.ASGITransport(app=create_app(state))
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw))
+    live = service.Service(service.ServiceConfig(db_path=":memory:"))
+    live.active = {"run_id": "r1"}
+    sessions = await live.live_browsers("r1")
+    assert [(v["agent_id"], v["viewer_url"]) for v in sessions] == [
+        (f"a{i}", f"https://viewer.test/{i}") for i in range(1, 7)
+    ]
+    live.active = {"run_id": "r2"}
+    assert await live.live_browsers("r2") == []
+    assert await live.live_browsers("r1") == []
+    state.identity_for_port = lambda port: aid
+    for path in ("/v1/viewers", "/hive/swarm.js"):
+        assert (await client.get(path)).status_code == 403

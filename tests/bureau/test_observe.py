@@ -92,3 +92,42 @@ def test_run_endpoint_and_reply_thread(tmp_path):
         assert c.get("/api/status").json()["channels"]["sandbox"] == "host"
     rep = s.store.add_reply(1, "queued", "On it", 5.0)
     assert s.store.replies() == [rep]
+
+
+def test_adaptive_map_retains_last_claim_across_pages(tmp_path):
+    run_id = RUN + "-adaptive-0102fa"
+    db = make_run(tmp_path)
+    db.parent.rename(tmp_path / run_id)
+    db = tmp_path / run_id / "bureau.db"
+    c = bdb.connect(db)
+    predicate = {"type": "payment_posted", "due_cents": 20000, "pending": {"ref": 8000}, "amount_cents": 12000}
+    c.execute("UPDATE commits SET predicate=?", (json.dumps(predicate),))
+    c.execute("UPDATE runs SET id=?", (run_id,))
+    c.execute("UPDATE agents SET parent_id='a1', manager_id='a3', team_id='t2' WHERE id='a2'")
+    c.execute("INSERT INTO tasks(id,title) VALUES ('t7','Check the account')")
+    c.execute("INSERT INTO events(ts, type, agent_id, task_id) VALUES (125,'task.claimed','a2','t7')")
+    c.execute(
+        "INSERT INTO events(ts, type, agent_id, payload_json) VALUES (126,'llm.call','a2',?)",
+        (json.dumps({"action": "browser_open", "model": "bedrock:zai.glm-5", "args": "PRIVATE"}),),
+    )
+    c.commit()
+    c.close()
+    s = svc.Service(svc.ServiceConfig(db_path=str(tmp_path / "service.db"), runs_dir=str(tmp_path)))
+    with TestClient(svc.create_app(s)) as client:
+        assert client.get("/hive/swarm.js").status_code == 200
+        v = client.get(f"/api/runs/{run_id}?after=1000").json()
+        assert v["run"]["id"] == run_id and v["feed"] == []
+        assert "PRIVATE" not in json.dumps(v)
+        lead, worker = v["agents"]
+        assert lead["brief"] == [{"kind": "announce", "text": "Pay BayPower only"}]
+        assert (
+            lead["reconciliation"]
+            == "Of the $200.00 on the bill, $80.00 was already on the way. That left $120.00 to pay."
+        )
+        assert lead["input_tokens"] == 10 and lead["output_tokens"] == 5
+        assert (worker["parent_id"], worker["manager_id"], worker["team_id"]) == ("a1", "a3", "t2")
+        assert worker["route"] == "zai.glm-5"
+        assert worker["last_task"] == "Check the account"
+        assert worker["history"][0]["text"] == "Opening the browser"
+        assert client.get(f"/api/runs/{RUN}-adaptive-wrong").status_code == 404
+        assert svc.RUN_ID_RE.search(f"Started {RUN}-tree-abccde/bureau.db")[0] == RUN + "-tree-abccde"

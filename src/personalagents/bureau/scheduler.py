@@ -262,7 +262,7 @@ class Scheduler:
             await asyncio.gather(*(self._spawn("helper", parent_id=self.lead_id) for _ in range(n)))
 
     def _browser_room(self) -> int:
-        if self.settings.executor_mode != "browser":
+        if self.settings.executor_mode not in ("browser", "browser-payments"):
             return 1 << 30
         busy = self._count(
             f"SELECT COUNT(*) FROM agents WHERE role IN ('executor', 'verifier') AND status NOT IN {TERMINAL}"

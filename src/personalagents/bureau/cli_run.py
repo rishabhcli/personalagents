@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 
 
@@ -38,6 +39,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     lessons = args.lessons
     if lessons == "auto":
         lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
+    photon_fd = os.environ.pop("BUREAU_PHOTON_FD", None)
     summary = asyncio.run(
         run_bureau(
             args.objective,
@@ -57,6 +59,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             resume=args.resume,
             lessons_path=lessons,
             receipt=args.receipt,
+            photon_fd=int(photon_fd) if photon_fd is not None else None,
+            on_run_id=lambda rid: print(f"run_id: {rid}", flush=True),
         )
     )
     print(json.dumps(summary, indent=2))

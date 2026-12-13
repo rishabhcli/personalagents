@@ -50,7 +50,7 @@ class BureauSettings:
     model_executor: str = "bedrock:zai.glm-5"
     openai_day_ceiling_usd: float = 85.0
     run_mode: str = "small"  # key into RUN_CEILINGS_USD
-    executor_mode: str = "http"  # http | browser
+    executor_mode: str = "http"  # http | browser | browser-payments
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8790
     public_base_url: str | None = None  # cloudflared URL for Notte browsers

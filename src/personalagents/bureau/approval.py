@@ -14,7 +14,11 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
+
+import httpx
 
 log = logging.getLogger("bureau.approval")
 
@@ -115,8 +119,12 @@ def format_batch(batch: Any, commits: Sequence[Any]) -> str:
     if savings:
         totals.append(f"Saves {_usd(savings)}/mo")
     lines.append(" | ".join(totals) if totals else "No money leaves your accounts.")
-    if len(commits) == 1 and _get(commits[0], "predicate") and _get(commits[0], "action") == "pay":
-        lines.append(f"Reply NO {_get(batch, 'code', '')} to decline.")
+    # Always offer both choices, including when a long batch fills the line budget.
+    decline = f"Reply NO {_get(batch, 'code', '')} to decline."
+    if len(lines) + 2 > MAX_BATCH_LINES:
+        lines[-1] += " " + decline
+    else:
+        lines.append(decline)
     lines.append(f"Reply YES {_get(batch, 'code', '')} to approve all.")
     return "\n".join(lines[:MAX_BATCH_LINES])
 
@@ -139,15 +147,18 @@ def _drain(q: asyncio.Queue) -> None:
         q.get_nowait()
 
 
-def _digits(s: str) -> str:
-    return re.sub(r"\D", "", s or "")
+def _phone(value: str | None) -> str:
+    """Allow display punctuation and a US local number, never compare international suffixes."""
+    digits = re.sub(r"[ ().-]", "", value or "")
+    if re.fullmatch(r"[0-9]{10}", digits):
+        return "+1" + digits
+    if re.fullmatch(r"1[0-9]{10}", digits):
+        return "+" + digits
+    return digits if re.fullmatch(r"\+[1-9][0-9]{7,14}", digits) else ""
 
 
 def _same_phone(a: str, b: str) -> bool:
-    da, db = _digits(a), _digits(b)
-    if not da or not db:
-        return False
-    return da == db or (len(da) >= 10 and len(db) >= 10 and da[-10:] == db[-10:])
+    return bool(_phone(a)) and _phone(a) == _phone(b)
 
 
 def _sender_phone(sent_by: Any) -> str:
@@ -160,7 +171,9 @@ def _sender_phone(sent_by: Any) -> str:
     return str(sent_by or "")
 
 
-def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tuple[str, str] | None:
+def pick_thread(
+    items: Sequence[Mapping[str, Any]], approver_phone: str, shared_line: str | None = None
+) -> tuple[str, str] | None:
     """(space_id, our_sender_id) from the approver's newest inbound message in a DIRECT space, or None.
 
     Fail-closed: an approver phone is required, only `space.kind == "direct"` counts, and our own
@@ -173,7 +186,12 @@ def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tupl
         sent_by = m.get("sentBy") or {}
         space_obj = m.get("space") or {}
         space = space_obj.get("id")
-        ours = (m.get("receivedBy") or {}).get("id")
+        receiver = m.get("receivedBy") or {}
+        ours = receiver.get("id")
+        if m.get("platform", "imessage") != "imessage" or receiver.get("kind", "agent") != "agent":
+            continue
+        if shared_line and not _same_phone(_sender_phone(receiver), shared_line):
+            continue
         if not (space and ours) or sent_by.get("kind") == "agent":
             continue
         if space_obj.get("kind") != "direct":
@@ -186,13 +204,16 @@ def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tupl
     return best[1] if best else None
 
 
-class PhotonChannel:
-    """iMessage over Photon's shared line. Only APPROVER_PHONE is accepted.
+@dataclass(frozen=True)
+class PhotonMessage:
+    text: str
+    message_id: str | None
+    created_at: float | None
+    seq: int = 0
 
-    The line cannot message first: the approver's first text opens the thread (we learn the space and
-    our sender id from it). While no run is active that first text is the **objective**
-    (`next_objective()`); while `run_active` is True, texts are approval replies (`replies()`).
-    """
+
+class PhotonChannel:
+    """One subscribed iMessage stream. Live service owns intake, standalone runs only take replies."""
 
     name = "photon"
 
@@ -208,51 +229,94 @@ class PhotonChannel:
         self.run_active = False
         self.rejected_senders = 0
         self._replies: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
-        self._objectives: asyncio.Queue[str] = asyncio.Queue()
-        self._sio: Any = None
+        self._objectives: asyncio.Queue[PhotonMessage] = asyncio.Queue()
+        self.cursor = 0
+        self.save_cursor: Callable[[int], None] | None = None
+        self.connected = False
+        self._listener: asyncio.Task | None = None
         self._seen: dict[str, None] = {}
 
     def __repr__(self) -> str:
         return f"PhotonChannel(thread={'open' if self.space_id else 'closed'})"
 
     # -- pure, testable ingest
-    def handle_event(self, event: Mapping[str, Any]) -> None:
-        if event.get("type") != "message.received":
+    def acknowledge(self, seq: int) -> None:
+        if seq > self.cursor:
+            if self.save_cursor:
+                self.save_cursor(seq)
+            self.cursor = seq
+
+    def handle_event(self, event: Mapping[str, Any], seq: int = 0) -> None:
+        if seq and seq <= self.cursor:
             return
-        obj = (event.get("data") or {}).get("object") or {}
-        sender = _sender_phone(obj.get("sentBy"))
+        try:
+            message = self._parse_event(event, seq)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            log.warning("photon: malformed delivery ignored")
+            message = None
+        if self.run_active:
+            if message:
+                self._replies.put_nowait((message[0], message[1].text))
+            self.acknowledge(seq)
+        elif message:
+            self._objectives.put_nowait(message[1])
+        elif seq:
+            # Even ignored deliveries must advance in order, behind any uncommitted objective.
+            self._objectives.put_nowait(PhotonMessage("", None, None, seq))
+
+    def _parse_event(self, event: Mapping[str, Any], seq: int) -> tuple[str, PhotonMessage] | None:
+        if event.get("type") != "message.received":
+            return None
+        obj = event["data"]["object"]
+        sent_by = obj.get("sentBy")
+        sender = _sender_phone(sent_by)
         if not _same_phone(sender, self._s.approver_phone or ""):
             self.rejected_senders += 1
-            log.info("photon: ignored message from non-approver")
-            return
-        space = obj.get("space") or {}
-        line = (obj.get("receivedBy") or {}).get("id")
-        if space.get("kind") not in (None, "direct") or not space.get("id") or not line:
-            return
-        if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
-            return
+            return None
+        space, receiver = obj.get("space") or {}, obj.get("receivedBy") or {}
+        line = receiver.get("id")
         mid = obj.get("id")
-        if mid and mid in self._seen:
-            return
+        content = obj.get("content") or {}
+        text = (content.get("text") or "").strip()
+        if not text or content.get("type", "text") != "text" or not space.get("id") or not line:
+            return None
+        if isinstance(sent_by, Mapping) and sent_by.get("kind", "human") != "human":
+            return None
+        if receiver.get("kind", "agent") != "agent" or obj.get("platform", "imessage") != "imessage":
+            return None
+        if space.get("kind", None if seq else "direct") != "direct":
+            return None
+        shared_line = getattr(self._s, "photon_shared_line", None)
+        if shared_line and (seq or receiver.get("handle")) and not _same_phone(_sender_phone(receiver), shared_line):
+            return None
+        if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
+            return None
+        if seq and (not mid or obj.get("projectId", self._s.photon_project_id) != self._s.photon_project_id):
+            return None
+        stamp = obj.get("createdAt")
+        created_at = datetime.fromisoformat(stamp).timestamp() if stamp else None
         if mid:
+            if mid in self._seen:
+                return None
             self._seen[mid] = None
             if len(self._seen) > 2048:
                 del self._seen[next(iter(self._seen))]
         self.space_id, self.sender_id = space["id"], line
-        text = ((obj.get("content") or {}).get("text") or "").strip()
-        if not text:
-            return
-        if self.run_active:
-            self._replies.put_nowait((sender, text))
-        else:
-            self._objectives.put_nowait(text)
+        return sender, PhotonMessage(text, mid, created_at, seq)
 
     def drain(self) -> None:
         """Drop stale approval replies left over from an earlier batch."""
         _drain(self._replies)
 
-    async def next_objective(self) -> str:
+    async def next_message(self) -> PhotonMessage:
         return await self._objectives.get()
+
+    async def next_objective(self) -> str:
+        while True:
+            message = await self.next_message()
+            self.acknowledge(message.seq)
+            if message.text:
+                return message.text
 
     async def replies(self) -> AsyncIterator[tuple[str, str]]:
         while True:
@@ -274,11 +338,27 @@ class PhotonChannel:
             "senderId": self.sender_id,
             "content": {"type": "text", "format": "plain", "text": text},
         }
-        http = self._http or _new_http()
-        resp = await http.post(
-            f"{self._base}/v1/projects/{self._s.photon_project_id}/messages", json=body, headers=headers
-        )
-        resp.raise_for_status()
+        # A timeout may follow a successful send. Reuse the same key for every retry.
+        async with self._client() as http:
+            for attempt in range(3):
+                try:
+                    resp = await http.post(
+                        f"{self._base}/v1/projects/{self._s.photon_project_id}/messages", json=body, headers=headers
+                    )
+                    resp.raise_for_status()
+                    return
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    if attempt == 2 or (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code not in (429, 500, 502, 503, 504)
+                    ):
+                        raise
+                    await asyncio.sleep(0.25 * 2**attempt)
+
+    def _client(self):
+        if self._http is not None:
+            return contextlib.nullcontext(self._http)
+        return httpx.AsyncClient(timeout=8)
 
     async def resolve_thread(self) -> bool:
         """Learn (space_id, sender_id) from the newest inbound message in Photon's history.
@@ -293,60 +373,85 @@ class PhotonChannel:
             log.warning("photon: APPROVER_PHONE unset; refusing to guess the approval recipient")
             return False
         headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
-        http = self._http or _new_http()
         try:
-            resp = await http.get(
-                f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
-                params={"limit": 50},
-                headers=headers,
-            )
+            async with self._client() as http:
+                resp = await http.get(
+                    f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
+                    params={"direction": "received", "pageSize": 50},
+                    headers=headers,
+                )
             resp.raise_for_status()
             items = resp.json().get("items") or []
         except Exception as e:  # network/shape trouble => caller raises the friendly error
             log.warning("photon: thread lookup failed: %s", type(e).__name__)
             return False
-        found = pick_thread(items, approver)
+        found = pick_thread(items, approver, _phone(getattr(self._s, "photon_shared_line", "")))
         if not found:
             return False
         self.space_id, self.sender_id = found
         return True
 
     async def start(self) -> None:
-        """Connect Socket.IO and feed `handle_event` (needs real credentials; not used in tests)."""
+        if not self._listener:
+            self._listener = asyncio.create_task(self._listen())
+
+    async def _listen(self) -> None:
         import socketio
 
-        sio = socketio.AsyncClient(reconnection=True)
-        pid = self._s.photon_project_id
+        failures = 0
+        while True:
+            sio = socketio.AsyncClient(reconnection=False)
+            try:
+                await self._session(sio)
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                log.warning("photon: %s, reconnecting", type(exc).__name__)
+            finally:
+                self.connected = False
+                with contextlib.suppress(Exception):
+                    await sio.disconnect()
+            await asyncio.sleep(min(2 ** min(failures, 5), 30))
 
-        @sio.event
-        async def connect():
-            await sio.emit("subscribe", {"startSeq": 0, "apiVersion": self._version})
+    async def _session(self, sio: Any) -> None:
+        pid = self._s.photon_project_id
+        deliveries = asyncio.Queue()
 
         @sio.on("delivery")
-        async def delivery(event, metadata=None):
-            try:
-                self.handle_event(event)
-            except Exception:  # never kill the socket on a malformed event
-                log.exception("photon: bad event")
+        def delivery(event, metadata=None):
+            deliveries.put_nowait((event, metadata))
+
+        @sio.event
+        def disconnect(*args):
+            deliveries.put_nowait(None)
 
         await sio.connect(
             self._base,
             socketio_path=f"/v1/projects/{pid}/events/ws",
             headers={"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version},
             transports=["websocket"],
+            wait_timeout=10,
         )
-        self._sio = sio
+        result = await sio.call("subscribe", {"startSeq": self.cursor, "apiVersion": self._version}, timeout=10)
+        if not result.get("ok") or result.get("projectId") != pid or result.get("apiVersion") != self._version:
+            raise RuntimeError("Photon subscription rejected")
+        if not self.cursor:
+            self.acknowledge(int(result["startSeq"]))
+        self.connected = True
+        log.info("photon: subscribed to iMessage")
+        while (item := await deliveries.get()) is not None:
+            event, metadata = item
+            seq = metadata["seq"]
+            if type(seq) is not int or seq <= 0:
+                raise ValueError("invalid Photon sequence")
+            self.handle_event(event, seq)
 
     async def stop(self) -> None:
-        if self._sio:
-            await self._sio.disconnect()
-            self._sio = None
-
-
-def _new_http() -> Any:
-    import httpx
-
-    return httpx.AsyncClient(timeout=15)
+        if self._listener:
+            self._listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._listener
+            self._listener = None
 
 
 class UIChannel:

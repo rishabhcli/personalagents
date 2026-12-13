@@ -309,3 +309,55 @@ async def test_a_payment_the_cap_refuses_leaves_no_verified_pay_task(state):
     items = state.broker.conn.execute("SELECT title, status FROM tasks WHERE kind='item'").fetchall()
     assert items and all(r["status"] == "failed" for r in items), [tuple(r) for r in items]
     assert state.broker._money() == (0, 0)
+
+
+@pytest.mark.anyio
+async def test_browser_payment_without_public_tunnel(state, monkeypatch):
+    """Drive the actual form and reread through the private route, using local Chromium for this test."""
+    from dataclasses import replace
+    from pathlib import Path
+
+    from playwright.async_api import async_playwright
+
+    from personalagents.bureau.browser import _Entry
+    from personalagents.bureau.payment_browser import drive_page, route_portal
+
+    state.settings = replace(state.settings, executor_mode="browser-payments")
+    pool = state.browser
+    row, cid = await propose(state)
+    assert state.broker.decide_batch(row["id"], row["code"], True)
+    executor = register(state, "executor", cid)
+    assignment = (await _next_assignment(state, executor))["assignment"]
+    assert {t["function"]["name"] for t in assignment["tools"]} == {"browser_submit", "finish"}
+    assert not (await tools.dispatch(state, executor, "http_post", {}))["ok"]
+    monkeypatch.setattr(
+        pool, "_start", lambda site: _Entry(SimpleNamespace(stop=lambda: None), "id", "viewer", "secret", site)
+    )
+    async with async_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = await pw.chromium.launch()
+        try:
+            async def run_page(aid, site, path, form):
+                await pool.open(aid, site, path, navigate=False)
+                url = pool.url_for(pool.cap_for(aid), site, path)
+                page = await browser.new_page()
+                try:
+                    await route_portal(page, ProxyGate(state), url, writable=form is not None)
+                    return await drive_page(page, url, form, 0)
+                finally:
+                    await page.close()
+                    await pool.close(aid)
+
+            monkeypatch.setattr(pool, "payment_page", run_page)
+            result = await tools.dispatch(state, executor, "browser_submit", {})
+            assert result["ok"], result
+            assert not (await tools.dispatch(state, executor, "browser_submit", {}))["ok"]
+            verifier = register(state, "verifier", cid)
+            await _next_assignment(state, verifier)
+            result = await tools.dispatch(state, verifier, "verify", {"commit_id": cid})
+            assert result["result"]["verified"], result
+            assert state.broker._money() == (0, 13793)
+            assert len([p for p in state.world.objects("payment") if p.get("created_in_trial")]) == 1
+        finally:
+            await browser.close()

@@ -57,5 +57,10 @@ def test_fixture_statuses_are_pinned_values():
 
 
 def test_ui_colours_killed_and_starting_distinctly():
-    assert '"killed"' in UI and '"starting"' in UI
-    assert ">killed</span>" in UI and ">starting</span>" in UI
+    css = (HERE.parent.parent / "src/personalagents/bureau/ui/hive/swarm.css").read_text()
+    colors = set()
+    for status in ("starting", "killed"):
+        match = re.search(r"\[data-state=" + status + r"\] i\s*\{background:(#[a-f0-9]+)", css)
+        assert match
+        colors.add(match[1])
+    assert len(colors) == 2

@@ -16,14 +16,15 @@ def _serve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
+    p.add_argument("--swarm-policy", choices=["flat", "tree", "adaptive"], help="worker policy for each request")
     p.add_argument("--approval", default="photon,email,ui", help="comma list passed to each run (ui,photon,email)")
     p.add_argument("--bill", help="pair one verified Primitive statement with a Photon payment request")
     p.add_argument("--tunnel", action="store_true", help="require browser submission in child runs")
     p.add_argument("--lessons", default=None, help="lessons.json for runs; auto = runs/lessons.json")
     p.add_argument("--no-photon", action="store_true", help="do not listen for iMessage requests")
     p.add_argument("--no-email", action="store_true", help="do not poll the Primitive inbox")
-    p.add_argument("--gateway-url", default="http://127.0.0.1:8790/", help="where each run's Mission Control lives")
-    p.add_argument("--public-url", default=None, help="dashboard URL to put in replies (default localhost:PORT)")
+    p.add_argument("--gateway-url", help="where each run's Mission Control lives")
+    p.add_argument("--public-url", default=None, help="dashboard URL for replies (omit to keep local links off phones)")
     p.add_argument("--db", default="runs/service.db")
     p.set_defaults(func=cmd_serve)
 
@@ -31,14 +32,24 @@ def _serve_group(sub: argparse._SubParsersAction) -> None:
 def cmd_serve(a: argparse.Namespace) -> int:
     import uvicorn
 
-    from personalagents.bureau.approval import PhotonChannel
+    from personalagents.bureau.approval import PhotonChannel, _phone
     from personalagents.bureau.service import Service, ServiceConfig, create_app
     from personalagents.bureau.settings import BureauSettings
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     s = BureauSettings.from_env()
-    names = [n for n in a.approval.split(",") if n]
-    photon = None if a.no_photon else (PhotonChannel(s) if s.photon_api_key and s.approver_phone else None)
+    names = list(dict.fromkeys(n.strip() for n in a.approval.split(",") if n.strip()))
+    if not names or set(names) - {"ui", "photon", "email"}:
+        raise SystemExit("--approval must be a comma list of ui, photon or email")
+    photon = None
+    if not a.no_photon:
+        if s.photon_api_key and s.photon_project_id and _phone(s.approver_phone) and _phone(s.photon_shared_line):
+            photon = PhotonChannel(s)
+        elif "photon" in names:
+            raise SystemExit(
+                "iMessage requires PHOTON_API_KEY, PHOTON_PROJECT_ID, APPROVER_PHONE and PHOTON_SHARED_LINE. "
+                "Use --no-photon to run without iMessage."
+            )
     email_client = None
     approver_email = None
     if not a.no_email:
@@ -62,25 +73,31 @@ def cmd_serve(a: argparse.Namespace) -> int:
         if not photon or not email_client or "photon" not in names:
             raise SystemExit("--bill needs configured Photon and Primitive channels and Photon approval")
         names = ["photon", "ui"]
+    extra = ["--tunnel"] if a.tunnel else []
+    if a.swarm_policy:
+        if a.bill and a.swarm_policy != "flat":
+            raise SystemExit("--bill needs --swarm-policy flat")
+        extra.extend(["--swarm-policy", a.swarm_policy])
     cfg = ServiceConfig(
         bill_id=a.bill,
-        extra_run_args=["--tunnel"] if a.tunnel else [],
+        extra_run_args=extra,
         size=a.size,
         sandbox="smol" if a.bill else a.sandbox,
         approval=",".join(names),
         lessons=lessons,
         port=a.port,
-        gateway_url=a.gateway_url,
+        gateway_url=a.gateway_url or f"http://{s.gateway_host}:{s.gateway_port}/",
         public_url=a.public_url,
         db_path=a.db,
     )
     svc = Service(cfg, settings=s, photon=photon, email_client=email_client, approver_email=approver_email)
     print(
-        f"Bureau Live on http://{a.host}:{a.port}/  photon={'on' if photon else 'off'} "
+        f"Bureau Live on http://{a.host}:{a.port}/  photon={'connecting' if photon else 'off'} "
         f"email={'on' if email_client else 'off'} approval={cfg.approval}"
     )
     try:
-        uvicorn.run(create_app(svc), host=a.host, port=a.port, log_level="warning")
+        # open SSE streams never end on their own: without a timeout a restart hangs forever
+        uvicorn.run(create_app(svc), host=a.host, port=a.port, log_level="warning", timeout_graceful_shutdown=3)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     return 0

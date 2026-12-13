@@ -11,6 +11,34 @@ from typing import Any
 from .outcomes import cents
 
 
+async def route_portal(page: Any, portal: Any, url: str, *, writable: bool) -> None:
+    """Carry the browser's exact request to ProxyGate over CDP. No public listener or operator routes."""
+    import httpx
+
+    async def forward(route):
+        request = route.request
+        if request.url != url or request.method not in (("GET", "POST") if writable else ("GET",)):
+            await route.abort()
+            return
+        # Keep the capability URL out of the HTTP client's request log. No cookies or browser credentials.
+        message = httpx.Request(
+            request.method,
+            url,
+            headers={"content-type": request.headers.get("content-type", "")},
+            content=request.post_data_buffer or b"",
+        )
+        try:
+            async with httpx.ASGITransport(app=portal) as transport:
+                response = await transport.handle_async_request(message)
+                body = await response.aread()
+            await route.fulfill(status=response.status_code, headers=dict(response.headers), body=body)
+        except Exception:
+            # An interrupted POST is never retried. The broker checks for an existing receipt.
+            await route.abort()
+
+    await page.route("**/*", forward)
+
+
 async def drive_page(page: Any, url: str, form: dict | None, retry_s: float) -> dict:
     from playwright.async_api import Error
 

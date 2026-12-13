@@ -202,7 +202,8 @@ def test_replies_limited_to_three_and_ordered():
         await asyncio.sleep(0.4)
         await s.stop()
         assert len(ph.sent) == 3
-        assert ph.sent[0].startswith("On it") and "http://localhost:8800/" in ph.sent[0]
+        assert ph.sent[0].startswith("On it") and "Simulated accounts" in ph.sent[0]
+        assert "localhost" not in ph.sent[0]
         assert ph.sent[1] == "Working on it: bureau-small-1-20261213-115912"
         assert ph.sent[2].startswith("Run stopped: deadline")
         req = s.store.get(1)
