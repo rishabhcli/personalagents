@@ -1,0 +1,45 @@
+{
+ "data": [
+  {
+   "trace_id": "cb16cf9927794a20fe0aeb08edc425b9",
+   "project_id": "13129456-c5cd-4584-8bab-f5c96efb7768",
+   "name": "run improve-probe-1797191851",
+   "trace_start_time": "2026-12-13T19:57:31.039000Z",
+   "user_id": null,
+   "session_id": "improve-probe-1797191851",
+   "span_count": 5,
+   "duration_ms": 0.0,
+   "error_count": 0,
+   "input": null,
+   "output": null,
+   "total_input_tokens": 0,
+   "total_output_tokens": 0,
+   "total_cost": 0.0,
+   "metadata_map": {},
+   "trace_url": "https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/traces?traceId=cb16cf9927794a20fe0aeb08edc425b9"
+  },
+  {
+   "trace_id": "8f460af4345e0213333051c23228ef2c",
+   "project_id": "13129456-c5cd-4584-8bab-f5c96efb7768",
+   "name": "run bureau-trace-test-1797190100",
+   "trace_start_time": "2026-12-13T19:28:20.961000Z",
+   "user_id": null,
+   "session_id": "bureau-trace-test-1797190100",
+   "span_count": 3,
+   "duration_ms": 0.0,
+   "error_count": 0,
+   "input": null,
+   "output": null,
+   "total_input_tokens": 0,
+   "total_output_tokens": 0,
+   "total_cost": 0.0,
+   "metadata_map": {},
+   "trace_url": "https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/traces?traceId=8f460af4345e0213333051c23228ef2c"
+  }
+ ],
+ "meta": {
+  "page": 0,
+  "limit": 3,
+  "total": 4
+ }
+}
