@@ -25,7 +25,7 @@ class BureauSettings:
     db_path: str = "runs/bureau.db"
     sandbox: str = "host"  # host | smol
     max_agents_alive: int = 300
-    max_vms: int = 64
+    max_vms: int = 100  # S1: hypervisor cap ~128 VMs at 128 MB / 1 CPU
     max_browsers: int = 20
     max_depth: int = 6
     max_fanout: int = 60

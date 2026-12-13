@@ -47,6 +47,8 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: boots real microVMs or calls live APIs (run with -m slow)"]
+addopts = "-m 'not slow'"
 
 
 [tool.uv.sources]
