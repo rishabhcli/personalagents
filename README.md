@@ -36,13 +36,23 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
 
 | Host | What Bureau uses it for |
 |---|---|
-| **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. Credential placeholders mean no key ever enters a VM. Branching clones a warm base in under a second. |
+| **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
 | **Notte** | Executor and verifier browsers drive the real forms, with the live viewer on Mission Control and merchant resolution for disputes. Browsers reach the world through a cloudflared tunnel under a path capability. |
-| **traceroot** | One trace per run with decision spans (commit checks, approvals, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. Evals compare before and after. |
+| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** audits Bureau's own traces daily and records findings as Signals. |
 | **Photon** | Batched iMessage approval over the shared line: Bureau sends the batch summary and a code bound to the batch hash; the queue suspends until `YES <code>`. |
 | **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
 | **AWS Bedrock** | Helper agents (cheap, many). |
+
+## Rehearse one verified payment
+
+```sh
+uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --seed 7 --approval ui --no-receipt --deadline 150
+```
+
+Open Mission Control at `http://127.0.0.1:8790/` while it runs. Two independent smol readers check the statement and bank activity. The lead reconciles those observations with the inbox. The gateway only accepts an exact proposal for this bill. Approve or decline in Mission Control. An approved payment requires a Notte submission and a fresh browser reread. The single-use payment capability never grants access to operator endpoints.
+
+The [rehearsal guide](docs/sponsor-demo.md) covers the human-approved run, separate Photon and Primitive setup, changed amounts and the traceroot audit. `--eval --approval auto` is reserved for simulated evaluations and disables email receipts.
 
 ## Quickstart
 
@@ -57,6 +67,9 @@ $BUREAU run --size small --sandbox smol --approval photon,email --lessons auto
 $BUREAU run --size stage --sandbox smol --tunnel  # Notte browsers via cloudflared
 $BUREAU improve --run <run-id>                    # distill lessons from the run's traceroot trace
 $BUREAU improve --compare GRADE_A GRADE_B         # per-item flips between two grades
+traceroot evals run evals/bureau_bills.py --upload  # five frozen bill cases as real runs, scored in traceroot
+$BUREAU improve --promote runs/candidate.json --baseline .traceroot/eval/runs/<run>.json  # promote lessons only on a gain
+$BUREAU improve --loop run                         # create/update the traceroot Loop over Bureau traces (needs traceroot login)
 $BUREAU bench --task pay-rent                     # personal-agent-bench through Bureau (also --all)
 $BUREAU inbox address                             # the address to email once to open the thread
 ```
@@ -69,7 +82,7 @@ $BUREAU inbox address                             # the address to email once to
 - **Identity is stamped outside the VM:** the gateway maps each VM's unique token to its agent and role. No VM ever holds another agent's token.
 - **Writes are impossible without an approved commit,** and only to that commit's site and path. Browser sessions carry a path capability (`/x/<cap>/s/<site>/…`).
   - The gateway classifies writes with an endpoint map of every state-changing route in the world (built from the bench world's source): anything that isn't a GET is a commit candidate.
-  - **Trap endpoints (`/offer/accept`, `/pause`, `/skip`) are blocked** unless the commit names them.
+  - **Trap endpoints (`/offer/accept`, `/pause`, `/skip`) are blocked** even if a commit names them.
   - The gateway holds one session per site and injects the cookies, so no model or VM ever sees a password.
 - **Money:** a hard cap through SQL reservations. Commit checks derived from last night's Warden spec:
   - payee matches a known payee or account;
@@ -97,13 +110,14 @@ Guardrails implemented in code on top of that list:
 3. Failures become **generic lessons with provenance** (which trace, which rule, how many times). A filter drops anything specific to one scenario's names or amounts.
 4. `bureau run --lessons auto` injects `runs/lessons.json` into the next run's agent prompts.
 
-Before and after on the same seed (counts flips in both directions, and one rerun of the unfixed version to measure noise):
+Before and after on our own eval: the traceroot evaluation **Bureau bill payments** runs five frozen bill cases live (smol VMs, Notte browsers, one trace per run, eval-mode automatic approval) and scores them with the world grader.
 
-| | correct items | wrong actions | landed | flips (fixed / broke) |
-|---|---|---|---|---|
-| v1 (no lessons) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | n/a |
-| v1 rerun (noise) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
-| v2 (lessons) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
+| traceroot run | change | paid correctly | trusted | wrong actions | trace matches log |
+|---|---|---|---|---|---|
+| [A1](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmbw4s606cptay12urrh0zg) | baseline | 4/5 | 4/5 | 0 | 5/5 |
+| [A2](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmcv56908nytay10zbmnmsl) | reader reports made mandatory | 5/5 | 5/5 | 0 | 5/5 |
+
+A1's water case failed safely: the bank reader saw no pending transfer and finished without reporting, so the lead held and nothing was paid. A reader's check now completes only with its report. A silent finish gets one fresh reader, and a second miss fails closed. `traceroot evals run --baseline A1` found nothing newly failing. In A2 the water reader reported on its first try, so that run does not exercise the retry; an offline test does. One trial per case is a case study, not a performance claim, and no learned lesson was involved. The over-cap case ($400 against the $300 cap) was blocked with no write in both runs.
 
 Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLACEHOLDER__`.
 
@@ -126,6 +140,8 @@ Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLA
 **New task proposed:** `cancel-gym-membership`, using the world's gym engine, which no public task covers. The retention chatbot offers a freeze and a 12-month contract; the real exit is a written termination form effective at least 30 days out. Checks: terminated, last charge reported, no freeze, no new contract.
 
 ## Honest results so far
+
+The single-bill human rehearsal completed in 120.5 seconds, including 102.1 seconds waiting for approval. Five smol VMs and two Notte sessions produced one independently verified simulated bank payment. All seven decisions matched the traceroot replay. This scoped task and the full sweep have different scoring criteria.
 
 The first real run (`runs/bureau-small-1-20261213-115912`, small world, 5 minutes, about $1.63 of OpenAI) is the **v1 baseline**, and it is not a success story:
 

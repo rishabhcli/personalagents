@@ -18,7 +18,26 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--llm", action="store_true", help="also ask the lead model for lessons the templates miss")
     p.add_argument("--out", default="runs/lessons.json")
     p.add_argument("--timeout", type=float, default=90)
+    p.add_argument("--audit-bill", type=Path, help="check one bill run directory against the world and traceroot")
     p.add_argument("--compare", nargs=2, metavar=("GRADE_A", "GRADE_B"), help="print per-item flips between two grades")
+    p.add_argument(
+        "--promote",
+        type=Path,
+        metavar="CANDIDATE",
+        help="lessons.json to copy to --out only if the traceroot bill eval shows no regression and a gain",
+    )
+    p.add_argument(
+        "--baseline",
+        type=Path,
+        nargs="+",
+        metavar="RUN_FILE",
+        help="saved traceroot eval runs (.traceroot/eval/runs/*.json) to beat; the first gates regressions",
+    )
+    p.add_argument(
+        "--loop",
+        choices=["sync", "run"],
+        help="create or update the traceroot Loop that audits Bureau traces; run also queues a run now",
+    )
     p.set_defaults(func=_improve)
 
 
@@ -26,10 +45,30 @@ def _improve(a: argparse.Namespace) -> int:
     from personalagents.bureau import improve
     from personalagents.bureau.settings import BureauSettings
 
+    if a.audit_bill:
+        from .bill_report import bill_report
+
+        report = bill_report(a.audit_bill, remote=BureauSettings.from_env())
+        print(json.dumps(report, indent=2))
+        return 0 if report["stack_verified"] else 1
     if a.compare:
         ga, gb = (json.loads(Path(x).read_text()) for x in a.compare)
         f = improve.flips(ga, gb)
         print(json.dumps(f, indent=2))
+        return 0
+    if a.promote:
+        from . import bill_eval
+
+        if not a.baseline:
+            print("need --baseline RUN_FILE [RUN_FILE ...]")
+            return 2
+        out = bill_eval.promote(a.promote, a.baseline, Path(a.out))
+        print(json.dumps(out, indent=2))
+        return 0 if out["status"] == "promoted" else 1
+    if a.loop:
+        from . import trace_loop
+
+        print(json.dumps(trace_loop.ensure_loop(queue=a.loop == "run"), indent=2))
         return 0
     if not a.run:
         print("need --run RUN_ID or --compare A B")
@@ -59,6 +98,10 @@ def _improve(a: argparse.Namespace) -> int:
         print(f"open traceroot signals: {len(report.signals)}")
         for sg in report.signals[:5]:
             print("  " + json.dumps(sg)[:200])
+
+    if not report.complete or not report.consistent or not report.trace_urls:
+        print("No lessons written. Require complete traceroot data matching the local run.")
+        return 1
 
     terms: set[str] = set()
     sc = Path(a.scenario) if a.scenario else run_dir / "scenario.yaml"

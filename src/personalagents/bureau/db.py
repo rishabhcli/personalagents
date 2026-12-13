@@ -13,7 +13,7 @@ _DENIED_COLUMNS = {("approvals", "code"), ("approvals", "batch_hash"), ("agents"
 
 
 def _authorizer(action, arg1, arg2, dbname, source):
-    if action == sqlite3.SQLITE_READ and (arg1, arg2) in _DENIED_COLUMNS:
+    if action == sqlite3.SQLITE_READ and (arg1 == "requests" or (arg1, arg2) in _DENIED_COLUMNS):
         return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
 
@@ -41,8 +41,26 @@ def connect(path: str | Path) -> sqlite3.Connection:
 def init(conn: sqlite3.Connection) -> None:
     """Create the schema (idempotent: a database that already has it is left alone)."""
     exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agents'").fetchone()
+    schema = SCHEMA_PATH.read_text()
     if not exists:
-        conn.executescript(SCHEMA_PATH.read_text())
+        conn.executescript(schema)
+    elif conn.execute("PRAGMA user_version").fetchone()[0] < 2:
+        # Use SQLite to inspect the canonical definitions. Migration must not depend on
+        # line wrapping in the schema file. New columns have literal defaults or allow NULL.
+        template = sqlite3.connect(":memory:")
+        template.executescript(schema)
+        migration = ["BEGIN IMMEDIATE"]
+        for table in ("tasks", "agents", "commits", "llm_usage"):
+            pragma = f"PRAGMA table_info({table})"
+            existing = {r[1] for r in conn.execute(pragma)}
+            for _, name, kind, _, default, _ in template.execute(pragma):
+                if name not in existing:
+                    suffix = f" DEFAULT {default}" if default is not None else ""
+                    migration.append(f"ALTER TABLE {table} ADD COLUMN {name} {kind}{suffix}")
+        template.close()
+        migration.extend([schema.split("-- Adaptive swarm tables")[1], "COMMIT"])
+        with conn:
+            conn.executescript(";\n".join(migration))
     with conn:
         for stmt in _INDEXES:
             conn.execute(stmt)

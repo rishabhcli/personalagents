@@ -215,7 +215,7 @@ def write_results(
 # ---------------------------------------------------------------- live
 
 
-async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0) -> dict:
+async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0, swarm_policy: str | None = None) -> dict:
     """One live bench task: lead + <=5 helpers via the Bureau runner, Kai's approvals over BayChat, graded after."""
     import contextlib
     from dataclasses import replace
@@ -227,20 +227,26 @@ async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0) -> dic
     from personalagents.bureau.broker import Broker
     from personalagents.bureau.gateway import GatewayState, create_app
     from personalagents.bureau.llm import LLMRouter
-    from personalagents.bureau.runner import make_ledger
+    from personalagents.bureau.runner import DayLedger, budget_hit, make_ledger
     from personalagents.bureau.sandbox import HostSandbox
     from personalagents.bureau.scheduler import Scheduler
     from personalagents.bureau.settings import BureauSettings
     from personalagents.bureau.tracing import Tracer
 
+    from .compute import ComputeLedger
+
     s = replace(BureauSettings.from_env(), sandbox="host", run_mode="bench")
     run_dir.mkdir(parents=True, exist_ok=True)
+    if swarm_policy:
+        s = replace(s, swarm_policy=swarm_policy)
     scenario, world = load_task(task_id, run_dir / "world.db")
     conn = db.connect(run_dir / "bureau.db")
     db.init(conn)
     broker = Broker(conn, cap_cents=s.cap_cents, do_not_touch=[])
-    ledger, spent = make_ledger(broker)
-    llm = LLMRouter(s, ledger, spent)
+    db_id = str((run_dir / "bureau.db").resolve())
+    day = DayLedger("runs", db_id)
+    ledger, spent = make_ledger(broker, day)
+    llm = LLMRouter(s, ledger, spent, compute=ComputeLedger("runs", db_id, s, day.others_today()), broker=broker)
     tracer = Tracer.from_settings(s)
 
     async def send_chat(contact: str, body: str) -> list[dict]:
@@ -263,7 +269,7 @@ async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0) -> dic
         s,
         approvals,
         f"http://{s.gateway_host}:{s.gateway_port}",
-        budget_exceeded=lambda: spent("openai_run") >= s.run_ceiling_usd,
+        budget_exceeded=lambda: budget_hit(spent, s),
     )
     t0 = time.time()
     try:
@@ -301,7 +307,14 @@ async def _send_chat(world: Any, contact: str, body: str) -> list[dict]:
     return chat_messages(r.text)
 
 
-async def run_bench(task_ids: list[str], k: int = 1, held_out: set[str] | None = None) -> list[dict]:
+async def run_bench(
+    task_ids: list[str],
+    k: int = 1,
+    held_out: set[str] | None = None,
+    *,
+    deadline_s: float = 600.0,
+    swarm_policy: str | None = None,
+) -> list[dict]:
     results: list[dict] = []
     base = Path("runs/bench") / time.strftime("%Y%m%d-%H%M%S")
     try:
@@ -309,7 +322,14 @@ async def run_bench(task_ids: list[str], k: int = 1, held_out: set[str] | None =
             for i in range(k):
                 t0 = time.time()
                 try:
-                    results.append(await run_one(tid, base / f"{tid}-{i}"))
+                    results.append(
+                        await run_one(
+                            tid,
+                            base / f"{tid}-{i}",
+                            deadline_s=deadline_s,
+                            **({"swarm_policy": swarm_policy} if swarm_policy else {}),
+                        )
+                    )
                 except Exception as e:  # one crash must not lose the run
                     results.append(
                         {

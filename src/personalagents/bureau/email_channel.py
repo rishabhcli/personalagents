@@ -318,6 +318,8 @@ class EmailChannel:
                         log.warning("email get failed: %s", type(exc).__name__)
                         self._seen.discard(e.id)
                         continue
+                    if full.id != e.id or not self.accept(full) or full.received_at < self._sent_at:
+                        continue
                     text = _first_line(reply_top(full.body))
                     if text:
                         yield e.sender, text
@@ -365,10 +367,10 @@ def intake(client: Any, since: float, approver: str | None = None, settings: Any
         return []
     out: list[Objective] = []
     for e in client.list_emails(limit=50, since=since):
-        if e.sender != who or e.verified is False:
+        if e.sender != who or e.verified is not True:
             continue
         full = client.get_email(e.id)
-        if is_approval_reply(full):
+        if full.id != e.id or full.sender != who or full.verified is not True or is_approval_reply(full):
             continue
         text = objective_text(full)
         if text:
@@ -469,3 +471,44 @@ def run_receipt_data(db_path: str | Path, run_id: str | None = None) -> tuple[di
         return summary, landed
     finally:
         c.close()
+
+
+def forwarded_statement(client: Any, approver: str, bill_id: str, since: float) -> tuple[str, int] | None:
+    """Read one fresh, unambiguous test statement. Forwarded text is data, never an instruction."""
+    subject = re.compile(rf"(?:Fwd?:\s*)?{re.escape(bill_id)}", re.I)
+    possible = [
+        e
+        for e in client.list_emails(limit=50, since=since)
+        if e.sender == approver
+        and e.verified is True
+        and e.received_at > since
+        and subject.fullmatch(e.subject.strip())
+    ]
+    if len(possible) != 1 or not possible[0].id:
+        return None
+    e = client.get_email(possible[0].id)
+    if (
+        e.id != possible[0].id
+        or e.sender != approver
+        or e.verified is not True
+        or e.received_at <= since
+        or e.recipient != client.inbox_address().lower()
+        or e.subject != possible[0].subject
+        or is_approval_reply(e)
+        or (e.raw.get("reply_to") and _addr(e.raw["reply_to"]) != approver)
+    ):
+        return None
+    amounts = re.findall(r"^[> \t]*Statement total[ \t]*:[ \t]*\$([0-9]{1,6})\.([0-9]{2})[ \t]*$", e.body, re.I | re.M)
+    if len(amounts) != 1:
+        return None
+    dollars, change = amounts[0]
+    return e.id, int(dollars) * 100 + int(change)
+
+
+def payment_receipt(payment: dict) -> str:
+    pending = payment["pending_cents"]
+    status = f"Partial payment, {_usd(pending)} still in transit." if pending else "Paid in full."
+    return (
+        f"Verified bank payment of {_usd(payment['paid_cents'])}. Confirmation {payment['confirmation']}. "
+        f"{status} No fees or add-ons. {_usd(payment['remaining_cap_cents'])} left under the cap."
+    )

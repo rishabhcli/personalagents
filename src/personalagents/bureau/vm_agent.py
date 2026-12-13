@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 OUT_LIMIT = 6000
@@ -31,9 +32,12 @@ class Gateway:
     def __init__(self, url, token):
         self.url = url.rstrip("/")
         self.token = token
+        self.stamp = {}
 
     def post(self, path, body):
         """Return (status, json). Retries connection errors/5xx with backoff."""
+        if self.stamp and path != "/v1/agent/next":
+            body = dict(body, **self.stamp, request_id=uuid.uuid4().hex)
         data = json.dumps(body).encode()
         delay = BACKOFF_S
         for attempt in range(RETRIES):
@@ -126,11 +130,18 @@ def _run_tool_call(gw, tc, ws, state):
         return _err("tool arguments must be a JSON object"), None
     if name == "finish":
         return json.dumps({"ok": True}), args
+    if name in ("python", "read_file") and "allowed" in state and name not in state["allowed"]:
+        return _err("tool unavailable"), None
     if name == "python":
         return _tool_python(args, ws), None
     if name == "read_file":
         return _tool_read_file(args, ws), None
-    return _tool_remote(gw, name, args, ws, state), None
+    content = _tool_remote(gw, name, args, ws, state)
+    if name in ("handoff", "escalate", "yield_for_children", "depend"):
+        reply = json.loads(content)
+        if reply.get("ok") and reply.get("result", {}).get("released"):
+            state["released"] = True
+    return content, None
 
 
 def _run_assignment(gw, a, ws, state):
@@ -157,6 +168,8 @@ def _run_assignment(gw, a, ws, state):
         for tc in calls:
             content, fin = _run_tool_call(gw, tc, ws, state)
             msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": content})
+            if state.get("released"):
+                return None
             if fin is not None:
                 done = fin
         if done is not None:
@@ -185,8 +198,15 @@ def main(gateway_url, token, workspace="/workspace"):
             if not a:
                 return 0
             idle = 0.0
-            result = _run_assignment(gw, a, workspace, state)
-            gw.post("/v1/finish", {"result": result})
+            ws = workspace
+            if "epoch" in a:
+                gw.stamp = {"task_id": a["task_id"], "epoch": a["epoch"]}
+                ws = Path(workspace) / f"{a['task_id']}-{a['epoch']}"
+                ws.mkdir(parents=True, exist_ok=True)
+                state = {"pages": 0, "allowed": {tool["function"]["name"] for tool in a["tools"]}}
+            result = _run_assignment(gw, a, ws, state)
+            if result is not None:
+                gw.post("/v1/finish", {"result": result})
     except GatewayDown:
         return 1
 

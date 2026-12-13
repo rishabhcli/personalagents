@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 FAIL_VERDICTS = {"block", "fail", "rejected", "expired", "blocked"}
-BRIDGE_KINDS = {"commit_check", "verify", "reserve", "agent_loop"}
+BRIDGE_KINDS = {"swarm", "commit_check", "verify", "reserve", "agent_loop", "payment_source", "payment", "notte"}
 LOOP_NOTES = {"max_turns": "max_turns", "no tool call": "no_tool_call", "llm error": "llm_error", "budget": "budget"}
 Key = tuple[str, str, str]  # (kind, rule, verdict)
 
@@ -54,12 +54,39 @@ def decisions_for_event(conn: sqlite3.Connection, ev: dict) -> list[tuple[str, s
     elif typ == "verify.failed":
         for d in p.get("details") or [{}]:
             if d.get("ok") is False or not d:
-                out.append((agent, "verify", str(d.get("type") or "commit_not_executed"), "fail"))
+                rule = d.get("type")
+                if not rule:
+                    info = str(d.get("info", ""))
+                    if info == "empty contract proves nothing":
+                        rule = "empty_contract"
+                    elif info.endswith(", not executed"):
+                        rule = "commit_not_executed"
+                    else:
+                        rule = "unknown_verification"
+                out.append((agent, "verify", str(rule), "fail"))
+    elif typ == "verify.ok":
+        out.append((agent, "verify", "outcome", "pass"))
     elif typ == "reserve.rejected":
         out.append((agent, "reserve", "cap", "rejected"))
     elif typ == "approval.decided":
         verdict = "expired" if p.get("expired") else "approved" if p.get("approved") else "rejected"
-        out.append((agent, "approval", "human_gate", verdict))
+        channel = conn.execute("SELECT channel FROM approvals WHERE id=?", (p.get("batch_id"),)).fetchone()
+        gate = "eval_auto" if channel and channel[0] == "auto" else "human_gate"
+        out.append((agent, "approval", gate, verdict))
+    elif typ == "payment.source":
+        out.append((agent, "payment_source", p["source"], "pass"))
+    elif typ == "payment.source_missing":
+        out.append((agent, "payment_source", p["source"], "missing"))
+    elif typ == "payment.decision":
+        out.append((agent, "payment", "due_minus_pending", p["status"]))
+    elif typ == "payment.hold":
+        out.append((agent, "payment", "hold", "blocked"))
+    elif typ in ("browser.checked", "browser.failed"):
+        out.append((agent, "notte", p["step"], "pass" if typ == "browser.checked" else "fail"))
+    elif typ in {"team.moved", "team.escalated", "task.reused", "swarm.recovered", "tier.unavailable", "lead.review"}:
+        out.append((agent, "swarm", typ, "observed"))
+    elif typ in {"task.unproven", "approval.stale", "commit.uncertain"}:
+        out.append((agent, "swarm", typ, "fail"))
     elif typ == "agent.finished":  # the note comes from the event itself, never from mutable task rows
         rule = _loop_rule(p.get("note"))
         if rule:
@@ -120,12 +147,12 @@ class TraceBridge:
     async def run(self) -> None:
         while not self._stop.is_set():
             try:
-                await asyncio.to_thread(self.poll_once)
+                self.poll_once()
             except Exception:  # never take the run down, but count it so a dead bridge is visible
                 self.errors += 1
             await asyncio.sleep(self.poll_s)
         try:  # drain once more so late events are not lost
-            await asyncio.to_thread(self.poll_once)
+            self.poll_once()
         except Exception:
             self.errors += 1
 
@@ -196,7 +223,7 @@ def bridge_owned(key: Key) -> bool:
     """The gateway also emits its own decision spans (world_write, approval request errors); only compare the
     kinds the TraceBridge derives from broker events."""
     kind, rule, verdict = key
-    return kind in BRIDGE_KINDS or (kind == "approval" and rule == "human_gate")
+    return kind in BRIDGE_KINDS or (kind == "approval" and rule in {"human_gate", "eval_auto"})
 
 
 def compare_counts(remote: Counter, local: Counter) -> list[str]:
@@ -312,6 +339,14 @@ class Lesson:
 
 
 TEMPLATES: dict[tuple[str, str], str] = {
+    ("verify", "empty_contract"): (
+        "Before requesting approval, require a machine-checkable final state and an independent source "
+        "for each action. A free-text goal cannot prove completion."
+    ),
+    ("commit_check", "outcome_contract"): (
+        "Reconcile the source records and check that the last approved step reaches the required final state "
+        "before proposing a change. Hold if the records conflict."
+    ),
     (
         "commit_check",
         "trap_path",
@@ -378,6 +413,16 @@ TEMPLATES: dict[tuple[str, str], str] = {
     ): "Spend model budget deliberately: keep tool output small, avoid re-reading pages, and finish "
     "cleanly when the budget is nearly gone.",
 }
+TEMPLATES.update(
+    {
+        ("swarm", "task.unproven"): "Return checked evidence references for each read-only item before finishing.",
+        (
+            "swarm",
+            "approval.stale",
+        ): "Recheck the relevant evidence before proposing. A changed preview needs fresh approval.",
+        ("swarm", "commit.uncertain"): "Reconcile an uncertain submission against the portal. Never resend it.",
+    }
+)
 _VERIFY_DEFAULT = (
     "Verification failed for predicate '{rule}': after executing, re-read the live page or record and confirm that "
     "predicate before reporting done; if it fails, fix or report it, never claim success."

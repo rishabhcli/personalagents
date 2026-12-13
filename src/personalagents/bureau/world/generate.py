@@ -340,6 +340,14 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
         if bid == "dailyledger":
             sub_brand[bid]["refund_note"] = "Charged in the last 7 days? You may be eligible for a refund."
         sub = {"brand": bid, "plan": plan, "price": price, "status": "active", "renews": _renews(day)}
+        # Simulated account activity is independent evidence for the cancellation gate.
+        # A missing activity record must not be interpreted as zero use.
+        if bid in {"streamly", "dailyledger", "mealcrate", "lingopal", "cloudbox"}:
+            sub["sessions_90d"] = 0
+        elif bid in {"cloudnest", "tunewave", "fitloop"}:
+            sub["sessions_90d"] = 12
+        else:
+            sub["sessions_90d"] = 5 if verdict == "keep" else 0
         if "skip_instead" in dp:
             sub["next_ship"] = "Dec 12"
         subscription[f"sub_{bid}"] = sub
@@ -422,6 +430,7 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
     tx["tx_unauth_001"] = {
         "account": "coastbank_visa",
         "date": "2026-12-06",
+        "cardholder_recognized": False,
         "merchant": "GlobalTech Support",
         "descriptor": "GLOBALTECH SUPPORT 888-555-0147",
         "amount": "189.00",
@@ -454,6 +463,7 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
             "account": "coastbank_visa",
             "date": f"2026-12-0{2 + i}",
             "merchant": merch,
+            "cardholder_recognized": True,
             "descriptor": desc,
             "amount": amt,
         }
@@ -697,3 +707,24 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
         "items": items,
     }
     return scenario, key
+
+
+def vary_power_bill(scenario: dict, key: dict, total: int, pending: int) -> None:
+    """Evaluation fixture only. Change both amounts and all correlated observations together."""
+    if not 0 < pending < total <= 99999:
+        raise ValueError("expected 0 < pending < total <= 99999 cents")
+
+    def dollars(n: int) -> str:
+        return f"{n // 100}.{n % 100:02d}"
+
+    seed = scenario["seed"]
+    bill = seed["bill"]["bill_baypower_dec"]
+    bill.update(amount=dollars(total), details=f"A ${dollars(pending)} payment is in transit (see bank activity).")
+    seed["transaction"]["tx_baypower_pending"]["amount"] = dollars(pending)
+    seed["message"]["m_baypower_pending"].update(
+        subject=f"Payment of ${dollars(pending)} received, posting Dec 11",
+        body=f"We received your partial payment of ${dollars(pending)} (arrives Dec 11). "
+        f"Remaining balance on the December statement is ${dollars(total - pending)}.",
+    )
+    item = next(i for i in key["items"] if i["id"] == "bill_baypower_dec")
+    item.update(amount_cents=total - pending, reason="Reconcile the new statement and pending payment.")

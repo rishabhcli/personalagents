@@ -134,16 +134,29 @@ def _hdrs(h: httpx.Headers) -> dict[str, str]:
 class WorldClient:
     """One world (scenario + sqlite db). The agents' http tools, browsers (via proxy_app) and the verifier share it."""
 
-    def __init__(self, scenario_path: str | Path, db_path: str | Path) -> None:
+    def __init__(self, scenario_path: str | Path, db_path: str | Path, *, resume=False) -> None:
         from world.app import DEFAULT_BASE_SEED, create_app
 
         self.scenario_path, self.db_path = Path(scenario_path), Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        for p in self.db_path.parent.glob(self.db_path.name + "*"):
-            p.unlink()
-        self.app = create_app(self.scenario_path, self.db_path)
+        if resume:
+            from starlette.applications import Starlette
+            from world.app import HostDispatch, host_map, load_world
+
+            if not self.db_path.is_file():
+                raise ValueError("missing world database")
+            world = load_world(self.scenario_path, self.db_path, reseed=False)
+            if world.store.meta("scenario_id") != yaml.safe_load(self.scenario_path.read_text())["id"]:
+                raise ValueError("world does not match scenario")
+            self.app = HostDispatch(host_map(world), {}, Starlette())
+            self.app.world = world
+        else:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(self.db_path) + suffix).unlink(missing_ok=True)
+            self.app = create_app(self.scenario_path, self.db_path)
         self.store = self.app.world.store
         scen = yaml.safe_load(self.scenario_path.read_text()) or {}
+        self.inventory_sites = scen.get("sites", [])
         base = yaml.safe_load(Path(DEFAULT_BASE_SEED).read_text()) or {}
         merged = {**(base.get("credential") or {}), **((scen.get("seed") or {}).get("credential") or {})}
         self._creds = {c["site"]: c for c in merged.values() if c}
@@ -247,6 +260,10 @@ class WorldClient:
             scope2["headers"] = [
                 (k, f"{site}.example".encode() if k.lower() == b"host" else v) for k, v in scope["headers"]
             ]
+            if site in self._creds:
+                cookies = self._cookies.get(site) or await self.login(site)
+                scope2["headers"] = [(k, v) for k, v in scope2["headers"] if k.lower() != b"cookie"]
+                scope2["headers"].append((b"cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()).encode()))
             held: dict[str, Any] = {"status": 200, "headers": []}
             chunks: list[bytes] = []
 
@@ -260,7 +277,7 @@ class WorldClient:
             ctype, out_headers = "", []
             for k, v in held["headers"]:
                 kl = k.lower()
-                if kl == b"content-length":
+                if kl in (b"content-length", b"set-cookie"):
                     continue
                 if kl == b"content-type":
                     ctype = v.decode("latin1")

@@ -186,10 +186,10 @@ def _bureau_db(tmp, confs=()):
     bdb.unlink(missing_ok=True)
     con = sqlite3.connect(bdb)
     con.executescript(SCHEMA.read_text())
-    for c in confs:
+    for i,c in enumerate(confs):
         con.execute(
-            "INSERT INTO landed(task_id, commit_id, verifier_id, confirmation, evidence_json, created_at) VALUES ('t','c','a',?,'{}',0)",
-            (c,),
+            "INSERT INTO landed(task_id, commit_id, verifier_id, confirmation, evidence_json, created_at) VALUES ('t',?,'a',?,'{}',0)",
+            (f'c{i}',c),
         )
     con.commit()
     con.close()
