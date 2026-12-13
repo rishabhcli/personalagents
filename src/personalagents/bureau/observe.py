@@ -207,6 +207,18 @@ def agent_activity(c: sqlite3.Connection, tasks: dict, labels: dict) -> dict[str
     ):
         details[r.pop("agent_id")] = r
 
+    unavailable = c.execute("SELECT payload_json FROM events WHERE type='tier.unavailable' ORDER BY seq DESC LIMIT 1")
+    event = unavailable.fetchone()
+    if event:
+        reason = _j(event[0]).get("reason")
+        reason = {
+            "local retry": "The specialist could not verify the source. Luna took over the read-only check.",
+            "no Bedrock route or capacity": "GLM-5 has no available Bedrock route or specialist slot.",
+            "route or time budget": "The specialist check exceeded the routing, call or time allowance.",
+        }.get(reason, "A specialist check was unavailable. Review the recorded evidence.")
+        for lead in leads:
+            details.setdefault(lead, {})["review_limit"] = reason
+
     # Explain an adjustment only when verified numbers reconcile. Keep the
     # underlying account IDs and confirmation references out of the summary.
     for row in _rows(c, "SELECT predicate FROM commits WHERE status='verified' ORDER BY rowid DESC"):
@@ -262,6 +274,7 @@ def agent_activity(c: sqlite3.Connection, tasks: dict, labels: dict) -> dict[str
                 brief.append(entry)
         if kind == "task.claimed" and "last_task" not in detail:
             detail["last_task"] = tasks.get(tid, {}).get("title")
+            detail["task_status"] = tasks.get(tid, {}).get("status")
         if len(history) >= 8 and "route" in detail:
             continue
         p = _j(raw)

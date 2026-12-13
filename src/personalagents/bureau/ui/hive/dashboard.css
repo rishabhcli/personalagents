@@ -7,7 +7,7 @@
 * {box-sizing:border-box}
 body {margin:0}
 [hidden] {display:none!important}
-button,input {font:inherit;color:inherit}
+button {font:inherit;color:inherit}
 button,summary {cursor:pointer}
 button {padding:0;background:none;border:0}
 button:focus-visible,a:focus-visible,summary:focus-visible {outline:3px solid #986209;outline-offset:3px}
@@ -62,12 +62,6 @@ header {grid-area:1/1;padding:4px clamp(10px,1.5vw,28px) 0;min-width:0}
 #receipts {font-size:13px;margin:0 0 0 34px;color:#35634f}
 #receipts p {margin:5px 0}
 #approval {background:#fff1c9;border-radius:14px;padding:14px 16px;line-height:1.42}
-#approval p {font-size:14px;margin:7px 0}
-#approval a {font-weight:600;font-size:13px;color:#674516}
-#approve {display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
-#approve input {min-width:62px;flex:1;width:68px;padding:6px;background:white;border:1px solid #c8aa72;border-radius:8px;text-align:center}
-#approve button {font-size:13px;font-weight:600;background:#275945;color:white;border-radius:8px;padding:7px 9px}
-#approve [value=NO] {background:white;color:#8c3423}
 #recent {width:min(390px,90vw);max-height:60vh;margin:0;position:fixed;inset:78px auto auto 35vw;border-radius:18px;padding:16px;border:1px solid #e9e8dc;
   box-shadow:0 12px 56px #35444830;background:var(--paper);color:var(--ink)}
 #recent strong {display:block;padding:0 8px 10px}
@@ -99,3 +93,40 @@ header {grid-area:1/1;padding:4px clamp(10px,1.5vw,28px) 0;min-width:0}
   #recent {inset:64px 4vw auto auto}
 }
 @media(prefers-reduced-motion:reduce){.thought{animation:none}}
+#machines {background:#edf3ec;color:#254f41;border-radius:12px;font-size:12px;margin-top:14px;padding:7px 10px;font-weight:600}
+#machines:hover {background:#d7ebda}
+.thought p strong {display:block;font-size:12px;letter-spacing:.035em;text-transform:uppercase;color:#52695f}
+@media(min-width:801px) {
+  #app:has(#notes:not([hidden]) #report[open]) {grid-template-columns:minmax(0,1fr) clamp(350px,43vw,700px)}
+}
+#report {margin-top:14px;border:1px solid #d4e1d6;border-radius:16px;overflow:clip;flex:none;background:#fff}
+#report[open] summary {position:sticky;top:0;z-index:1;border-bottom:1px solid #d4e1d6}
+#report summary {padding:11px 14px;font-size:14px;color:#164837;font-weight:650;background:#e8f1e9}
+#report article {padding:0 16px 16px;overflow-wrap:anywhere;font-size:15px;line-height:1.55}
+#report h3 {font-size:18px;line-height:1.25}
+#report h4 {font-size:15px;margin:22px 0 6px}
+#report p {margin:5px 0}
+#report p.task {border-top:1px solid #e2e7df;margin-top:13px;padding-top:12px;font-weight:620}
+#team details {margin:0 0 12px 4px;border-left:2px solid #dbe5d9;padding-left:12px}
+#team summary {color:#31634e;font-size:13px;font-weight:600;padding:4px 0}
+#team details button {padding:8px 2px}
+#team details button:nth-of-type(even) {padding-left:14px}
+#notes:has(#team:not([hidden])) {display:flex;flex-direction:column}
+#notes>* {flex:none}
+#notes:has(#team:not([hidden])) #thoughts {display:contents}
+#thoughts .thought {order:3}
+#thoughts .thought:first-child {order:0}
+#thoughts .thought.digest {background:#edf5ec;padding:12px;border-radius:14px;gap:8px;margin:14px 0}
+#team {order:1}
+#team h3 {font-size:16px;letter-spacing:-.025em;margin:10px 0 6px}
+#team button {width:100%;padding:11px 4px;display:block;text-align:left;border-top:1px solid #e3e7df}
+#team button:hover {background:#edf4e9}
+#team small {display:block;font-size:12px;color:#527064}
+#team [data-status=failed] small {color:#a24a22}
+#team span {display:block;font-size:14px;line-height:1.45;margin-top:5px;overflow-wrap:anywhere}
+#receipts {order:4}
+#reasoning {margin:12px 0 0 4px;max-width:850px;background:#ffffffc9;border:1px solid #ffffffde;
+  box-shadow:0 2px 8px #2f54400c;border-radius:16px;padding:12px 16px;overflow-wrap:anywhere}
+#reasoning b {display:block;font-size:12px;letter-spacing:.055em;text-transform:uppercase;color:#286357}
+#reasoning p {margin:3px 0 0;font-size:15px;line-height:1.45;text-wrap:pretty}
+@media(max-width:800px){#reasoning{padding:9px 12px;margin:8px 0 0}#reasoning p{font-size:14px}}

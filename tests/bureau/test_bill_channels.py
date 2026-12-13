@@ -75,7 +75,7 @@ async def test_one_forward_plus_text_one_request_one_receipt():
         runner=runner,
         now=lambda: 100,
     )
-    assert not await s.poll_email_once()
+    assert not s.store.list() and not client.list_emails.called
     assert not await s.submit("email", APPROVER, "pay my forwarded bill")
     req = await s.submit("imessage", PHONE, "Pay my forwarded bill.")
     assert req and "Ignore" not in req["text"] and "external_id" not in req

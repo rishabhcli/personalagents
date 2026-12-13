@@ -375,3 +375,24 @@ def test_a_runaway_agent_query_does_not_stall_the_gateway(sw):
     out, ticks = asyncio.run(run())
     assert not out["ok"], out
     assert ticks >= 10, f"the event loop stalled while the query ran ({ticks} ticks in about 1 s)"
+
+
+def test_worker_starts_one_read_only_check_and_rejoins(sw):
+    team = task(sw, sw.lead, "Utilities", "area")
+    captain, _ = spawn(sw, team)
+    scope = dict(source="bill", site="baypower", entity="bill_baypower_dec")
+    item = task(sw, captain, "Power", contract=scope)
+    worker, _ = spawn(sw, item)
+    sw.b.finish(captain, {})
+    assert sw.start_check(sw.agent(worker), sw.task(item))
+    checks = [r for r in sw.ready() if r["required_tier"] == "specialist"]
+    assert len(checks) == 1 and sw.manager(checks[0]) == worker
+    specialist, _ = spawn(sw, checks[0]["id"])
+    assert sw.agent(specialist)["parent_id"] == worker
+    assert sw.agent(worker)["parent_id"] == captain
+    assert sw.agent(captain)["parent_id"] == sw.lead
+    evidence = sw.observe(specialist, **scope)
+    sw.b.finish(specialist, {"outcome": "observed", "evidence_refs": [evidence["ref"]]})
+    assert sw.b.claim(worker, item)["phase"] == "synthesize"
+    assert not sw.start_check(sw.agent(worker), sw.task(item))
+    assert sw.brief(sw.agent(worker))["evidence"][0]["ref"] == evidence["ref"]

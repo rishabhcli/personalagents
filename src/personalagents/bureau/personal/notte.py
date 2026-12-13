@@ -5,7 +5,7 @@ import time
 
 import httpx
 
-from . import PersonalError, grant_access, read_grant
+from . import PersonalError, grant_access, grant_path, read_grant
 
 _ID = re.compile(r"[A-Za-z0-9_-]{6,160}")
 
@@ -37,7 +37,18 @@ def sites() -> list[str]:
 def connect(alias: str, connection: str) -> None:
     if alias == "github" or not _ID.fullmatch(connection):
         raise PersonalError("Choose a separate alias and a dedicated Notte Managed Auth connection ID.")
-    grant_access(alias, {"provider": "notte", "action": "login", "connection": connection})
+    grant_path(alias)
+    # Compare locally. An accidental password pasted into the prompt must never be saved or sent.
+    with _client() as client:
+        for page in range(1, 21):
+            response = client.get("/managed-auth/connections", params={"page": page, "page_size": 50})
+            listing = response.raise_for_status().json()
+            if any((item.get("id") or item.get("connection_id")) == connection for item in listing["items"]):
+                grant_access(alias, {"provider": "notte", "action": "login", "connection": connection})
+                return
+            if not listing["has_next"]:
+                break
+    raise PersonalError("No matching Managed Auth connection in this workspace. Nothing was saved.")
 
 
 def _verify(client: httpx.Client, connection: str) -> None:
@@ -76,7 +87,8 @@ def _verify(client: httpx.Client, connection: str) -> None:
                 break
             if auth["status"] == "active":
                 ops = auth.get("operations") or []
-                if all(
+                # A session verified inline can be active from creation, with no background operation.
+                if (ops or session.get("status") == "active") and all(
                     op["connection_id"] == connection and op["status"] == "succeeded" and op["authenticated"] is True
                     for op in ops
                 ):

@@ -8,18 +8,26 @@ The stage objective:
 
 > *"Cut my recurring spend 30% without losing anything I actually use. Pay what I actually owe, dispute anything I didn't authorize. Cap $300. Don't touch my renter's insurance."*
 
-Test accounts and simulated payments only. Built for the YC Personal Agents Hackathon (13 Dec 2026).
+The hackathon demo uses test accounts and simulated payments. [Personal mode](docs/personal.md) adds read-only work on your Mac.
+
+## Use your own context
+
+Run `make personal` to start [Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Find bill clues” for a search of Aside Markdown or “Watch GitHub in the browser” for a prioritized checklist with public pull request checks in Notte.
+
+Bureau Live is read-only. The hive shows Astra coordinating three Sol branches, six Luna workers and six GLM-5 checks when capacity permits. Select a bee for its assignment and findings or open **Computers** for an overview. **Full report** loads the private report inside the local site on demand. The live event stream carries task status and aggregate findings.
+
+Personal mode accepts simulations only when you begin the request with `DEMO `. The other commands below run the simulated challenge.
 
 ## Architecture
 
 ```
- you ── iMessage (Photon shared line) ─┐   ┌─ email (Primitive inbox) ─┐   Mission Control (browser) ─┐
-                                       ▼   ▼                           ▼                              ▼
+ you ── iMessage (Photon shared line) ─┐   ┌─ statement (Primitive)                Mission Control
+                                       ▼   ▼                                             ▲
  ┌────────── host: GATEWAY (FastAPI): the ONLY pipe out of every microVM ───────────────────────────┐
  │ /llm     OpenAI gpt-6.3-astra (lead, verifiers) · Bedrock helpers. Every key lives only here.      │
  │ /org     broker = SQLite org kernel: tasks, deps, facts, budget, locks, commits, approvals, events│
  │ /world   capability check → simulated world   (+ /x/<cap>/s/<site>/… for browsers)                │
- │ /browser Notte sessions (keys + logins here)    /events SSE → UI    /approve                      │
+ │ /browser Notte sessions (keys + logins here)    /events SSE → read-only UI                        │
  │ EgressInterceptor: refuses and logs every request that is not on the allowlist                    │
  │ TraceBridge ──► traceroot (one trace per run, decision spans)  ◄── lessons read back next run     │
  └───────▲──────────────▲───────────────────▲───────────────────────────────────────────────────────┘
@@ -50,7 +58,7 @@ Use the test phone and the shared iMessage line configured in the ignored `.env`
 
 ```sh
 BUREAU_EXECUTOR_MODE=browser-payments uv run python -m personalagents.bureau.cli serve \
-  --sandbox smol --swarm-policy tree --no-email --approval photon,ui --db runs/imessage-service.db
+  --sandbox smol --swarm-policy tree --no-email --approval photon --db runs/imessage-service.db
 ```
 
 1. Open [Bureau Live](http://127.0.0.1:8800/) on the Mac. Check [service status](http://127.0.0.1:8800/api/status) for `channels.imessage` set to `true`. The listener reports connected only after Photon acknowledges its subscription.
@@ -66,10 +74,10 @@ The service owns one Photon subscription. It forwards a fresh coded answer to th
 
 ```sh
 BUREAU_EXECUTOR_MODE=browser-payments uv run python -m personalagents.bureau.cli run \
-  --bill bill_baypower_dec --seed 7 --swarm-policy flat --approval ui --no-receipt --deadline 150
+  --bill bill_baypower_dec --seed 7 --swarm-policy flat --approval photon --no-receipt --deadline 150
 ```
 
-Open Mission Control at `http://127.0.0.1:8790/` while it runs. Two independent smol readers check the statement and bank activity. The lead reconciles those observations with the inbox. The gateway only accepts an exact proposal for this bill. Approve or decline in Mission Control. An approved payment requires a Notte submission and a fresh browser reread. The single-use payment capability never grants access to operator endpoints.
+Open Mission Control at `http://127.0.0.1:8790/` while it runs. Two independent smol readers check the statement and bank activity. The lead reconciles those observations with the inbox. The gateway only accepts an exact proposal for this bill. Approve or decline by iMessage. An approved payment requires a Notte submission and a fresh browser reread. The single-use payment capability never grants access to operator endpoints.
 
 The [rehearsal guide](docs/sponsor-demo.md) covers the human-approved run, separate Photon and Primitive setup, changed amounts and the traceroot audit. `--eval --approval auto` is reserved for simulated evaluations and disables email receipts.
 
@@ -81,8 +89,8 @@ make smoke                 # check every platform key (read-only, ~3 s)
 
 BUREAU="uv run python -m personalagents.bureau.cli"
 $BUREAU world gen --size small --seed 7           # writes runs/world/<size>-<seed>.yaml + answer key
-$BUREAU run --size small                          # host sandbox, approve in Mission Control
-$BUREAU run --size small --sandbox smol --approval photon,email --lessons auto
+$BUREAU run --size small                          # host sandbox, approve by iMessage
+$BUREAU run --size small --sandbox smol --approval photon --lessons auto
 $BUREAU run --size stage --sandbox smol --tunnel  # Notte browsers via cloudflared
 $BUREAU improve --run <run-id>                    # distill lessons from the run's traceroot trace
 $BUREAU improve --compare GRADE_A GRADE_B         # per-item flips between two grades
@@ -110,7 +118,7 @@ $BUREAU inbox address                             # the address to email once to
   - no duplicate payment (only accepted payments count);
   - a dispute needs evidence (no receipt, merchant unresolved or not a known vendor);
   - nothing on the do-not-touch list.
-- **Human approval: one batched approval over the Photon shared iMessage line.** You text the goal to the line, which opens the thread. Bureau replies with the batch summary and a code bound to a hash of the batch, and the queue **genuinely suspends** until you reply `YES <code>`. Fallback: an approve button in Mission Control.
+- **Human approval: one batched approval over the Photon shared iMessage line.** You text the goal to the line, which opens the thread. Bureau replies with the batch summary and a code bound to a hash of the batch, and the queue **genuinely suspends** until you reply `YES <code>`.
 - **Oversight:** independent verifiers; one traceroot trace with redaction; a per-agent kill switch (the VM is destroyed and its task reopened); a global stop; and dollar ceilings.
 
 Guardrails implemented in code on top of that list:

@@ -127,8 +127,8 @@ class Scheduler:
                     self._assigned["executor", cid] = aid
                 self._recover_commit_agents()
             self.close_hold_s = min(self.close_hold_s, 1)
-            if s.swarm_policy != "flat" and not s.glm_high_verified:
-                self.broker.emit("tier.unavailable", tier="specialist", reason="high effort unconfirmed")
+            if sw.tree and not sw.glm:
+                self.broker.emit("tier.unavailable", tier="specialist", reason="no Bedrock route or capacity")
         if self.now() >= self.deadline:
             return self._finish_run("stopped: deadline")
         self.lead_id = await self._spawn("lead")
@@ -277,7 +277,14 @@ class Scheduler:
         for commit_id, _ in todo:
             self._assigned[(role, commit_id)] = ""  # reserve the slot before awaiting
             self._attempts[(role, commit_id)] = self._attempts.get((role, commit_id), 0) + 1
-        ids = await asyncio.gather(*(self._spawn(role, parent_id=proposer, commit_id=cid) for cid, proposer in todo))
+        # The scheduler owns execution and independent verification. A GLM proposer is always a leaf.
+        from .broker import is_leaf
+
+        def manager(proposer):
+            row = self.broker.conn.execute("SELECT tier,model FROM agents WHERE id=?", (proposer,)).fetchone()
+            return self.lead_id if is_leaf(row) else proposer
+
+        ids = await asyncio.gather(*(self._spawn(role, parent_id=manager(p), commit_id=cid) for cid, p in todo))
         for (cid, _), aid in zip(todo, ids, strict=True):
             self._assigned[(role, cid)] = aid
 

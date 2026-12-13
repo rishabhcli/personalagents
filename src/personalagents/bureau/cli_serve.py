@@ -11,13 +11,16 @@ from personalagents.bureau import cli
 
 @cli.register_group
 def _serve_group(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("serve", help="always-on service: queue iMessage/email/dashboard requests, run them in turn")
+    p = sub.add_parser("serve", help="always-on service: observe work requested through iMessage")
     p.add_argument("--port", type=int, default=8800)
+    p.add_argument(
+        "--personal", action="store_true", help="local Aside and enrolled accounts. Prefix simulations with DEMO"
+    )
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
     p.add_argument("--swarm-policy", choices=["flat", "tree", "adaptive"], help="worker policy for each request")
-    p.add_argument("--approval", default="photon,email,ui", help="comma list passed to each run (ui,photon,email)")
+    p.add_argument("--approval", default="photon", choices=["photon"], help="approve by iMessage")
     p.add_argument("--bill", help="pair one verified Primitive statement with a Photon payment request")
     p.add_argument("--tunnel", action="store_true", help="require browser submission in child runs")
     p.add_argument("--lessons", default=None, help="lessons.json for runs; auto = runs/lessons.json")
@@ -38,52 +41,48 @@ def cmd_serve(a: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     s = BureauSettings.from_env()
-    names = list(dict.fromkeys(n.strip() for n in a.approval.split(",") if n.strip()))
-    if not names or set(names) - {"ui", "photon", "email"}:
-        raise SystemExit("--approval must be a comma list of ui, photon or email")
+    if a.personal:
+        if a.host not in {"127.0.0.1", "::1"} or a.public_url or a.bill or a.tunnel or a.gateway_url:
+            raise SystemExit("Personal mode requires a loopback host and no public URL, tunnel or forwarded-bill mode.")
+        a.no_email = True
+        a.sandbox = "smol"
+        a.swarm_policy = a.swarm_policy or "tree"
     photon = None
     if not a.no_photon:
         if s.photon_api_key and s.photon_project_id and _phone(s.approver_phone) and _phone(s.photon_shared_line):
             photon = PhotonChannel(s)
-        elif "photon" in names:
+        else:
             raise SystemExit(
                 "iMessage requires PHOTON_API_KEY, PHOTON_PROJECT_ID, APPROVER_PHONE and PHOTON_SHARED_LINE. "
                 "Use --no-photon to run without iMessage."
             )
     email_client = None
     approver_email = None
-    if not a.no_email:
+    if a.bill and not a.no_email:
         from personalagents.bureau import email_channel as ec
 
         approver_email = ec._approver(s)
         if approver_email and ec.PrimitiveClient(s)._key:
             email_client = ec.PrimitiveClient(s)
-    if photon is None and "photon" in names:
-        names.remove("photon")
-    if email_client is None and "email" in names:
-        names.remove("email")
-    if "ui" not in names:
-        names.append("ui")
     lessons = a.lessons
     if lessons == "auto":
         from pathlib import Path
 
         lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
-    if a.bill:
-        if not photon or not email_client or "photon" not in names:
-            raise SystemExit("--bill needs configured Photon and Primitive channels and Photon approval")
-        names = ["photon", "ui"]
+    if a.bill and (not photon or not email_client):
+        raise SystemExit("--bill needs configured Photon and Primitive channels and Photon approval")
     extra = ["--tunnel"] if a.tunnel else []
     if a.swarm_policy:
         if a.bill and a.swarm_policy != "flat":
             raise SystemExit("--bill needs --swarm-policy flat")
         extra.extend(["--swarm-policy", a.swarm_policy])
     cfg = ServiceConfig(
+        personal=a.personal,
         bill_id=a.bill,
         extra_run_args=extra,
         size=a.size,
         sandbox="smol" if a.bill else a.sandbox,
-        approval=",".join(names),
+        approval=a.approval,
         lessons=lessons,
         port=a.port,
         gateway_url=a.gateway_url or f"http://{s.gateway_host}:{s.gateway_port}/",
@@ -97,7 +96,14 @@ def cmd_serve(a: argparse.Namespace) -> int:
     )
     try:
         # open SSE streams never end on their own: without a timeout a restart hangs forever
-        uvicorn.run(create_app(svc), host=a.host, port=a.port, log_level="warning", timeout_graceful_shutdown=3)
+        uvicorn.run(
+            create_app(svc),
+            host=a.host,
+            port=a.port,
+            log_level="warning",
+            timeout_graceful_shutdown=3,
+            proxy_headers=not a.personal,
+        )
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     return 0

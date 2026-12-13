@@ -6,7 +6,7 @@ import json
 from contextvars import ContextVar
 
 from . import outcomes
-from .broker import CycleError, FanoutExceeded, _j
+from .broker import CycleError, DepthExceeded, FanoutExceeded, _j
 
 # Set per request by the gateway. Broker work runs inline in that context. The agent cannot choose the identity.
 assignment = ContextVar("assignment", default=None)
@@ -21,7 +21,7 @@ class Swarm:
         self.deadline = deadline
         self.tree = settings.swarm_policy != "flat"
         self.adaptive = settings.swarm_policy == "adaptive"
-        self.glm = bool(settings.glm_high_verified and settings.max_specialists)
+        self.glm = bool((settings.bedrock_api_key or settings.glm_high_verified) and settings.max_specialists)
         self.lead = None
         self.reviewed = set()
         self.wakeup = None
@@ -235,6 +235,34 @@ class Swarm:
             self.b._set_task(parent, "done", phase="join")
             self.b._emit("team.split", aid, parent, parts=ids)
         return ids
+
+    def start_check(self, a, task):
+        """Queue one bounded evidence check from the assigned Luna before item synthesis."""
+        if not (self.tree and self.glm and a["tier"] == "worker" and task["kind"] == "item"
+                and task["phase"] == "investigate" and task["attempts"] == 0):
+            return False
+        # A reused VM can have a high epoch even for a new item. Count this item's assignments.
+        if self.row("SELECT count(*) FROM assignments WHERE task_id=?", task["id"])[0] != 1:
+            return False
+        contract = json.loads(task["contract_json"] or "{}")
+        if not all(isinstance(contract.get(k), str) and contract[k] for k in ("source", "site", "entity")):
+            return False
+        source = contract["source"]
+        if source not in {"bill", "charge", "subscription", "bank", "inbox"}:
+            return False
+        scope = {k: contract[k] for k in ("source", "site", "entity")}
+        part = dict(title=f"Check {source} at {scope['site']}", kind="check", contract=scope,
+                    goal="Independently read the contracted source and return its evidence reference.")
+        with self.b._lock, self.db:
+            try:
+                self.delegate(a["id"], task["id"], [part])
+            except (ValueError, CycleError, FanoutExceeded, DepthExceeded):
+                self.b._emit("tier.unavailable", a["id"], task["id"], tier="specialist", reason="check unavailable")
+                return False
+            self.help(a["id"], "yield_for_children", {
+                "checkpoint": "Review the specialist evidence. Inspect the item yourself before deciding or proposing."
+            })
+        return True
 
     def membership(self, aid, team, manager, reason):
         now = self.b.now()

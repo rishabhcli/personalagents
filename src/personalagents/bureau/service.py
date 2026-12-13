@@ -1,8 +1,8 @@
-"""Bureau Live: an always-on service that queues requests (iMessage, email, dashboard) and runs them one at a time.
+"""Bureau Live: an always-on service that queues iMessage requests and runs them one at a time.
 
-Each request becomes a `bureau run` subprocess (never in-process: a crashed run cannot take the service down).
+Private jobs run locally. Each simulation runs in its own `bureau run` subprocess.
 The service streams progress to the dashboard over SSE. iMessage gets approvals and results.
-Email also gets queue and start notices. Senders are masked in the feed, logs and queue.
+Senders are masked in the feed, logs and queue.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import sqlite3
 import sys
@@ -35,8 +36,8 @@ log = logging.getLogger("bureau.service")
 
 UI_PATH = Path(__file__).parent / "ui" / "live.html"
 MAX_REPLIES = 3
-EMAIL_POLL_S = 5.0
 RUN_ID_RE = re.compile(r"\bbureau-(?:small|stage|full)-\d+-\d{8}-\d{6}(?:-(?:tree|adaptive)-[a-f0-9]{6})?\b(?!-)")
+PRIVATE_RUN = re.compile(r"personal-[0-9a-f]{24}")
 APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*\d+\W*", re.I | re.A)
 STATUSES = ("queued", "running", "done", "failed")
 
@@ -136,6 +137,8 @@ def build_outcome(parsed: dict[str, Any], returncode: int | None, extra: dict[st
 
 
 def outcome_line(o: dict[str, Any]) -> str:
+    if o.get("personal"):
+        return o["summary"]
     if o.get("payment") and o.get("status") == "done":
         from .email_channel import payment_receipt
 
@@ -192,14 +195,22 @@ class RequestStore:
         return d
 
     def add(
-        self, channel: str, sender: str, text: str, now: float, external_id: str | None = None
+        self,
+        channel: str,
+        sender: str,
+        text: str,
+        now: float,
+        external_id: str | None = None,
+        *,
+        run_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Insert a queued request; None when `external_id` was already ingested."""
         with self._lock:
             try:
                 cur = self._c.execute(
-                    "INSERT INTO requests(channel, sender, text, received_at, external_id) VALUES (?,?,?,?,?)",
-                    (channel, sender, text, now, external_id),
+                    "INSERT INTO requests(channel, sender, text, received_at, external_id, run_id) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (channel, sender, text, now, external_id, run_id),
                 )
             except sqlite3.IntegrityError:
                 self._c.rollback()
@@ -374,9 +385,10 @@ async def _read_run(proc, runs_dir: Path, request_id: int, on_run_id: Callable[[
 
 @dataclass
 class ServiceConfig:
+    personal: bool = False
     size: str = "small"
     sandbox: str = "host"
-    approval: str = "photon,email,ui"
+    approval: str = "photon"
     lessons: str | None = None
     port: int = 8800
     gateway_url: str = "http://127.0.0.1:8790/"
@@ -384,7 +396,6 @@ class ServiceConfig:
     db_path: str = "runs/service.db"
     runs_dir: str = "runs"
     extra_run_args: list[str] = field(default_factory=list)
-    allowed_hosts: list[str] = field(default_factory=list)
     bill_id: str | None = None
 
 
@@ -401,13 +412,16 @@ class Service:
         store: RequestStore | None = None,
     ):
         self.cfg = cfg
+        cfg.approval = "photon"
+        self.personal_jobs = {}
+        self.review = None
         self.settings = settings
         self.photon = photon
-        self.email_client = email_client
+        self.email_client = email_client if cfg.bill_id else None
         self.approver_email = (approver_email or os.environ.get("APPROVER_EMAIL") or "").strip().lower()
         self.now = now
         self.store = store or RequestStore(cfg.db_path)
-        self.relay = PhotonRelay(photon) if photon and "photon" in cfg.approval.split(",") else None
+        self.relay = PhotonRelay(photon) if photon else None
         self.runner: Runner = runner or (lambda r, a, cb: subprocess_runner(r, a, cb, Path(cfg.runs_dir), self.relay))
         self.active: dict[str, Any] | None = None  # {request_id, run_id, started_at}
         self.last: dict[str, Any] | None = None  # {request_id, run_id, outcome, finished_at}
@@ -418,36 +432,16 @@ class Service:
         self._ownership = None
         self.stopping = False
         self.loop_retry_s = 1.0
-        self._reply_tasks: set[asyncio.Task] = set()
         self.replies_sent: list[tuple[int, str, str]] = []  # (request id, kind, text) — for tests and the audit
-
-    def host_allowed(self, host: str | None, origin: str | None) -> bool:
-        """CSRF guard: Host and (when sent) Origin must be localhost, 127.0.0.1, [::1] or the public URL's host."""
-        from urllib.parse import urlsplit
-
-        ok = {"localhost", "127.0.0.1", "::1", *self.cfg.allowed_hosts}
-        if self.cfg.public_url:
-            ok.add(urlsplit(self.cfg.public_url).hostname or "")
-
-        def name(v: str, scheme: bool) -> str | None:
-            return urlsplit(v if scheme else f"//{v}").hostname
-
-        if not host or name(host, False) not in ok:
-            return False
-        return origin is None or (name(origin, True) in ok)
-
-    # -- URLs and status
-    @property
-    def dashboard_url(self) -> str:
-        return self.cfg.public_url or f"http://localhost:{self.cfg.port}/"
 
     def status(self) -> dict[str, Any]:
         return {
             "active": self.active,
-            "last": self.last,
+            "last": {k: v for k, v in self.last.items() if k != "outcome"} if self.last else None,
             "queued": self.store.count("queued"),
             "gateway_url": self.cfg.gateway_url,
             "channels": {
+                "personal": self.cfg.personal,
                 "imessage": bool(self.photon and self.photon.connected),
                 "email": self.email_client is not None,
                 "traceroot": bool(getattr(self.settings, "traceroot_api_key", None)),
@@ -487,9 +481,17 @@ class Service:
         for q in list(self._subs):
             q.put_nowait(event)
 
+    @staticmethod
+    def observation(req: dict[str, Any]) -> dict[str, Any]:
+        # Dashboard history needs the task label and run reference, never the conversation.
+        return {k: req[k] for k in ("id", "channel", "text", "received_at", "status", "run_id")}
+
+    def history(self):
+        return [self.observation(req) for req in self.store.list()]
+
     def _emit_request(self, req: dict[str, Any] | None) -> None:
         if req:
-            self._emit({"type": "request", "request": req})
+            self._emit({"type": "request", "request": self.observation(req)})
         self._emit({"type": "status", **self.status()})
 
     async def sse_iter(self, heartbeat_s: float = 15.0) -> AsyncIterator[str]:
@@ -497,7 +499,7 @@ class Service:
         q: asyncio.Queue = asyncio.Queue()
         self._subs.add(q)
         try:
-            snap = {"type": "snapshot", "requests": self.store.list(), "replies": self.store.replies(), **self.status()}
+            snap = {"type": "snapshot", "requests": self.history(), **self.status()}
             yield f"data: {json.dumps(snap)}\n\n"
             while True:
                 try:
@@ -525,10 +527,34 @@ class Service:
         """Conversation controls never start a model run or enter the public request feed."""
         command = " ".join(text.casefold().split()).rstrip(".?!").replace("’", "'")
         reply = imessage.greeting(command, bool(self.cfg.bill_id))
+        if self.cfg.personal and command in {"help", "what can you do", "how does this work"}:
+            reply = (
+                "Ask about your Aside notes, say “Review my GitHub work” or “Find bill clues”. "
+                "Follow progress and read your report in Bureau Live. "
+                "Start a test request with DEMO."
+            )
         if reply:
             await self._phone_notice(reply)
             return True
-        if command in {"status", "update", "any updates", "how is it going", "how's it going", "what's the status"}:
+        job = self.personal_jobs.get((self.active or self.last or {}).get("run_id"))
+        if job and command in {
+            "status",
+            "update",
+            "why",
+            "any updates",
+            "how is it going",
+            "how's it going",
+            "what's the status",
+        }:
+            reply = job.summary
+            if command == "why":
+                if job.team and job.team.outputs:
+                    reply = "\n".join(
+                        f"{name} · {result}" for name, result in job.team.outputs.items()
+                    )
+                else:
+                    reply = "\n".join(f"{s['job']} · {s['text']}" for s in job.steps[-4:]) or job.summary
+        elif command in {"status", "update", "any updates", "how is it going", "how's it going", "what's the status"}:
             if self.active:
                 reply = "I’m waiting for your approval." if self.relay and self.relay.pending else "I’m still on it."
             elif self.last:
@@ -554,14 +580,32 @@ class Service:
         self, channel: str, raw_sender: str | None, text: str, external_id: str | None = None
     ) -> dict[str, Any] | None:
         text = (text or "").strip()
-        if not text or (channel != "ui" and is_approval_shaped(text)):
+        if channel != "imessage" or not text or is_approval_shaped(text):
             return None
-        if channel == "imessage" and self.photon and await self._phone_command(text):
+        if self.photon and await self._phone_command(text):
             return None
+        if self.cfg.personal:
+            from .personal.live import Job
+
+            if text.casefold().startswith("demo "):
+                text = text[5:].strip()
+                if not text:
+                    return None
+            else:
+                run_id = "personal-" + secrets.token_hex(12)
+                job = Job(text, run_id)
+                req = self.store.add(
+                    channel, mask_sender(channel, raw_sender), job.kind, self.now(), external_id, run_id=run_id
+                )
+                if req:
+                    self.personal_jobs[run_id] = job
+                    self._emit_request(req)
+                    self._wake.set()
+                return req
         if self.cfg.bill_id:
             from . import email_channel as ec
 
-            if channel != "imessage" or not self.email_client or not self.approver_email:
+            if not self.email_client or not self.approver_email:
                 return None
             if not re.fullmatch(r"pay my forwarded bill[.!]?", text, re.I):
                 return None
@@ -578,15 +622,11 @@ class Service:
             external_id, total = statement
             # Save a bounded request only. The external email ID stays out of the public dashboard.
             text = f"Pay {self.cfg.bill_id} by bank, no extras. Forwarded statement total {total} cents."
-        idle = channel == "email" and self.active is None and self.store.count("queued") == 0
         req = self.store.add(channel, mask_sender(channel, raw_sender), text, self.now(), external_id)
         if req is None:
             return None
         log.info("request #%s queued via %s from %s", req["id"], channel, req["sender"])
         self._emit_request(req)
-        if channel == "email":
-            ack = "On it" if idle else f"Got it — queued #{req['id']}"
-            await self._reply(req, "queued", f"{ack}. Simulated accounts only. Follow along: {self.dashboard_url}")
         self._wake.set()
         return req
 
@@ -616,63 +656,21 @@ class Service:
                     message = None
                 await asyncio.sleep(self.loop_retry_s)
 
-    async def poll_email_once(self) -> int:
-        """One Primitive poll; returns how many new requests were queued."""
-        if self.email_client is None or self.cfg.bill_id:
-            return 0
-        from personalagents.bureau import email_channel as ec
-
-        since = self._email_since
-        self._email_since = self.now()
-        try:
-            objs = await asyncio.to_thread(
-                ec.intake, self.email_client, since - 30, self.approver_email or None, self.settings
-            )
-        except Exception as e:  # transient API trouble: keep polling, retry the same window next time
-            self._email_since = since
-            log.warning("email poll failed: %s", type(e).__name__)
-            return 0
-        queued = 0
-        for o in objs:
-            if await self.submit("email", o.sender, o.text, external_id=o.email_id):
-                queued += 1
-        return queued
-
-    async def _email_loop(self) -> None:
-        while not self.stopping:
-            try:
-                await self.poll_email_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log.warning("email loop error: %s", type(e).__name__)
-            await asyncio.sleep(EMAIL_POLL_S)
-
     # -- replies (at most MAX_REPLIES per request, enforced in the store)
     async def _reply(self, req: dict[str, Any], kind: str, text: str) -> bool:
-        channel = req["channel"]
-        if channel == "ui" or any(r[0] == req["id"] and r[1] == kind for r in self.replies_sent):
+        if req["channel"] != "imessage" or self.photon is None:
             return False
-        if channel == "imessage" and self.photon is None:
-            return False
-        if channel == "email" and (self.email_client is None or not self.approver_email):
+        if any(r[0] == req["id"] and r[1] == kind for r in self.replies_sent):
             return False
         if self.store.bump_replies(req["id"]) < 0:
             return False
         try:
-            if channel == "imessage":
-                await self.photon.send(text)
-            else:
-                parent = self.store.external_id(req["id"])
-                if parent and hasattr(self.email_client, "reply"):
-                    await asyncio.to_thread(self.email_client.reply, parent, text)
-                else:
-                    await asyncio.to_thread(self.email_client.send, self.approver_email, f"Bureau #{req['id']}", text)
+            await self.photon.send(text)
         except Exception as e:
             log.warning("reply %s for #%s failed: %s", kind, req["id"], type(e).__name__)
             return False
         self.replies_sent.append((req["id"], kind, text))
-        self._emit({"type": "reply", "reply": self.store.add_reply(req["id"], kind, text, self.now())})
+        self.store.add_reply(req["id"], kind, text, self.now())
         return True
 
     # -- the run queue
@@ -700,16 +698,47 @@ class Service:
             if not matched or req["channel"] != "imessage" or not self.store.external_id(req["id"]):
                 raise ValueError("unpaired bill request")
             argv += ["--bill", c.bill_id, "--statement-cents", matched[1], "--no-receipt"]
-        elif req.get("channel") == "email" or self.email_client is None:
+        else:
             argv.append("--no-receipt")
         return argv + list(c.extra_run_args)
 
     async def run_one(self, req: dict[str, Any]) -> None:
         rid = req["id"]
+        if req["channel"] != "imessage":
+            # Older queues can still hold tasks submitted through retired inputs.
+            self._emit_request(self.store.update(rid, status="failed", outcome={"status": "requires iMessage"}))
+            return
         started = self.now()
+        if PRIVATE_RUN.fullmatch(req.get("run_id") or ""):
+            run_id = req["run_id"]
+            self.active = {"request_id": rid, "run_id": run_id, "started_at": started}
+            self._emit_request(self.store.update(rid, status="running"))
+            job = self.personal_jobs.get(run_id)
+            if job is None:
+                outcome = {
+                    "status": "failed",
+                    "personal": True,
+                    "summary": "Private task interrupted. Please ask again.",
+                }
+            else:
+                if self.cfg.sandbox == "smol" and self.settings:
+                    from .personal.review import Team
+
+                    self.review = Team(self.settings, run_id, self.cfg.runs_dir, self.cfg.port)
+                try:
+                    outcome = await job.execute(lambda: self._emit({"type": "progress", "id": rid}), self.review)
+                finally:
+                    self.review = None
+            self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
+            self.active = None
+            self._emit_request(self.store.update(rid, status=outcome["status"], outcome=outcome))
+            await self._reply(req, "finish", outcome["summary"])
+            for key, old in list(self.personal_jobs.items())[:-100]:
+                if old.status in {"failed", "done"}:
+                    del self.personal_jobs[key]
+            return
         self.active = {"request_id": rid, "run_id": None, "started_at": started}
         self._emit_request(self.store.update(rid, status="running"))
-        loop = asyncio.get_running_loop()
         announced: list[str] = []
 
         def on_run_id(run_id: str) -> None:
@@ -718,11 +747,6 @@ class Service:
             announced.append(run_id)
             self.active["run_id"] = run_id
             self._emit_request(self.store.update(rid, run_id=run_id))
-            if req["channel"] != "email":
-                return
-            t = loop.create_task(self._reply(req, "start", f"Working on it: {run_id}"))
-            self._reply_tasks.add(t)  # keep a reference so it is not garbage collected mid-send
-            t.add_done_callback(self._reply_tasks.discard)
 
         result: RunResult | None = None
         outcome: dict[str, Any]
@@ -762,10 +786,7 @@ class Service:
         self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
         self.active = None
         self._emit_request(updated)
-        if self._reply_tasks:  # the start reply must be out before the finish reply
-            await asyncio.gather(*list(self._reply_tasks), return_exceptions=True)
-        message = imessage.outcome(outcome) if req["channel"] == "imessage" else outcome_line(outcome)
-        await self._reply(req, "finish", message)
+        await self._reply(req, "finish", imessage.outcome(outcome))
 
     async def _receipt_figures(self, parsed: dict[str, Any]) -> dict[str, Any]:
         """Spent / cap / monthly savings from the finished run's own database (never from model text)."""
@@ -820,8 +841,6 @@ class Service:
             await self.photon.start()
             self._tasks.append(asyncio.create_task(self._photon_loop()))
         self._tasks.append(asyncio.create_task(self._worker()))
-        if self.email_client is not None and not self.cfg.bill_id:
-            self._tasks.append(asyncio.create_task(self._email_loop()))
 
     async def stop(self) -> None:
         self.stopping = True
@@ -831,9 +850,6 @@ class Service:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
         self._tasks.clear()
-        for t in self._reply_tasks:
-            t.cancel()
-        await asyncio.gather(*self._reply_tasks, return_exceptions=True)
         if self.photon is not None:
             with contextlib.suppress(Exception):
                 await self.photon.stop()
@@ -856,8 +872,65 @@ def create_app(service: Service):
         finally:
             await service.stop()
 
-    app = FastAPI(title="Bureau Live", lifespan=lifespan)
+    app = FastAPI(title="Bureau Live", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/hive", StaticFiles(directory=UI_PATH.parent / "hive"), name="hive")
+
+    if service.cfg.personal:
+        from .personal import result_path
+
+        @app.middleware("http")
+        async def local_only(request: Request, call_next):
+            if service.review is not None and (tier := service.review.identity(request)):
+                if request.method != "POST" or request.url.path not in {"/v1/agent/next", "/v1/llm", "/v1/finish"}:
+                    return JSONResponse({"error": "review only"}, status_code=403)
+                try:
+                    return JSONResponse(await service.review.handle(request, tier))
+                except HTTPException as exc:
+                    return JSONResponse({"error": "review unavailable"}, status_code=exc.status_code)
+            host = request.headers.get("host")
+            allowed = {f"{name}:{service.cfg.port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+            if (
+                host not in allowed
+                or not request.client
+                or request.client.host not in {"127.0.0.1", "::1"}
+                or any(k in request.headers for k in ("forwarded", "x-forwarded-for", "cf-connecting-ip"))
+                or request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}
+                or request.headers.get("origin", f"http://{host}") != f"http://{host}"
+                or (request.method == "POST" and request.headers.get("origin") != f"http://{host}")
+            ):
+                return JSONResponse({"error": "local dashboard only"}, status_code=403)
+            response = await call_next(request)
+            response.headers.update(
+                {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}
+            )
+            return response
+
+        @app.get("/api/personal/{run_id}/browser")
+        async def public_browser_frame(run_id: str):
+            from fastapi import Response
+
+            job = service.personal_jobs.get(run_id)
+            if not job or not job.frame:
+                raise HTTPException(404, "no public browser frame")
+            return Response(job.frame, media_type="image/jpeg")
+
+        @app.get("/api/personal/{run_id}/report")
+        async def read_report(run_id: str, request: Request):
+            from .personal import read_report_text
+
+            if not PRIVATE_RUN.fullmatch(run_id) or request.headers.get("x-bureau") != "report":
+                raise HTTPException(404, "Unknown report")
+            job = service.personal_jobs.get(run_id)
+            ready = job.result if job else any(
+                r["run_id"] == run_id and r["status"] == "done" for r in service.store.list()
+            )
+            if not ready:
+                raise HTTPException(404, "Report pending")
+            try:
+                content = await asyncio.to_thread(read_report_text, run_id)
+            except (OSError, ValueError, UnicodeError):
+                raise HTTPException(404, "Report unavailable") from None
+            return JSONResponse({"report": content}, headers={"X-Content-Type-Options": "nosniff"})
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> str:
@@ -865,27 +938,35 @@ def create_app(service: Service):
 
     @app.get("/api/requests")
     async def requests_feed() -> JSONResponse:
-        return JSONResponse({"requests": service.store.list(), **service.status()})
-
-    @app.post("/api/requests")
-    async def new_request(request: Request) -> JSONResponse:
-        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-            raise HTTPException(415, "Content-Type must be application/json")  # forces a CORS preflight we never answer
-        if not service.host_allowed(request.headers.get("host"), request.headers.get("origin")):
-            raise HTTPException(403, "origin not allowed")
-        try:
-            body = await request.json()
-        except ValueError:
-            raise HTTPException(400, "json body required") from None
-        text = str((body or {}).get("text") or "").strip() if isinstance(body, dict) else ""
-        if not text or len(text) > 2000:
-            raise HTTPException(400, "text required (max 2000 chars)")
-        req = await service.submit("ui", None, text)
-        return JSONResponse({"request": req}, status_code=202)
+        return JSONResponse({"requests": service.history(), **service.status()})
 
     @app.get("/api/runs/{run_id}")
     async def run_detail(run_id: str, after: int = 0) -> JSONResponse:
         """One run's live view (feed, agents, gates, proof), read from the run's own database."""
+        if PRIVATE_RUN.fullmatch(run_id) and service.cfg.personal:
+            job = service.personal_jobs.get(run_id)
+            if job:
+                return JSONResponse(job.view(run_id))
+            previous = next((r for r in service.store.list() if r["run_id"] == run_id), None)
+            if not previous:
+                raise HTTPException(404, "no private task")
+            return JSONResponse(
+                {
+                    "run": {
+                        "id": run_id,
+                        "status": previous["status"],
+                        "mode": "personal",
+                        "objective": previous["text"],
+                    },
+                    "has_result": previous["status"] == "done" and result_path(run_id).is_file(),
+                    "steps": [
+                        {"job": "Planner", "text": (previous["outcome"] or {}).get("summary", "Task interrupted.")}
+                    ],
+                    "agents": [],
+                    "browsers": [],
+                    **(previous["outcome"] or {}).get("activity", {}),
+                }
+            )
         if not RUN_ID_RE.fullmatch(run_id):
             raise HTTPException(404, "no such run")
         db = Path(service.cfg.runs_dir) / run_id / "bureau.db"

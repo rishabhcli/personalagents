@@ -13,7 +13,7 @@ from . import PersonalError, run_local
 _SENSITIVE = re.compile(
     r"(?i)\b(?:password|passcode|passphrase|otp|totp|api[ _-]?key|bearer|(?:access|refresh)[ _-]?token|"
     r"session[ _-]?(?:id|cookie)|secret|private[ _-]?key|recovery[ _-]?(?:code|phrase)|authorization)\b"
-    r"|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[a-zA-Z0-9_-]{8,}|[A-Za-z0-9+/=_-]{48,}"
+    r"|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[a-zA-Z0-9_-]{8,}|[A-Za-z0-9+=]{48,}"
 )
 
 
@@ -67,12 +67,12 @@ async def _retrieve(session, paths: dict[str, str], queries: list[str]) -> list[
         line = int(number)
         if not path or path in seen or line < 1 or _SENSITIVE.search(path):
             continue
-        seen.add(path)
         raw = await call("memory_read", {"path": path, "offset": line, "limit": 6})
         text = clean(re.sub(r"\n\[Lines \d+-\d+ of \d+\..*?\]\s*$", "", raw))
         if text:
+            seen.add(path)
             notes.append(Note(path, line, text))
-        if len(notes) == 5:
+        if len(notes) == (5 if len(queries) == 1 else 24):
             break
     return notes
 

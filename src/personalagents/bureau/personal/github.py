@@ -24,9 +24,9 @@ query BureauWork($filter: String!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       __typename
-      ... on Issue { number title state updatedAt repository { nameWithOwner } author { login } }
+      ... on Issue { number title state updatedAt repository { nameWithOwner visibility } author { login } }
       ... on PullRequest {
-        number title state updatedAt repository { nameWithOwner } author { login }
+        number title state updatedAt repository { nameWithOwner visibility } author { login }
         isDraft reviewDecision mergeStateStatus
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       }
@@ -81,6 +81,7 @@ class Work:
     review: str = ""
     checks: str = ""
     draft: bool = False
+    public: bool = False
 
     @property
     def ref(self) -> str:
@@ -138,6 +139,7 @@ def _work(node: dict, role: str, login: str) -> Work:
         node.get("reviewDecision") or "",
         rollup["state"] if rollup else "",
         bool(node.get("isDraft")),
+        node["repository"].get("visibility") == "PUBLIC",
     )
 
 

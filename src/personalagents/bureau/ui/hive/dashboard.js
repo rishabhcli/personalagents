@@ -1,4 +1,4 @@
-import {Swarm} from './swarm.js';
+import {Swarm,job} from './swarm.js';
 
 const $ = id => document.getElementById(id);
 const text = (node,value) => {if(node.textContent!==value)node.textContent=value};
@@ -14,6 +14,18 @@ const symbols = {
 
 // Use the lead's published notes and recorded decisions only. This is not a transcript.
 function notes(data,lead,ended) {
+  if(data?.run?.mode==='personal'){
+    const steps=data.steps||[];
+    const compact=new Map(steps.map(s=>[s.job,s]));
+    const rows=[];
+    if(data.review_problem)rows.push({label:'Review limit',mark:'wait',body:data.review_problem});
+    const result=compact.get('Planner');
+    if(result&&!data.review)rows.push({label:ended?'Result':result.status==='done'?'Report ready':'Plan',
+      body:result.text,mark:result.status==='failed'?'wait':result.status==='done'?'check':'plan'});
+    for(const s of compact.values())if(s!==result)rows.push({label:s.job,body:s.text,mark:
+      s.status==='failed'?'wait':s.status==='done'?'check':'look'});
+    return rows;
+  }
   const brief=lead?.brief||[];
   const rows=[];
   const add=(mark,body)=>{if(body&&!rows.some(r=>r.body===body))rows.push({mark,body})};
@@ -25,6 +37,7 @@ function notes(data,lead,ended) {
     add('plan',parts.join(' '));
   }
   for(const e of brief.filter(e=>e.kind==='note').slice(0,2).reverse())add('look',e.text);
+  if(lead?.review_limit)add('wait',lead.review_limit);
   const decision=brief.find(e=>e.kind.startsWith('payment.'));
   if(lead?.reconciliation)add('look',lead.reconciliation);
   if(decision&&(!lead?.reconciliation||decision.kind==='payment.hold'))add(decision.kind==='payment.hold'?'wait':'look',decision.text);
@@ -32,15 +45,20 @@ function notes(data,lead,ended) {
   if(review?.text==='before approval')add('look','Checking the proposed actions against the request before asking for approval.');
   const a=data?.approval;
   if(a?.status==='rejected'||a?.status==='expired')add('wait',a.status==='rejected'?'Approval was declined.':'The approval request expired.');
+  const refused=(data?.commits||[]).filter(c=>c.status==='checks_failed').length;
+  if(refused)add('wait',refused+' proposed '+(refused===1?'action failed':'actions failed')+' the required checks. Those actions were blocked.');
+  if(data?.counts?.browser_failures)add('wait','Browser verification pending. Check the result before retrying.');
+  if(ended&&data?.run?.status!=='done'&&!data?.landed?.length)
+    add('wait','Review the last completed step before retrying.');
   const receipts=data?.landed||[];
   if(receipts.length) {
     const open=(data.commits||[]).filter(c=>['executed','executing','approved'].includes(c.status)).length;
     const verified=receipts.length===1?'One action was independently verified.':receipts.length+' actions were independently verified.';
     add('check',verified+(open?' Still checking the remaining work.':''));
-  } else if(review?.text==='final') add('look',ended?'Astra reviewed the results.':'Checking the results against the request.');
+  } else if(review?.text==='final') add('look',ended?'The planner reviewed the results.':'Checking the results against the request.');
   if(!rows.length&&lead) {
     const last=lead.history?.[0]?.text;
-    add('plan',last || (ended?'Astra left no notes for this task.':lead.task||'Reading the request.'));
+    add('plan',last || (ended?'Review the task summary.':lead.task||'Reading the request.'));
   }
   return rows;
 }
@@ -50,35 +68,97 @@ export function dashboard({live=false,preview=false}={}) {
   const sidebar=$('notes');
   const header=document.createElement('header');
   header.innerHTML=`
-    <div class="mast"><div class="brand"><img src="hive/glm5.webp" alt="">Bureau</div>
+    <div class="mast"><div class="brand"><img src="hive/star.webp" alt="">Bureau</div>
       ${preview?'<span class="preview">Preview</span>':''}
       <div id="state" role="status"></div>
       ${live?`<button id="follow" hidden>Follow live</button>
         <button class="round" id="history" title="Recent tasks" aria-label="Recent tasks" popovertarget="recent">${symbols.history}</button>
         <div id="recent" popover><strong>Recent tasks</strong><div id="requests"></div></div>`:''}
-      <button class="round" id="toggle" title="Toggle Astra’s notes" aria-expanded="true" aria-label="Toggle Astra’s notes" aria-controls="notes">${symbols.side}</button>
+      <button class="round" id="toggle" title="Toggle activity" aria-expanded="true" aria-label="Toggle activity" aria-controls="notes">${symbols.side}</button>
     </div>
-    <h1 id="objective"></h1>`;
+    <h1 id="objective"></h1>
+    <section id="reasoning" hidden aria-live="polite"><b></b><p></p></section>`;
   $('app').prepend(header);
   sidebar.insertAdjacentHTML('afterbegin',`
-    <div class="note-head"><img src="hive/astra.webp" alt=""><h2>Astra’s reasoning</h2></div>
+    <div class="note-head"><img src="hive/star.webp" alt=""><h2>Evidence & decisions</h2></div>
+    <button id="machines" hidden></button>
     <div id="thoughts" aria-live="polite"></div>
+    <div id="team" hidden></div>
     <div id="receipts"></div>`);
   $('toggle').onclick=()=>{
     sidebar.hidden=!sidebar.hidden;
     $('toggle').setAttribute('aria-expanded',String(!sidebar.hidden));
   };
+  $('machines').onclick=()=>swarm.select(null,'grid');
+  if($('report'))$('machines').after($('report'));
   let previous='';
   return function render(data,request=null) {
     const agents=data?.agents||[];
     const lead=agents.find(a=>a.role==='lead');
     const pending=data?.approval?.status==='pending';
-    const status=data?.run?.status||request?.status;
+    const status=request?.status==='failed'?'failed':data?.run?.status||request?.status;
     const ended=['failed','done','stopped','cancelled','crashed'].includes(status);
     const failed=ended && status!=='done';
     const label=pending?'Awaiting approval':failed?'Stopped':ended?'Complete':
       status==='queued'?'Queued':!request&&!data?'Standby':agents.length?'Working':'Starting';
     const state=$('state');
+    const privateRun=data?.run?.mode==='personal'||request?.run_id?.startsWith('personal-');
+    const reviewers=agents.filter(a=>a.tier!=='tool'&&a.history?.length&&(a!==lead||(privateRun&&!data?.review)));
+    const prevHadTeam=!$('team').hidden;
+    const team=$('team');
+    const rows=reviewers.map(a=>{
+      const description=a.task||a.last_task;
+      const last=a.history[0].text;
+      const detail=description&&description!==last?description+' · '+last:last;
+      return [a.id,job(a),(a.route||a.model)?.split(':').pop(),a.task_status||a.status,detail];
+    });
+    const teamKey=JSON.stringify([data?.run?.id,rows]);
+    if(team.key!==teamKey){
+      const open=new Set([...team.querySelectorAll('details[open]')].map(d=>d.dataset.branch));
+      team.key=teamKey;
+      team.hidden=!rows.length;
+      team.replaceChildren();
+      const head=document.createElement('h3');
+      head.textContent='Team findings';
+      team.append(head);
+      const items=new Map();
+      for(const [id,name,model,status,detail] of rows){
+        const item=document.createElement('button');
+        item.type='button';
+        const label=document.createElement('b');
+        const meta=document.createElement('small');
+        const body=document.createElement('span');
+        label.textContent=name;
+        meta.textContent=[model,status].filter(Boolean).join(' · ');
+        body.textContent=detail;
+        item.append(label,meta,body);
+        item.dataset.status=status;
+        item.onclick=()=>swarm.select(id);
+        items.set(id,item);
+      }
+      const branches=reviewers.filter(a=>a.tier==='captain');
+      if(privateRun&&branches.length>1){
+        if(lead&&items.has(lead.id))team.append(items.get(lead.id));
+        for(const branch of branches){
+          team.append(items.get(branch.id));
+          const children=reviewers.filter(a=>a.parent_id===branch.id);
+          const tasks=children.flatMap(worker=>[worker,...reviewers.filter(a=>a.parent_id===worker.id)]);
+          if(!tasks.length)continue;
+          const group=document.createElement('details');
+          group.dataset.branch=branch.id;
+          group.open=open.has(branch.id);
+          const summary=document.createElement('summary');
+          summary.textContent=tasks.filter(a=>a.status==='done').length+' of '+tasks.length+' subtasks complete';
+          group.append(summary,...tasks.map(a=>items.get(a.id)));
+          team.append(group);
+        }
+      }else team.append(...items.values());
+    }
+    if(!prevHadTeam&&reviewers.length)sidebar.scrollTop=0;
+    const liveCount=data?.browsers?.length||0;
+    $('machines').hidden=!agents.length;
+    text($('machines'),(privateRun?(reviewers.length?'smol review':'Private tools'):'Simulation')+' · '+agents.length+' tasks · '+
+      (liveCount?liveCount+' Notte browser'+(liveCount===1?'':'s'):'Computers')+' ›');
     text(state,label);
     state.dataset.mood=pending?'wait':failed?'error':ended?'done':!request&&!data?'idle':'busy';
     const title=(data?.run?.objective||request?.text||'').trim();
@@ -87,16 +167,27 @@ export function dashboard({live=false,preview=false}={}) {
     $('objective').title=heading;
     $('objective').hidden=!title;
     const list=notes(data,lead,ended);
+    // Surface the latest decision and its basis beside the hive, even with the inspector closed.
+    const panel=$('reasoning');
+    const recent=agents.filter(a=>a.history?.length).sort((a,b)=>(b.history[0].ts||0)-(a.history[0].ts||0));
+    const current=recent[0];
+    const reason=data?.review||lead?.reconciliation||lead?.review_limit||
+      (privateRun ? current?.history[0].text : list.at(-1)?.body)||list[0]?.body;
+    const titleText=data?.review?'Astra · Summary':current&&privateRun?job(current)+' · '+(current.status==='done'?'Finding':'In progress'):'Astra · Decision';
+    panel.hidden=!reason;
+    text(panel.querySelector('b'),titleText);
+    text(panel.querySelector('p'),reason||'');
     const receipts=(data?.landed||[]).map(r=>r.confirmation).filter(Boolean);
     const key=JSON.stringify([list,receipts,!!request]);
     if(key!==previous){
       previous=key;
       const box=$('thoughts');
+      const track=sidebar.scrollHeight-sidebar.clientHeight-sidebar.scrollTop<55;
       box.replaceChildren();
-      if(!list.length){
+      if(!list.length&&!reviewers.length){
         const p=document.createElement('p');
         p.className='no-notes';
-        p.textContent=request||data?'Waiting for Astra’s first update.':'Astra’s plan and decisions will appear here when a task starts.';
+        p.textContent=request||data?'Waiting for the first update.':'Waiting for an iMessage.';
         box.append(p);
       }
       for(const row of list){
@@ -104,8 +195,18 @@ export function dashboard({live=false,preview=false}={}) {
         p.className='thought '+row.mark;
         p.innerHTML='<i>'+symbols[row.mark]+'</i><p></p>';
         p.querySelector('p').textContent=row.body;
+        if(row.label){
+          const label=document.createElement('strong');
+          label.textContent=row.label;
+          p.querySelector('p').prepend(label);
+        }
         box.append(p);
       }
+      if(privateRun&&!data?.review && box.firstChild){
+        box.firstChild.classList.add('digest');
+      }
+      if(privateRun&&track&&!ended&&!reviewers.length)sidebar.scrollTop=sidebar.scrollHeight;
+      if((privateRun&&ended)||data?.review)sidebar.scrollTop=0;
       const proof=$('receipts');
       proof.replaceChildren();
       if(receipts.length) {
@@ -115,7 +216,7 @@ export function dashboard({live=false,preview=false}={}) {
         proof.append(details);
       }
     }
-    const empty=!data&&!request?'Astra’s hive':ended?'No bees recorded':status==='queued'?'Waiting to start':'Gathering the swarm…';
+    const empty=!data&&!request?'Astra’s hive':ended?'Activity summary':status==='queued'?'Waiting to start':'Gathering the swarm…';
     swarm.update(data,empty);
   };
 }

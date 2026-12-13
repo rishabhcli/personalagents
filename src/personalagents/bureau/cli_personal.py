@@ -1,6 +1,7 @@
 """Operator-only entry point. No service queue, evaluation mode, tracing or remote model."""
 
 import argparse
+import asyncio
 import getpass
 import sys
 
@@ -34,9 +35,20 @@ def _personal(args: argparse.Namespace) -> int:
                 print("On-device model:", "ready" if reports.check_model() else "unavailable")
                 aliases = [p.stem for p in sorted(directory().glob("*.json")) if p == grant_path(p.stem)]
                 print("Local grants:", ", ".join(aliases) or "none")
-            case "run":
-                goal = input("What should I prepare? " if sys.stdin.isatty() else "")
-                print("Private brief saved at", reports.plan(goal))
+            case "run" | "github":
+                from .personal.live import Job
+
+                goal = (
+                    "Review GitHub"
+                    if args.action == "github"
+                    else input("What should I prepare? " if sys.stdin.isatty() else "")
+                )
+                job = Job(goal.strip())
+                outcome = asyncio.run(job.execute(lambda: None))
+                print(outcome["summary"])
+                if job.result:
+                    print("Saved at", job.result)
+                return int(outcome["status"] != "done")
             case "connect":
                 if args.provider == "github":
                     github.connect(args.name)
@@ -55,10 +67,6 @@ def _personal(args: argparse.Namespace) -> int:
             case "login":
                 notte.login(args.alias)
                 print("Notte confirmed sign-in and closed the browser.")
-            case "github":
-                path, count, sources = reports.triage()
-                print(f"Reviewed {count} open items with {sources} Aside sources.")
-                print("Private checklist saved at", path)
         return 0
     except PersonalError as exc:
         print(exc, file=sys.stderr)

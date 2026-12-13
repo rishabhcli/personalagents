@@ -15,7 +15,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
     p.add_argument("--objective", default=None, help="default: the generated scenario's objective")
-    p.add_argument("--approval", default="ui", help="comma list of ui,photon,email (or auto with --eval)")
+    p.add_argument("--approval", help="default: photon. Use auto only with --eval")
     p.add_argument("--eval", action="store_true", help="eval mode (required for --approval auto)")
     p.add_argument("--eval-amounts", nargs=2, type=int, metavar=("TOTAL_CENTS", "PENDING_CENTS"))
     p.add_argument("--statement-cents", type=int, help="require the forwarded statement to match the portal")
@@ -46,7 +46,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             size=args.size,
             swarm_policy=args.swarm_policy,
             sandbox=args.sandbox,
-            approval=args.approval,
+            approval=args.approval or ("ui" if args.eval or args.resume else "photon"),
             eval_mode=args.eval,
             tunnel=args.tunnel,
             bill_id=args.bill,

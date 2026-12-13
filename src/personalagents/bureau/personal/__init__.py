@@ -56,8 +56,18 @@ def create_private(path: Path, content: str) -> None:
         raise
 
 
-def save_report(prefix: str, content: str) -> Path:
-    path = directory() / f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.md"
+def result_path(run_id: str) -> Path:
+    if not re.fullmatch(r"personal-[0-9a-f]{24}", run_id):
+        raise PersonalError("Invalid personal task.")
+    return directory() / f"{run_id}.md"
+
+
+def save_report(prefix: str, content: str, *, run_id: str | None = None) -> Path:
+    path = (
+        result_path(run_id)
+        if run_id
+        else directory() / f"{prefix}-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3)}.md"
+    )
     create_private(path, content)
     return path
 
@@ -89,3 +99,13 @@ def grant_access(alias: str, grant: dict) -> None:
         create_private(grant_path(alias), json.dumps(grant))
     except FileExistsError:
         raise PersonalError("Alias already enrolled. Disconnect it first to change permissions.") from None
+
+
+def read_report_text(run_id: str) -> str:
+    """Serve only an owned, private report to the local, same-origin reader."""
+    fd = os.open(result_path(run_id), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError("Invalid report")
+        return f.read()

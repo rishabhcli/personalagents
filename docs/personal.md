@@ -1,0 +1,54 @@
+# Bureau on your Mac
+
+Personal mode uses the local Aside memory connection, the Mac’s on-device language model for general briefs, and explicitly enrolled accounts. It needs a running Mac with Aside connected. Keep this dashboard on loopback. Anyone with access to your local user session is inside the trust boundary.
+
+## Start and check
+
+Run `uv sync`, then use the following from the project root.
+
+```sh
+uv run python -m personalagents.bureau.cli personal status
+uv run python -m personalagents.bureau.cli personal connect github YOUR_LOGIN
+make personal
+```
+
+Enroll GitHub only once. The active `gh` login must use the OS keyring. General briefs need Apple Intelligence and Xcode command line tools with Foundation Models. The GitHub checklist and bill search also work without a language model.
+
+Open [Bureau Live](http://127.0.0.1:8800/). Send goals and approvals by direct iMessage from the configured approver. The site is read-only. Use `uv run python -m personalagents.bureau.cli serve --personal --no-photon --db runs/imessage-service.db` to browse saved history with message intake off. Public URLs, tunnels and email intake are disabled for personal mode.
+
+## What to ask
+
+| Request | What happens |
+| --- | --- |
+| “Prepare a checklist for my current project” | Aside searches across its Markdown collection. The on-device model uses passages from up to five matching notes to produce a private draft with a source list. |
+| “Look through my email for bills” | Bureau looks for historical billing terms near amounts or due signals in up to 24 matching notes. It quotes clues in a private checklist. Every match requires live inbox verification. Compare the latest provider statement with recent receipts to confirm the balance. |
+| “Review my GitHub work” | Bureau checks the pinned login and numeric account ID, reads open assignments, requested reviews and authored work, and checks pagination totals. It deduplicates overlaps and includes checks, review status, links and date-based priorities. |
+| “Watch GitHub in the browser” | The same review also checks up to three recently updated public pull requests in a signed-out Notte cloud browser. The dashboard shows read-only snapshots as pages are verified. The session closes after the check. No private repository is opened in it. |
+| “STATUS” or “WHY” by iMessage | Get progress or a summary of recent checks. Private report contents stay on the Mac. |
+| “DEMO Pay my power bill” | Explicitly enter the existing simulator. Demo requests use its regular cloud model, approval, logging and tracing paths. Keep personal details out of these requests. |
+
+## How the team reviews a result
+
+Private reports are available immediately after local verification. The live service then starts a separate smol microVM for each reviewer. At full capacity the hive has 16 agents. Astra coordinates three Sol branches. Each Sol supervises two Luna workers. Each Luna gets one GLM-5 evidence check on Bedrock. GLM-5 ends the branch. Specialist slots are reused as checks finish. Astra summarizes the three findings and the next decision. **Team findings** groups the workers and checks under their branch. Each bee takes its name from the assignment. **Computers** shows the model, machine and recorded actions.
+
+Only a fixed task category and integer counts go into the review, along with the reviewers’ own status updates. The VMs receive no account access, private queries, note passages, GitHub titles, URLs or report text. Traceroot gets run, VM and model usage metadata. Aside search, synthesis, the approved GitHub CLI and report storage stay on the Mac. The public Notte check is optional and only opens public pull request URLs. If a provider fails, the dashboard identifies the gap and keeps the private report available.
+
+The review uses the existing smol setup and the OpenAI and Bedrock keys. Set `BUREAU_MAX_SPECIALISTS=0` to disable specialist calls. On a route verified to support high effort set `BUREAU_GLM_HIGH_VERIFIED=1`. Otherwise GLM-5 uses the provider default.
+
+**Computers** also supports simulation runs. The simulator uses its own agents and headless machines. Active Notte demo browsers appear while they are attached. Private sign-in windows and their access URLs stay out of the dashboard.
+
+Expand **Full report** to read a completed result inside Bureau Live. The local site fetches it separately from the status feed and clears the view when you collapse it or switch tasks. The underlying files live under `~/Library/Application Support/Bureau Personal/`. Reports are local Markdown files, readable by your OS user. They can contain sensitive excerpts. Delete them there when you no longer need them. Local account grants in that folder are JSON references. No passwords, cookies or GitHub tokens belong in those files.
+
+## Account controls
+
+```sh
+uv run python -m personalagents.bureau.cli personal sites
+uv run python -m personalagents.bureau.cli personal connect notte ALIAS
+uv run python -m personalagents.bureau.cli personal login ALIAS
+uv run python -m personalagents.bureau.cli personal disconnect ALIAS
+uv run python -m personalagents.bureau.cli personal disconnect github
+```
+
+For a supported site, create a dedicated Managed Auth connection in Notte for just that account. Use a separate alias per account. Type the connection ID in the hidden terminal prompt. Bureau checks that the reference exists in the workspace before saving it. The login command asks Notte to verify that single connection with recording and session logging off, then closes the browser. The only permitted action for these connections is sign-in verification. No account is enrolled automatically. Disconnecting removes the local grant. Revoke provider access separately in Notte or GitHub if desired.
+
+Bureau restricts GitHub to fixed read queries. The existing CLI credential can retain wider permissions outside Bureau. Aside notes, titles and model output cannot choose API operations, grant access or submit changes. Personal prompts are held in memory until the job completes. The queue records a generic task label, an opaque ID, status and team activity. If the service stops during a personal task, a new request is needed. Finished files remain on the Mac.

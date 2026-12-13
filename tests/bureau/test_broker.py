@@ -521,3 +521,19 @@ def test_kill_agent_reopens_claimed_task(broker):
     broker.claim(a)
     broker.kill_agent(a)
     assert broker.conn.execute("SELECT status FROM tasks WHERE id=?", (t,)).fetchone()[0] == "open"
+
+
+def test_glm_is_terminal_even_for_flat_helpers(broker):
+    from types import SimpleNamespace
+
+    from personalagents.bureau.tools import run_schemas
+
+    lead, _ = broker.register_agent("lead", model="gpt-6.3-astra")
+    leaf, _ = broker.register_agent("helper", lead, model="bedrock:zai.glm-5")
+    row = broker.conn.execute("SELECT * FROM agents WHERE id=?", (leaf,)).fetchone()
+    tools = run_schemas(SimpleNamespace(broker=broker, settings=SimpleNamespace()), row)
+    assert "delegate" not in {t["function"]["name"] for t in tools}
+    with pytest.raises(ValueError, match="cannot delegate"):
+        broker.delegate(leaf, None, [{"kind": "item", "title": "Unwanted child"}])
+    with pytest.raises(ValueError, match="cannot supervise"):
+        broker.register_agent("executor", leaf)

@@ -10,15 +10,7 @@
 <main id="app">
   <section id="swarm" aria-label="Agent swarm"></section>
   <aside id="notes">
-    <div id="approval" hidden>
-      <strong>Approval requested</strong>
-      <div id="lines"></div>
-      <form id="approve">
-        <input id="code" autocomplete="off" inputmode="numeric" aria-label="Approval code" placeholder="Code" required>
-        <button name="decision" value="YES">Approve</button><button name="decision" value="NO">Decline</button>
-      </form>
-      <p id="message" role="status"></p>
-    </div>
+    <div id="approval" hidden><strong>Awaiting approval</strong></div>
   </aside>
 </main>
 <div id="conn" role="status"></div>
@@ -27,39 +19,13 @@ import {dashboard} from './hive/dashboard.js';
 const $=id=>document.getElementById(id);
 const demo=new URLSearchParams(location.search).get('demo');
 const render=dashboard({preview:!!demo});
-let batch=null,loading=false,timer,lastSeq=0;
+let loading=false,timer,lastSeq=0;
 
 function show(data){
   render(data);
-  const a=data.approval;
-  const pending=a?.status==='pending' && !!a.code;
-  $('approval').hidden=!pending;
-  if(!pending){batch=null;return}
-  if(batch===a.id)return;
-  batch=a.id;
-  $('code').value=String(a.code).match(/\d{3,}/)?.[0]||'';
-  $('message').textContent='';
-  $('lines').replaceChildren(...(a.lines||[]).map(line=>{
-    const p=document.createElement('p');p.textContent=line;return p;
-  }));
-  if($('notes').hidden)$('toggle').click();
+  $('approval').hidden=data.approval?.status!=='pending';
 }
-$('approve').onsubmit=async e=>{
-  e.preventDefault();
-  if(!batch||demo||!e.submitter)return;
-  const decision=e.submitter.value;
-  const code=$('code').value.replace(/^\s*yes\s+/i,'').trim();
-  const body=JSON.stringify({batch_id:batch,decision,code});
-  const buttons=e.target.querySelectorAll('button');
-  buttons.forEach(b=>b.disabled=true);
-  try{
-    const res=await fetch("/v1/approve",{method:"POST",headers:{"Content-Type":"application/json"},body});
-    const result=await res.json();
-    $('message').textContent=res.ok&&result.ok!==false?'Sent.':result.error||'Decision rejected.';
-    schedule();
-  }catch{ $('message').textContent='Unable to send the decision.' }
-  finally{buttons.forEach(b=>b.disabled=false)}
-};
+
 async function load(){
   if(loading)return;
   loading=true;

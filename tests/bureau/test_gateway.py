@@ -359,6 +359,16 @@ async def test_operator_endpoints_refused_for_agent_flows(broker):
         assert (await c.get("/v1/state")).status_code == 200
 
 
+async def test_live_operator_api_is_read_only(broker):
+    channels = type("Approvals", (), {"channels": [type("Channel", (), {"name": "photon"})()]})()
+    state = GatewayState(broker, FakeLLM(), FakeWorld(), channels, BureauSettings(), None, FakeTracer())
+    state.on_run = state.on_stop = lambda *args: pytest.fail("dashboard tried to change a run")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(state)), base_url="http://gw") as c:
+        assert (await c.get("/v1/state")).status_code == 200
+        for path in ("/v1/approve", "/v1/stop", "/v1/run"):
+            assert (await c.post(path, json={})).status_code == 403
+
+
 async def test_approve_expires_batch_after_5_wrong_codes(broker):
     from personalagents.bureau.approval import UIChannel
 

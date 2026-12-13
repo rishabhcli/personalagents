@@ -315,8 +315,6 @@ async def run_bureau(
                 from personalagents.bureau import email_channel as ec
 
                 channels.append(ec.EmailChannel(s, ec.PrimitiveClient(s)))
-        if not any(isinstance(c, UIChannel) for c in channels):
-            channels.append(UIChannel())  # the operator UI is always available
     approvals = ApprovalService(broker, channels)
 
     sb: Any = None

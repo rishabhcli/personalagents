@@ -5,7 +5,7 @@ MODEL ?= openai/gpt-6.3-astra
 TASK ?= pay-rent
 LOAD_ENV := set -a; [ -f .env ] && . ./.env; set +a;
 
-.PHONY: live swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
+.PHONY: personal live swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -57,11 +57,14 @@ clean-vms: ## stop and delete all local smol machines
 
 BUREAU = uv run python -m personalagents.bureau.cli
 
-live: ## Bureau Live: request queue + dashboard on http://localhost:8800 (make live APPROVAL=photon,email,ui)
-	$(LOAD_ENV) $(BUREAU) serve --port $${PORT:-8800} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-photon,email,ui} --lessons auto
+personal: ## Private Bureau Live on this Mac, with iMessage and read-only account tasks
+	BUREAU_EXECUTOR_MODE=browser-payments $(BUREAU) serve --personal --no-email --sandbox smol --swarm-policy tree --approval photon --db runs/imessage-service.db
 
-swarm: ## Bureau swarm run (make swarm SIZE=small SANDBOX=host APPROVAL=ui)
-	$(BUREAU) run --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-ui}
+live: ## Bureau Live: request queue + dashboard on http://localhost:8800 (make live iMessage intake)
+	$(LOAD_ENV) $(BUREAU) serve --swarm-policy $${BUREAU_SWARM_POLICY:-tree} --port $${PORT:-8800} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval photon --lessons auto
+
+swarm: ## Bureau swarm run (make swarm SIZE=small SANDBOX=smol APPROVAL=photon)
+	$(BUREAU) run --swarm-policy $${BUREAU_SWARM_POLICY:-tree} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-photon}
 
 world: ## generate + serve the Bureau world (make world SIZE=small)
 	$(BUREAU) world gen --size $${SIZE:-small}

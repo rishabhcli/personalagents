@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from personalagents.bureau.broker import on_loop
+from personalagents.bureau.broker import is_leaf, on_loop
 
 OUT_LIMIT = 6000
 LOCAL_TOOLS = ("python", "read_file", "finish")
@@ -238,6 +238,8 @@ def run_schemas(state: Any, agent: Any) -> list[dict]:
     if getattr(state, "bill_flow", None) and role in ("lead", "helper"):
         return [state.bill_flow.schema(role), SCHEMAS["finish"]]
     available = schemas(agent["tier"] or role, getattr(state, "bench_scenario", None) is not None)
+    if is_leaf(agent):
+        available = [t for t in available if t["function"]["name"] not in {"delegate", "reallocate", "request_help"}]
     if state.broker.swarm:
         if role == "helper" and agent["task_id"] and state.broker.swarm.task(agent["task_id"])["kind"] == "check":
             return schemas("specialist")

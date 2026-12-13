@@ -16,15 +16,59 @@ const button = (key, title, label = '') => `<button type="button" data-action="$
 const escape = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const set = (element,text) => { if(element.textContent !== text) element.textContent = text; };
 const clamp = (v,lo,hi) => Math.max(lo,Math.min(hi,v));
-const names = {astra:'Astra',soul:'Soul',luna:'Luna',glm5:'GLM5'};
-const sprites = {lead:'astra',captain:'soul',worker:'luna',specialist:'glm5',executor:'glm5',verifier:'astra'};
+const sprites = {tool:'star',lead:'astra',captain:'soul',worker:'luna',specialist:'glm5',executor:'glm5',verifier:'astra'};
 const active = a => ['working','starting','running'].includes(a.status);
+export function job(a) {
+  if(a.machine==='smol microVM'&&a.job&&!a.assignment){
+    if(a.tier==='lead')return a.status==='done'?'Summary':a.history?.[0]?.text?.startsWith('Checking the team')?'Summarizing':'Planning';
+    if(a.tier==='captain')return 'Coverage';
+    if(a.tier==='worker')return 'Prioritizing';
+    if(a.tier==='specialist')return 'Audit';
+  }
+  if(a.job)return a.job;
+  const task=a.task||a.last_task||'';
+  if(a.role==='lead'&&!task)return 'Planner';
+  if(a.role==='verifier')return /pay|bill/i.test(task)?'Receipts':'Verification';
+  if(a.role==='executor')return /pay|bill/i.test(task)?'Payment':/cancel/i.test(task)?'Cancellation':task?'Submission':'Executor';
+  if(a.tier==='specialist'){
+    for(const [re,label] of [[/bank/i,'Transfers'],[/inbox|mail/i,'Receipts'],[/bill/i,'Balance'],
+      [/subscription/i,'Usage'],[/charge/i,'Charges'],[/preview/i,'Preview']])if(re.test(task))return label;
+  }
+  const subject=task.match(/\b[A-Z][a-z]+[A-Z][A-Za-z]+\b/)?.[0];
+  if(subject)return subject;
+  const common=/^(?:a|the|for|to|from|at|of|my|our|your|all|any|and|with|what|this|requested|open|one|check|inspect|find|review|prepare|read|handle|manage|investigate|compare|audit|reconcile|confirm|verify|pay|look|through|only|item|task|area|team|source|evidence|work|new|current|recent|pending|existing|their|active|every|these|each|using|me|out|how|much|still|owe|cut|reduce|match|identify|validate|research|assess|search|resolve|collect|summarize|report|on|an|is|are|can|should|must|do|not|we|that|have|it|you|in|by)$/i;
+  for(const [pattern,label] of [
+    [/github|pull request/i,'GitHub'],[/review request/i,'Reviews'],[/renewal/i,'Renewals'],
+    [/pricing|prices?/i,'Pricing'],[/fees?/i,'Fees'],[/terms/i,'Terms'],[/receipt/i,'Receipts'],
+    [/inbox|mail/i,'Inbox'],[/streaming/i,'Streaming'],[/cloud|news/i,'Services'],
+    [/utility|utilities/i,'Utilities'],[/bank|pending|transfer/i,'Banking'],
+    [/statement|invoice/i,'Statements'],[/disput|fraud|charge/i,'Disputes'],
+    [/insurance/i,'Insurance'],[/power|electric/i,'Power'],[/water/i,'Water'],
+    [/subscri|membership|cancel/i,'Subscriptions'],[/pay|bill/i,'Billing'],
+    [/calendar|schedule/i,'Calendar'],[/merchant/i,'Merchants'],[/audit|verify/i,'Audit']
+  ])if(pattern.test(task))return label;
+  const word=task.match(/[a-z]{3,}/ig)?.find(w=>!common.test(w)&&w.length<=15);
+  if(word)return word[0].toUpperCase()+word.slice(1);
+  if(a.role==='lead')return 'Planning';
+  return a.tier==='captain'?'Coordinator':a.tier==='specialist'?'Analyst':'Research';
+}
 function identify(a) {
   const model = (a.route || a.model || '').split(':').pop();
   const match = /astra|soul|(?:^|-)sol\b|luna|glm[.-]?5/i.exec(model)?.[0].toLowerCase();
   const sprite = match?.includes('sol') ? 'soul' : match?.includes('glm') ? 'glm5' :
-    match || sprites[a.tier || a.role] || 'glm5';
-  return {model,sprite,name:!match && model ? model : names[sprite]};
+    match || sprites[a.tier || a.role] || 'star';
+  return {model,sprite:a.role==='lead'?'star':sprite,name:job(a)};
+}
+function computer(n) {
+  const system=n.machine||(n.vm&&!n.vm.startsWith('host-')?'smol microVM':'Host process');
+  const place=n.vm?[system,n.vm].join(' · '):system;
+  const events=(n.history||[]).slice(0,8).map(e=>{
+    const time=e.ts?new Date(e.ts*1000).toLocaleTimeString([], {hour12:false}):'';
+    return '<li><time>'+escape(time)+'</time><span>'+escape(e.text)+'</span></li>';
+  }).join('');
+  const browser=n.viewer?'Notte cloud':n.assignment||'';
+  return '<section class="h-machine"><b>'+escape(place)+'</b><small>'+escape(browser)+'</small>'+
+    (events?'<ol>'+events+'</ol>':'')+'</section>';
 }
 function oneLine(a, pending) {
   if (a.status === 'starting') return 'Starting up…';
@@ -35,6 +79,11 @@ function oneLine(a, pending) {
   if (latest?.startsWith('Review · ')) return latest.endsWith('final') ? (active(a)?'Checking results':'Reviewed results') : 'Reviewing proposals';
   if (latest?.startsWith('Delegated · ') && a.kids.length) return (active(a)?'Coordinating ':'Coordinated ')+a.kids.length+(a.kids.length===1?' bee':' bees');
   if (latest?.startsWith('Confirmed · ')) return 'Receipt verified';
+  if(a.model && a.machine==='smol microVM'){
+    const model=a.model.split(':').pop().split('-').pop();
+    const label=model==='5'?'GLM-5':model[0].toUpperCase()+model.slice(1);
+    return label+' · '+(active(a)?'Reviewing':a.status==='done'?'Done':a.status);
+  }
   if (latest) return latest;
   if (a.role==='lead') return active(a)?'Planning the work':'Plan complete';
   if (a.task) return a.task;
@@ -49,7 +98,9 @@ function organize(agents) {
   const nodes = new Map(agents.map(a=>[a.id,{...a,...identify(a),kids:[]}]));
   const roots = [];
   for (const n of nodes.values()) {
-    const parent = nodes.get(n.manager_id) || nodes.get(n.parent_id);
+    // Legacy flat runs attached broker-created executors to GLM proposers.
+    // Keep those independent actions separate instead of drawing a fictitious delegation.
+    const parent = [nodes.get(n.manager_id),nodes.get(n.parent_id)].find(p=>p && p.sprite!=='glm5' && p.tier!=='specialist');
     let p = parent;
     while (p && p !== n) p = p.parent;
     if (parent && !p) {
@@ -145,7 +196,7 @@ export class Swarm {
       <div class="h-tools">
         <div class="h-count"></div>
         <div class="h-actions">
-          <div class="h-switch">${button('map','Swarm map','Map')}${button('grid','All agent views','All views')}</div>
+          <div class="h-switch">${button('map','Swarm map','Map')}${button('grid','All agent views','Computers')}</div>
           <div class="h-zoom">${button('minus','Zoom out')}<button type="button" data-action="fit" title="Fit all agents" aria-label="Fit all agents">Fit</button>${button('plus','Zoom in')}</div>
           ${button('pause','Pause motion')}${button('open','Expand swarm')}
         </div>
@@ -297,6 +348,10 @@ export class Swarm {
     const viewers=new Map();
     for(const v of data?.browsers||[]) {
       if(!nodes.has(v.agent_id)) continue;
+      if(data.run?.mode==='personal' && /^personal-[a-f0-9]{24}$/.test(run) && Number.isSafeInteger(v.frame)){
+        viewers.set(v.agent_id,new URL('/api/personal/'+run+'/browser?frame='+v.frame,location.origin).href);
+        continue;
+      }
       try {
         const url = new URL(v.viewer_url);
         if(url.protocol==='https:' && !url.username && !url.password) viewers.set(v.agent_id,url.href);
@@ -304,17 +359,22 @@ export class Swarm {
     }
     let i=0;
     for(const n of nodes.values()) {
-      n.viewer= viewers.get(n.id);
+      n.viewer=viewers.get(n.id);
+      n.readonlyFrame=!!n.viewer && data.run?.mode==='personal';
       n.line=oneLine(n,data?.approval?.status==='pending');
       const item=this.items.get(n.id)||this.create(n,i);
       const {el,line,badge}=item;
       item.n=n;
       el.dataset.state=n.status;
-      el.classList.toggle('h-queen',n.role==='lead');
+      el.dataset.tier=n.tier||n.role;
+      el.dataset.parent=n.parent?.id||'';
+      el.dataset.model=n.model;
+      el.classList.toggle('h-queen',n.role==='lead'&&n.tier!=='tool');
       el.classList.toggle('h-waiting',n.role==='lead'&&data?.approval?.status==='pending');
       el.setAttribute('aria-label',[n.name,n.id,n.tier||n.role,n.status,n.line,n.viewer?'Open browser':'Inspect agent'].join(', '));
       const title=el.querySelector('b');
       set(title,n.name);
+      el.title=[n.name,n.model,n.task||n.last_task,n.line].filter(Boolean).join(' · ');
       const sub=el.querySelector('small');
       if(sub.textContent!==n.line){
         set(sub,n.line);
@@ -330,10 +390,10 @@ export class Swarm {
     const idle=this.get('idle');
     idle.hidden=!!i;
     set(idle.querySelector('strong'),empty);
-    set(idle.querySelector('p'),data?'Waiting for the first bee.':'Send a task in iMessage.');
+    set(idle.querySelector('p'),data?'Waiting for activity.':'Waiting for an iMessage.');
     this.el.classList.toggle('h-empty',!i);
     const count=this.get('count');
-    const label=viewers.size?`<button data-action="grid" title="Show all views">${icon('browser')}${viewers.size} live</button>`:'';
+    const label=viewers.size?`<button data-action="grid" title="Show all views">${icon('browser')}${viewers.size} live</button>`:i>4?`<b>${i} bees</b>`:'';
     if(count.innerHTML!==label)count.innerHTML=label;
     if(this.selected&&!nodes.has(this.selected)) this.selected=null;
     const key=[...viewers.keys()].sort().join(',');
@@ -347,7 +407,8 @@ export class Swarm {
   sprite(item,flying) {
     const {n,img}=item;
     const pose=this.paused?'':(flying||n.status==='starting')?'-flying':active(n)?'-working':'';
-    const src='hive/'+n.sprite+pose+'.webp';
+    const src='hive/'+n.sprite+(n.sprite==='star'?'':pose)+'.webp';
+    img.alt=n.role==='lead'&&n.tier!=='tool'?'Astra hive':'';
     if(img.getAttribute('src')!==src) img.src=src;
   }
   layout(center=false) {
@@ -451,7 +512,7 @@ export class Swarm {
     el.classList.toggle('h-inspect',!!selected && !nodes.get(selected)?.viewer);
     dock.hidden=!(selected||auto||grid);
     el.classList.toggle('h-split',!dock.hidden&&!grid);
-    this.get('dockbar').querySelector('b').textContent=grid?'All agent views':auto?'Live browsers':'Agent view';
+    this.get('dockbar').querySelector('b').textContent=grid?'Computers & browsers':auto?'Live browsers':'Agent view';
     for(const name of ['back','next']) dock.querySelector('[data-action='+name+']').hidden=!selected||nodes.size<2;
     for(const name of ['map','grid']) el.querySelector('[data-action='+name+']').setAttribute('aria-pressed',String(grid===(name==='grid')));
     for(const [id,card] of this.cards) {
@@ -476,22 +537,26 @@ export class Swarm {
       const id=escape(n.id);
       const jump = a=>`<button data-id="${escape(a.id)}">${escape(a.name)} · ${escape(a.id)}</button>`;
       const head=card.querySelector('.h-identity');
-      const content=`<button data-id="${id}" ${selected?'disabled':''}><img src="hive/${n.sprite}.webp" alt=""><span><b>${escape(n.name)} · ${id}</b><small>${escape(n.tier||n.role)} · ${escape(n.status)}</small></span></button>`+
-        (n.viewer?`<a href="${escape(n.viewer)}" target="_blank" rel="noopener noreferrer">Open browser ↗</a>`:'');
+      const content=`<button data-id="${id}" ${selected?'disabled':''}><img src="hive/${n.sprite}.webp" alt=""><span><b>${escape(n.name)} · ${id}</b><small>${escape(n.model||n.tier||n.role)} · ${escape(n.status)}</small></span></button>`+
+        (n.viewer?'<small>Notte · read only</small>':'');
       if(head.markup!==content) {head.innerHTML=content;head.markup=content}
       if(n.viewer && view.firstChild?.src!==n.viewer){
-        const frame=document.createElement('iframe');
+        const frame=document.createElement(n.readonlyFrame?'img':'iframe');
         frame.title='Live browser for '+n.name+' '+n.id;
-        frame.setAttribute('sandbox','allow-scripts allow-same-origin');
+        if(n.readonlyFrame)frame.alt='Latest public page checked by Notte';
+        else frame.setAttribute('sandbox','allow-scripts allow-same-origin');
+        frame.inert=true;
         frame.referrerPolicy='no-referrer';
         frame.src=n.viewer;
         view.replaceChildren(frame);
       }
       const task=n.task||n.last_task;
       const details=card.querySelector('.h-detail');
-      const parent=nodes.get(n.parent_id);
+      const recorded=nodes.get(n.parent_id);
+      const parent=recorded?.sprite==='glm5'||recorded?.tier==='specialist'?null:recorded;
       const info=`<strong>${escape(n.line)}</strong>`+
         (selected&&task&&task!==n.line?`<p>${escape(task)}</p>`:'')+
+        computer(n)+
         (selected?`<div class="h-family">${parent?'<span>Spawned by '+jump(parent)+'</span>':''}
           ${n.parent&&parent!==n.parent?'<span>Managed by '+jump(n.parent)+'</span>':''}
           ${n.kids.length?'<span>Subagents '+n.kids.map(jump).join(' ')+'</span>':''}</div>`:'')+

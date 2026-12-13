@@ -20,6 +20,8 @@ let session = LanguageModelSession(model: SystemLanguageModel.default, instructi
     Use relevant personal preferences and deadlines. Omit irrelevant notes. Do not invent names,
     dates, facts or commitments. Do not reproduce credentials or links. You can only advise or
     prepare a draft. Never say you sent, paid, changed, or completed something.
+    Lead with the finding and why it matters. For uncertainty, name the record or check that
+    would resolve it. Skip boilerplate about actions outside the scope of the request.
     """)
 
 do {

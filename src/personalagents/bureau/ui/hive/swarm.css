@@ -16,6 +16,8 @@
   border-radius:22px;padding:6px;background:#fffefaeb;border:1px solid #fffc;
   box-shadow:0 3px 16px #364f4521,0 2px 4px #3c514418;backdrop-filter:blur(12px);z-index:3}
 .h-count:empty {display:none}
+.h-count b {padding:0 9px;color:#2c5849;white-space:nowrap}
+@media(max-width:370px){.h-count b {display:none}}
 .h-actions {gap:3px}
 .h-switch {gap:2px}
 .h-tools button,.h-dockbar button {justify-content:center;gap:6px;min-width:30px;height:35px;padding:0 8px;border-radius:15px}
@@ -82,7 +84,13 @@
 .h-home img {height:100%;pointer-events:none;animation:h-shine 4s ease-in-out infinite}
 .h-queen .h-portrait {background:url(star.webp) center / 110% no-repeat;isolation:isolate}
 .h-bee.h-queen:is(:focus-visible,[aria-pressed=true]) .h-portrait:before {inset:-4%;background:transparent}
-.h-queen .h-portrait img {position:absolute;width:57%;height:57%;bottom:-1%;right:-5%}
+.h-queen .h-portrait img {visibility:hidden}
+.h-queen .h-portrait {background-size:100%}
+.h-bee[data-tier=tool] .h-portrait {width:58px;height:58px;border-radius:18px;background:#fffdf1;display:grid;place-items:center;box-shadow:0 3px 9px #6054311a}
+.h-bee[data-tier=tool] .h-portrait img {display:none}
+.h-bee[data-tier=tool] .h-portrait:before {content:'✓';font-size:25px;color:#28715a}
+.h-bee[data-tier=tool][data-state=working] .h-portrait:before {content:'…'}
+.h-bee[data-tier=tool][data-state=failed] .h-portrait:before {content:'!';color:#be3a2e}
 .h-queen .h-portrait:after,.h-home:after {
   content:"";position:absolute;inset:0;pointer-events:none;
   background:radial-gradient(circle at 14% 29%,#fff 0 1.3%,#ffd857 1.6%,transparent 4%),
@@ -122,7 +130,7 @@
 .h-identity b {font-size:16px}
 .h-identity small {display:block;color:#526465;text-transform:capitalize}
 .h-identity a {color:#14675e;font-weight:600;font-size:13px}
-.h-view iframe {display:block; width:100%;aspect-ratio:16/10; border:1px solid #dde4df;border-radius:8px; margin:8px 0}
+.h-view iframe {pointer-events:none;display:block; width:100%;aspect-ratio:16/10; border:1px solid #dde4df;border-radius:8px; margin:8px 0}
 .h-detail p {margin:4px 0;color:#415859}
 .h-meta {margin:8px 0;font-size:12px;color:#5a6968}
 .h-family {display:flex;flex-wrap:wrap;gap:3px 12px;font-size:12px;margin-top:6px}
@@ -183,3 +191,20 @@
   .h-dense:not(.h-tiny) .h-bee small {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;text-wrap:balance;line-height:19px}
   .h-zoom {padding:0 2px;margin:0 1px}
 }
+
+/* Read-only activity for the actual host, VM or browser attached to each task. */
+.h-machine {background:#183334;color:#f0faf4;padding:10px 12px;border-radius:10px;margin:9px 0 0;
+  font:12px/1.5 ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}
+.h-machine b {display:block;color:#e2f4eb;font-size:12px}
+.h-machine small {display:block;color:#accac8;font-size:11px}
+.h-machine ol {padding:8px 0 0;margin:7px 0 0;list-style:none;border-top:1px solid #ffffff30}
+.h-machine li {display:flex;gap:10px;padding:2px 0}
+.h-machine time {color:#95d2bc;white-space:nowrap}
+.hive.h-inspect .h-dock {max-height:34vh}
+.h-inspect .h-detail {flex:1}
+.h-grid .h-machine {max-height:195px;overflow:auto}
+@media(max-width:800px) {
+  .hive.h-inspect .h-dock {max-height:180px}
+}
+.h-view>img {display:block;width:100%;max-height:48vh;object-fit:contain;border-radius:10px}
+.h-browsers .h-view>img {height:100%;max-height:100%}

@@ -12,7 +12,11 @@ def test_ui_page_wiring():
     assert 'id="swarm"' in UI
     assert 'fetch("/v1/state")' in UI
     assert 'new EventSource("/v1/events' in UI
-    assert '"/v1/approve"' in UI and "batch_id" in UI and "code" in UI
+    live = (HERE.parent.parent / "src/personalagents/bureau/ui/live.html").read_text()
+    for page in (UI, live):
+        for marker in ("<form", "<input", "<textarea", "/v1/approve", "/v1/run", "/v1/stop", "POST", "window.open"):
+            assert marker not in page
+    assert 'id="report"' in live and "/report" in live
     assert "demo" in UI
 
 

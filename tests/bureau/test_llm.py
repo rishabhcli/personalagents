@@ -357,3 +357,16 @@ def test_concurrent_compute_holds(tmp_path):
     ledger.reserve("bedrock", 0.5, True)
     ledger.settle(ticket, 0.01)
     assert ledger.reserve("bedrock", 1, False)
+
+
+@pytest.mark.anyio
+async def test_glm_available_without_explicit_high_effort():
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json=cc_body("ok"))
+
+    router, _ = make_router(handler, swarm_policy="tree", glm_high_verified=False)
+    await router.chat("a4", "specialist", [{"role": "user", "content": "inspect"}], TOOLS)
+    assert calls[0]["model"] == "zai.glm-5" and "reasoning_effort" not in calls[0]

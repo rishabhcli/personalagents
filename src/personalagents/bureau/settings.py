@@ -121,7 +121,7 @@ class BureauSettings:
                 "lead": ("xhigh", 6000, 100),
                 "captain": ("medium", 3200, 60),
                 "worker": ("low", 2400, 45),
-                "specialist": ("high", 2400, 45),
+                "specialist": ("high" if self.glm_high_verified else None, 2400, 45),
                 "verifier": ("low", 1800, 45),
                 "executor": (None, 1200, 35),
             }[tier]

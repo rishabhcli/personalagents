@@ -51,7 +51,7 @@ def test_agent_focus_and_browser_lifecycle():
         render()
         bees = page.locator(".h-bee")
         expect(bees).to_have_count(4)
-        for i, name in enumerate(["Astra", "Soul", "Luna", "GLM5"]):
+        for i, name in enumerate(["Planner", "Coordinator", "Research", "Executor"]):
             expect(bees.nth(i)).to_contain_text(name)
             assert "-flying" not in bees.nth(i).locator("img").get_attribute("src")
             if i:
@@ -60,8 +60,8 @@ def test_agent_focus_and_browser_lifecycle():
         agents[2].update(manager_id="a1", history=[{"ts": 3, "text": "Checking the statement"}])
         state["browsers"] = [{"agent_id": f"a{i}", "viewer_url": f"https://viewer.test/{i}"} for i in (3, 4)]
         render()
-        expect(page.locator(".h-family:visible")).to_contain_text("Spawned by Soul · a2")
-        expect(page.locator(".h-family:visible")).to_contain_text("Managed by Astra · a1")
+        expect(page.locator(".h-family:visible")).to_contain_text("Spawned by Coordinator · a2")
+        expect(page.locator(".h-family:visible")).to_contain_text("Managed by Planner · a1")
         expect(bees.nth(2)).to_contain_text("Checking the statement")
         expect(page.locator("iframe:visible")).to_have_attribute("src", "https://viewer.test/3")
         for _ in range(3):
@@ -136,4 +136,198 @@ def test_live_dashboard_keeps_the_map_and_public_notes_visible():
         expect(page.locator(".h-dock")).to_be_in_viewport()
         expect(page.locator(".h-queen")).to_be_in_viewport()
         expect(page.locator("#thoughts")).to_be_in_viewport()
+        browser.close()
+
+
+def test_personal_dashboard_shows_real_task_labels_and_machine_activity():
+    import json
+
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = p.chromium.launch()
+        page = browser.new_page(reduced_motion="reduce")
+        errors, queued = [], []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.route("http://local.test/", lambda r: r.fulfill(path=UI / "live.html"))
+        page.route("http://local.test/hive/*", lambda r: r.fulfill(path=UI / "hive" / r.request.url.split("/")[-1]))
+        req = {"id": 1, "run_id": "personal-" + "f" * 24, "text": "Find bill clues in Aside", "status": "done"}
+        snapshot = {"type": "snapshot", "requests": [req], "channels": {"personal": True}}
+        page.route(
+            "http://local.test/api/events",
+            lambda r: r.fulfill(content_type="text/event-stream", body="data: " + json.dumps(snapshot) + "\n\n"),
+        )
+
+        def report(route):
+            queued.append(route.request.method)
+            route.fulfill(json={"report": "# Results\n- [ ] Verify the statement\n<img src=bad>"})
+
+        page.route("http://local.test/api/personal/*/report", report)
+        page.route(
+            "http://local.test/api/runs/*",
+            lambda r: r.fulfill(
+                json={
+                    "run": {"id": req["run_id"], "status": "done", "mode": "personal"},
+                    "agents": [
+                        {"id": "planner", "role": "lead", "job": "Planner", "status": "done", "machine": "This Mac"},
+                        {
+                            "id": "memory",
+                            "role": "helper",
+                            "parent_id": "planner",
+                            "job": "Memory",
+                            "machine": "This Mac",
+                            "status": "done",
+                            "history": [{"text": "Read 5 sources."}],
+                        },
+                    ],
+                    "steps": [{"job": "Planner", "text": "Check the latest inbox records.", "status": "done"}],
+                    "has_result": True,
+                }
+            ),
+        )
+        page.goto("http://local.test/")
+        assert not page.locator("form,input,textarea,[contenteditable=true]").count()
+        assert not queued
+        expect(page.locator("#thoughts")).to_contain_text("Check the latest inbox records.")
+        width = page.locator("#notes").bounding_box()["width"]
+        page.locator("#report summary").click()
+        expect(page.locator("#report article")).to_contain_text("Verify the statement")
+        assert page.locator("#notes").bounding_box()["width"] > width
+        assert not page.locator("#report article img").count()
+        page.locator("#report summary").click()
+        expect(page.locator("#report article")).to_be_empty()
+        assert page.locator("#notes").bounding_box()["width"] == width
+        expect(page.locator(".h-bee b")).to_have_text(["Planner", "Memory"])
+        page.locator("#machines").click()
+        expect(page.locator(".h-machine").last).to_contain_text("This Mac")
+        expect(page.locator(".h-machine").last).to_contain_text("Read 5 sources.")
+        assert queued == ["GET"]
+        for width in (1280, 390):
+            page.set_viewport_size({"width": width, "height": 844})
+            expect(page.locator("#report")).to_be_in_viewport()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert not errors
+        browser.close()
+
+
+def test_sponsor_chain_shows_the_hive_tasks_and_public_explanations():
+    import json
+
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = p.chromium.launch()
+        page = browser.new_page(reduced_motion="reduce")
+        page.route("http://local.test/", lambda r: r.fulfill(path=UI / "live.html"))
+        page.route("http://local.test/hive/*", lambda r: r.fulfill(path=UI / "hive" / r.request.url.split("/")[-1]))
+        req = {"id": 1, "status": "done", "run_id": "personal-" + "1" * 24}
+        snapshot = {"type": "snapshot", "requests": [req], "channels": {"personal": True}}
+        page.route(
+            "http://local.test/api/events",
+            lambda r: r.fulfill(content_type="text/event-stream", body="data: " + json.dumps(snapshot) + "\n\n"),
+        )
+        tiers = ["lead", "captain", "worker", "specialist"]
+        models = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "zai.glm-5"]
+        summary = "Three clues came from old notes. Check current statements before acting."
+        agents = [
+            {
+                "id": tier,
+                "tier": tier,
+                "parent_id": tiers[i - 1] if i else None,
+                "model": models[i],
+                "machine": "smol microVM",
+                "job": ["Billing", "Sources", "Statements", "Balances"][i],
+                "role": "lead" if not i else "helper",
+                "status": "done",
+                "history": [{"text": ["Summary ready", "Read matching notes", "Check statements", "Counts agree"][i]}],
+            }
+            for i, tier in enumerate(tiers)
+        ]
+        view = {
+            "run": {"id": req["run_id"], "status": "done", "mode": "personal"},
+            "agents": agents,
+            "review": summary,
+            "has_result": True,
+        }
+        page.route("http://local.test/api/runs/*", lambda r: r.fulfill(json=view))
+        page.goto("http://local.test/")
+        expect(page.locator("#reasoning")).to_contain_text(summary)
+        expect(page.locator(".h-bee b")).to_have_text(["Summary", "Coverage", "Prioritizing", "Audit"])
+        expect(page.locator(".h-queen img")).to_have_attribute("src", "hive/star.webp")
+        expect(page.locator(".h-queen img")).to_be_hidden()
+        assert page.locator(".h-bee").evaluate_all("bees=>bees.map(b=>b.dataset.parent)") == ["", *tiers[:3]]
+        expect(page.locator("#team")).to_contain_text("Counts agree")
+        page.locator("#team button").last.click()
+        expect(page.locator(".h-family:visible")).not_to_contain_text("Subagents")
+        page.get_by_role("button", name="Close agent views").click()
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(page.locator("#reasoning")).to_be_in_viewport()
+        expect(page.locator(".h-queen")).to_be_in_viewport()
+        browser.close()
+
+
+def test_parallel_review_shows_the_complete_tree_and_grouped_findings():
+    import json
+
+    from personalagents.bureau.personal.review import BRANCHES
+
+    agents = []
+
+    def agent(name, tier, parent=None):
+        agents.append(
+            {
+                "id": name,
+                "job": name,
+                "tier": tier,
+                "parent_id": parent,
+                "role": "helper" if parent else "lead",
+                "assignment": f"Check {name}",
+                "status": "done",
+                "machine": "smol microVM",
+                "history": [{"text": f"{name} finding"}],
+            }
+        )
+
+    agent("Summary", "lead")
+    for captain, _, tasks in BRANCHES["Billing"]:
+        agent(captain, "captain", "Summary")
+        for worker, _, specialist, _ in tasks:
+            agent(worker, "worker", captain)
+            agent(specialist, "specialist", worker)
+    req = {"id": 1, "status": "done", "run_id": "personal-" + "2" * 24}
+    view = {
+        "run": {"id": req["run_id"], "status": "done", "mode": "personal", "objective": "Bill review"},
+        "agents": agents,
+        "review": "Check the latest statements for the three billing leads.",
+        "steps": [{"job": "Memory", "text": "Read the matching notes.", "status": "done"}],
+        "has_result": True,
+    }
+    snapshot = {"type": "snapshot", "requests": [req]}
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = p.chromium.launch()
+        page = browser.new_page(reduced_motion="reduce")
+        page.route("http://local.test/", lambda r: r.fulfill(path=UI / "live.html"))
+        page.route("http://local.test/hive/*", lambda r: r.fulfill(path=UI / "hive" / r.request.url.split("/")[-1]))
+        page.route(
+            "http://local.test/api/events",
+            lambda r: r.fulfill(content_type="text/event-stream", body="data: " + json.dumps(snapshot) + "\n\n"),
+        )
+        page.route("http://local.test/api/runs/*", lambda r: r.fulfill(json=view))
+        page.goto("http://local.test/")
+        expect(page.locator(".h-bee")).to_have_count(16)
+        expect(page.locator(".h-count")).to_have_text("16 bees")
+        expect(page.locator("#team > button b")).to_have_text(["Discovery", "Statements", "Payments"])
+        expect(page.locator("#team details")).to_have_count(3)
+        expect(page.locator("#team button:visible")).to_have_count(3)
+        page.locator("#team summary").first.click()
+        expect(page.locator("#team details[open] button b")).to_have_text(["Sources", "Scope", "Matches", "Coverage"])
+        expect(page.locator(".h-bee[data-parent=Sources] b")).to_have_text("Scope")
+        assert not page.locator("form,input,textarea,a[target=_blank],[contenteditable=true]").count()
+        for width in (1280, 390):
+            page.set_viewport_size({"width": width, "height": 844})
+            expect(page.locator(".h-queen")).to_be_in_viewport()
+            expect(page.locator(".h-bee").last).to_be_in_viewport()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         browser.close()

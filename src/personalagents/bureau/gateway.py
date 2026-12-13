@@ -444,6 +444,8 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
                 return {"wait": 0.15}
             task = b.swarm.task(agent["task_id"])
             if b.swarm.tree:
+                if b.swarm.start_check(agent, task):
+                    return {"wait": 0.15}
                 brief = {"task": _task_view(task), **b.swarm.brief(agent)}
                 prompt = "specialist" if task["kind"] == "check" else agent["tier"]
                 return _assignment(state, agent, _prompt("team_rules", prompt), json.dumps(brief), HELPER_TURNS)
@@ -712,6 +714,9 @@ def create_app(state: GatewayState) -> FastAPI:
         if state.identity_for_port is not None and request.client is not None:
             if state.identity_for_port(request.client.port) is not None:
                 raise HTTPException(403, "agents cannot use operator endpoints")
+        # Only explicit test/CLI UI channels have an operator API. Live runs are observation only.
+        if request.method == "POST" and state.ui_channel() is None:
+            raise HTTPException(403, "read-only dashboard")
 
     async def body(request: Request) -> dict:
         try:

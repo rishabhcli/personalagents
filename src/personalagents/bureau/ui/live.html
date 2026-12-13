@@ -10,7 +10,8 @@
 <main id="app" aria-label="BUREAU LIVE">
   <section id="swarm" aria-label="Agent swarm"></section>
   <aside id="notes">
-    <div id="approval" hidden><strong>Approval requested</strong><p id="channel"></p><a id="operator" target="_blank" rel="noopener">Review in Mission Control ↗</a></div>
+    <div id="approval" hidden><strong>Awaiting iMessage approval</strong></div>
+    <details id="report" hidden><summary>Full report</summary><article></article></details>
   </aside>
 </main>
 <div id="conn" role="status"></div>
@@ -18,19 +19,48 @@
 import {dashboard} from './hive/dashboard.js';
 const render=dashboard({live:true});
 const $=id=>document.getElementById(id);
-let requests=new Map(),active=null,selected=null,follow=true,gateway='',view=null;
+let requests=new Map(),active=null,selected=null,follow=true,view=null;
 let timeout,controller,loadedRun=null;
 const current=()=>requests.get(selected);
+const report=$('report'), article=report.querySelector('article');
+let reportFetch;
+function clearReport(){
+  reportFetch?.abort();
+  report.open=false;
+  article.replaceChildren();
+}
+function reportBody(markdown){
+  const body=document.createDocumentFragment();
+  for(const raw of markdown.split('\n')){
+    const line=raw.trim();
+    if(!line)continue;
+    const row=document.createElement(line.startsWith('## ')?'h4':line.startsWith('# ')?'h3':'p');
+    if(line.startsWith('- [ ] '))row.className='task';
+    // Render untrusted Markdown as plain text, preserving the GitHub item reference.
+    const plain=line.replace(/^(?:##? |[-] (?:\[ \] )?)/,'').replaceAll('**','').replace(/\\([\\[\]<>!\x60*_~|&])/g,'$1');
+    const link=/\[([\w.-]+\/[\w.-]+#\d+)\]\((https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+)\)/.exec(plain);
+    row.textContent=link&&row.className==='task'?plain.replace(link[0],link[1]):plain;
+    body.append(row);
+  }
+  article.replaceChildren(body);
+}
+report.ontoggle=async ()=>{
+  if(!report.open){reportFetch?.abort();article.replaceChildren();return}
+  const id=loadedRun;
+  reportFetch=new AbortController();
+  const {signal}=reportFetch;
+  article.textContent='Loading report…';
+  try{
+    const res=await fetch('/api/personal/'+encodeURIComponent(id)+'/report',{headers:{'X-Bureau':'report'},signal,cache:'no-store'});
+    if(!res.ok)throw Error();
+    const data=await res.json();
+    if(id===loadedRun&&report.open&&!signal.aborted)reportBody(data.report);
+  }catch{if(!signal.aborted)article.textContent='Report unavailable.'}
+};
 function show(){
   render(view,current());
-  const a=view?.approval;
-  $('approval').hidden=a?.status!=='pending';
-  if(!$('approval').hidden){
-    const via=a.channel||'';
-    $('channel').textContent=via.includes('photon')?'Reply in iMessage to continue.':via.includes('email')?'Reply by email to continue.':'Review the request to continue.';
-    $('operator').hidden=!gateway||!via.includes('ui')||active?.request_id!==selected;
-    $('operator').href=gateway;
-  }
+  report.hidden=!view?.has_result;
+  $('approval').hidden=view?.approval?.status!=='pending';
 }
 function choose(id,track){
   selected=id;follow=track;
@@ -44,7 +74,7 @@ function refresh(force=false){
   $('history').hidden=!list.length;
   $('requests').replaceChildren(...list.map(r=>{
     const b=document.createElement('button');
-    b.textContent=r.text;
+    b.textContent='#'+r.id+' · '+r.text;
     b.setAttribute('aria-pressed',String(selected===r.id));
     b.onclick=()=>choose(r.id,r.id===(active?.request_id??list[0]?.id));
     return b;
@@ -52,7 +82,7 @@ function refresh(force=false){
   const run=current()?.run_id||null;
   if(run!==loadedRun||force){
     controller?.abort();clearTimeout(timeout);
-    if(run!==loadedRun)view=null;
+    if(run!==loadedRun){view=null;clearReport()}
     loadedRun=run;
     if(run)poll(run);
   }
@@ -86,9 +116,10 @@ es.onmessage=e=>{
   if(ev.type==='snapshot')requests=new Map(ev.requests.map(r=>[r.id,r]));
   if(ev.type==='request')requests.set(ev.request.id,ev.request);
   if(ev.type==='snapshot'||ev.type==='status'){
-    active=ev.active;gateway=ev.gateway_url;
+    active=ev.active;
   }
-  if(ev.type!=='reply')refresh(ev.type==='snapshot'||(ev.type==='request'&&ev.request.id===selected));
+  refresh(ev.type==='snapshot'||(ev.type==='request'&&ev.request.id===selected)||
+    (ev.type==='progress'&&ev.id===selected));
 };
 </script>
 </body>
