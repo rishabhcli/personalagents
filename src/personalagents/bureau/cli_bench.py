@@ -23,7 +23,7 @@ def _bench_group(sub: argparse._SubParsersAction) -> None:
 def _bench(a: argparse.Namespace) -> int:
     from personalagents.bureau import bench
 
-    ids = a.task or bench.public_ids()
+    ids = list(dict.fromkeys([*(a.task or bench.public_ids()), *a.held_out]))
     held = set(a.held_out) | bench.HELD_OUT
     results = asyncio.run(bench.run_bench(ids, a.k, held))
     print(bench.render_markdown(results, held))

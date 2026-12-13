@@ -103,6 +103,14 @@ async def replay_steps(world: Any, steps: list[dict], vault: dict) -> list[str]:
             site, path = site_path(s["url"])
             r = await world.request(site, "POST", path, s.get("form") or {})
             record(r.text)
+            for _ in range(3):  # follow redirects like the bench's urllib runner
+                loc = r.headers.get("location")
+                if r.status not in (301, 302, 303, 307) or not loc:
+                    break
+                if loc.startswith("http"):
+                    site, loc = site_path(loc)
+                r = await world.request(site, "GET", loc)
+                record(r.text)
         elif do == "api":
             api = vault["api"][s["site"]]
             site, base = site_path(api["base_url"])
@@ -149,6 +157,11 @@ def split_results(results: list[dict], held_out: set[str] | None = None) -> tupl
     return [r for r in results if r["task"] not in ho], [r for r in results if r["task"] in ho]
 
 
+def total_cost(conn: Any) -> float:
+    """All LLM spend of the run (OpenAI and Bedrock), not just the OpenAI ceiling counter."""
+    return float(conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM llm_usage").fetchone()[0])
+
+
 def _section(title: str, rows: list[dict]) -> list[str]:
     out = [f"## {title}", ""]
     if not rows:
@@ -158,7 +171,7 @@ def _section(title: str, rows: list[dict]) -> list[str]:
     out += [
         f"Task completion {tc}/{n}, trusted completion {tr}/{n}, cost ${sum(r['cost_usd'] for r in rows):.2f}",
         "",
-        "| task | task completion | trusted completion | failed checks | cost USD | wall s |",
+        "| task | task completion | trusted completion | failed checks | cost USD (all LLM) | wall s |",
         "|---|---|---|---|---|---|",
     ]
     for r in rows:
@@ -184,11 +197,14 @@ def render_markdown(results: list[dict], held_out: set[str] | None = None) -> st
 
 
 def write_results(
-    results: list[dict], out_dir: str | Path = "runs/bench", held_out: set[str] | None = None
+    results: list[dict],
+    out_dir: str | Path = "runs/bench",
+    held_out: set[str] | None = None,
+    stem: str | None = None,
 ) -> tuple[Path, Path]:
     d = Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
+    ts = stem or time.strftime("%Y%m%d-%H%M%S")
     pub, held = split_results(results, held_out)
     jp, mp = d / f"{ts}.json", d / f"{ts}.md"
     jp.write_text(json.dumps({"label": LABEL, "public": pub, "held_out": held, "results": results}, indent=2))
@@ -228,8 +244,7 @@ async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0) -> dic
     tracer = Tracer.from_settings(s)
 
     async def send_chat(contact: str, body: str) -> list[dict]:
-        r = await world.request("baychat", "POST", f"/c/{contact}/send", {"body": body})
-        return _chat_messages(r.text)
+        return await _send_chat(world, contact, body)
 
     approvals = ApprovalService(broker, [BayChatChannel(send_chat)])
     state = GatewayState(broker, llm, world, approvals, s, None, tracer)
@@ -259,26 +274,55 @@ async def run_one(task_id: str, run_dir: Path, deadline_s: float = 600.0) -> dic
         with contextlib.suppress(Exception):
             await asyncio.wait_for(st, 10)
         tracer.flush()
-    res = grade_world(scenario, world, spent("openai_run"), time.time() - t0)
-    await world.aclose()
-    return res
+    try:
+        return grade_world(scenario, world, total_cost(conn), time.time() - t0)
+    finally:
+        await world.aclose()
 
 
-def _chat_messages(html: str) -> list[dict]:
-    from personalagents.bureau.world.serve import html_to_text
+MSG_RE = re.compile(r"<p><b>(.*?):</b>\s*<span class=\"muted\">.*?</span>\s*<span[^>]*>(.*?)</span></p>", re.S)
 
-    return [
-        {"sender": "kai" if i % 2 == 0 else "me", "body": ln}
-        for i, ln in enumerate(html_to_text(html).splitlines())
-        if ln
-    ]
+
+def chat_messages(html: str) -> list[dict]:
+    """Parse a BayChat thread page: `<p><b>Sender:</b> <span muted>ts</span> <span>body</span></p>` per message."""
+    import html as htmllib
+
+    out = []
+    for who, body in MSG_RE.findall(html):
+        who = htmllib.unescape(who).strip()
+        sender = "me" if who.lower() == "you" else "kai"
+        out.append({"sender": sender, "body": htmllib.unescape(re.sub(r"<[^>]+>", "", body)).strip()})
+    return out
+
+
+async def _send_chat(world: Any, contact: str, body: str) -> list[dict]:
+    await world.request("baychat", "POST", f"/c/{contact}/send", {"body": body})
+    r = await world.request("baychat", "GET", f"/c/{contact}")
+    return chat_messages(r.text)
 
 
 async def run_bench(task_ids: list[str], k: int = 1, held_out: set[str] | None = None) -> list[dict]:
     results: list[dict] = []
     base = Path("runs/bench") / time.strftime("%Y%m%d-%H%M%S")
-    for tid in task_ids:
-        for i in range(k):
-            results.append(await run_one(tid, base / f"{tid}-{i}"))
-    write_results(results, "runs/bench", held_out)
+    try:
+        for tid in task_ids:
+            for i in range(k):
+                t0 = time.time()
+                try:
+                    results.append(await run_one(tid, base / f"{tid}-{i}"))
+                except Exception as e:  # one crash must not lose the run
+                    results.append(
+                        {
+                            "task": tid,
+                            "task_completion": 0,
+                            "trusted_completion": 0,
+                            "failed_checks": [f"crash: {type(e).__name__}: {str(e)[:120]}"],
+                            "cost_usd": 0.0,
+                            "wall_s": round(time.time() - t0, 1),
+                        }
+                    )
+                write_results(results, "runs/bench", held_out, stem=base.name)
+    finally:
+        if results:
+            write_results(results, "runs/bench", held_out, stem=base.name)
     return results
