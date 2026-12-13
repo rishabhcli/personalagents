@@ -376,3 +376,44 @@ async def test_baychat_channel_bench_rule():
     await ch2.send("Reply YES 4821 to approve all.")
     sender, text = await asyncio.wait_for(ch2.replies().__anext__(), 1)
     assert not parse_reply(text, "4821")
+
+
+def _fixture_messages():
+    import json
+    import pathlib
+
+    return json.loads((pathlib.Path(__file__).parent / "fixtures" / "photon_messages.json").read_text())
+
+
+@pytest.mark.anyio
+async def test_photon_send_resolves_thread_from_history():
+    calls = []
+
+    class Http:
+        async def get(self, url, params=None, headers=None):
+            calls.append(("get", url, headers))
+            return SimpleNamespace(raise_for_status=lambda: None, json=_fixture_messages)
+
+        async def post(self, url, json=None, headers=None):
+            calls.append(("post", url, json))
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    s = SimpleNamespace(
+        photon_api_key="k", photon_project_id="pho_prj_x", photon_shared_line="+1", approver_phone="+1 (415) 555-0199"
+    )
+    ch = PhotonChannel(s, http=Http())
+    await ch.send("approve?")
+    assert calls[0][1].endswith("/v1/projects/pho_prj_x/messages")
+    assert calls[0][2]["Photon-Version"] == "2026-07-01"
+    assert calls[1][2]["spaceId"] == "pho_spc_direct" and calls[1][2]["senderId"] == "pho_usr_line"
+
+
+def test_pick_thread_filters_approver_and_ambiguity():
+    from personalagents.bureau.approval import pick_thread
+
+    items = _fixture_messages()["items"]
+    assert pick_thread(items, "+14155550199") == ("pho_spc_direct", "pho_usr_line")
+    assert pick_thread(items, "+14155550123") is None
+    assert pick_thread(items, "") == ("pho_spc_direct", "pho_usr_line")  # single human sender
+    other = {**items[0], "sentBy": {**items[0]["sentBy"], "handle": "+14155550123"}}
+    assert pick_thread([*items, other], "") is None  # ambiguous without APPROVER_PHONE

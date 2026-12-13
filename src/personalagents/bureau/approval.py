@@ -152,6 +152,33 @@ def _sender_str(sent_by: Any) -> str:
     return str(sent_by or "")
 
 
+def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tuple[str, str] | None:
+    """(space_id, our_sender_id) from the newest inbound message of the approver, or None."""
+    cands: dict[str, tuple[str, str]] = {}  # approver handle -> (space, sender), first (newest-first or not)
+    best: tuple[str, tuple[str, str]] | None = None
+    for m in items:
+        sent_by = m.get("sentBy") or {}
+        space = (m.get("space") or {}).get("id")
+        ours = (m.get("receivedBy") or {}).get("id")
+        if not (space and ours) or sent_by.get("kind") == "agent":
+            continue
+        who = _sender_str(sent_by.get("handle") or sent_by)
+        if approver_phone:
+            if not _same_phone(who, approver_phone):
+                continue
+        elif (m.get("space") or {}).get("kind") not in (None, "direct"):
+            continue
+        stamp = str(m.get("createdAt") or "")
+        cands.setdefault(who, (space, ours))
+        if best is None or stamp > best[0]:
+            best = (stamp, (space, ours))
+    if best is None:
+        return None
+    if not approver_phone and len(cands) != 1:
+        return None
+    return best[1]
+
+
 class PhotonChannel:
     """iMessage over Photon's shared line. Only APPROVER_PHONE is accepted.
 
@@ -214,6 +241,8 @@ class PhotonChannel:
     # -- network
     async def send(self, text: str) -> None:
         if not (self.space_id and self.sender_id):
+            await self.resolve_thread()
+        if not (self.space_id and self.sender_id):
             raise RuntimeError("Photon thread not open: text the line from the approver's phone first")
         headers = {
             "Authorization": f"Bearer {self._s.photon_api_key}",
@@ -230,6 +259,33 @@ class PhotonChannel:
             f"{self._base}/v1/projects/{self._s.photon_project_id}/messages", json=body, headers=headers
         )
         resp.raise_for_status()
+
+    async def resolve_thread(self) -> bool:
+        """Learn (space_id, sender_id) from the newest inbound message in Photon's history.
+
+        A fresh process (e.g. `bureau run` spawned by the service) has seen no live event, but the
+        approver's earlier text is still in `GET /messages`. Inbound items carry `space.id`,
+        `receivedBy.id` (our line) and `sentBy.handle`. With APPROVER_PHONE set we match on it; without,
+        we accept a single distinct human sender in direct spaces (ambiguity => stay unresolved).
+        """
+        headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
+        http = self._http or _new_http()
+        try:
+            resp = await http.get(
+                f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
+                params={"limit": 50},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items") or []
+        except Exception as e:  # network/shape trouble => caller raises the friendly error
+            log.warning("photon: thread lookup failed: %s", type(e).__name__)
+            return False
+        found = pick_thread(items, self._s.approver_phone or "")
+        if not found:
+            return False
+        self.space_id, self.sender_id = found
+        return True
 
     async def start(self) -> None:
         """Connect Socket.IO and feed `handle_event` (needs real credentials; not used in tests)."""
