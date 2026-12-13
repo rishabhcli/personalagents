@@ -9,7 +9,14 @@ from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 _READONLY_RE = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
-_FORBIDDEN_RE = re.compile(r"token_hash", re.IGNORECASE)
+_DENIED_COLUMNS = {("approvals", "code"), ("approvals", "batch_hash"), ("agents", "token_hash")}
+
+
+def _authorizer(action, arg1, arg2, dbname, source):
+    if action == sqlite3.SQLITE_READ and (arg1, arg2) in _DENIED_COLUMNS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
 
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, kind)",
@@ -50,8 +57,6 @@ def readonly_rows(
         raise ValueError("only SELECT or WITH queries are allowed")
     if ";" in stripped:
         raise ValueError("a single statement only")
-    if _FORBIDDEN_RE.search(stripped):
-        raise ValueError("token_hash is not readable")
     row = conn.execute("PRAGMA database_list").fetchone()
     db_file = row["file"] if row is not None else ""
     if not db_file:
@@ -60,6 +65,7 @@ def readonly_rows(
     ro.row_factory = sqlite3.Row
     try:
         ro.execute("PRAGMA query_only=ON")
+        ro.set_authorizer(_authorizer)
         deadline = time.monotonic() + timeout_s
         ro.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
         cur = ro.execute(stripped, params)

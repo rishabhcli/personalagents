@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 
 import pytest
@@ -402,18 +403,116 @@ def test_readonly_sql_rejects_writes_and_caps_rows(broker):
         len(db.readonly_rows(broker.conn, "WITH q AS (SELECT id FROM transactions) SELECT * FROM q", max_rows=5)) == 5
     )
     for bad in ("DELETE FROM transactions", "INSERT INTO facts(kind,key) VALUES('a','b')", "PRAGMA table_info(tasks)",
-                "SELECT 1; DROP TABLE tasks", "SELECT token_hash FROM agents"):  # fmt: skip
+                "SELECT 1; DROP TABLE tasks"):  # fmt: skip
         with pytest.raises(ValueError):
             db.readonly_rows(broker.conn, bad)
-    with pytest.raises(Exception):  # noqa: B017  (WITH ... DELETE is stopped by the read-only connection)
+    with pytest.raises(sqlite3.OperationalError):  # WITH ... DELETE is stopped by the read-only connection
         db.readonly_rows(broker.conn, "WITH q AS (SELECT 1) DELETE FROM transactions")
     assert broker.conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 300
 
 
 def test_readonly_sql_times_out(broker):
-    with pytest.raises(Exception):  # noqa: B017
+    with pytest.raises(sqlite3.OperationalError):
         db.readonly_rows(
             broker.conn,
             "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c",
             timeout_s=0.3,
         )
+
+
+def test_secrets_unreadable_via_readonly_sql(broker):
+    a, _ = broker.register_agent("helper")
+    t = broker.create_task("p", "g", "item")
+    seed_bill(broker)
+    rid = broker.reserve(a, t, "beg", 8200)
+    broker.propose_commit(a, t, "pay", "beg", "POST", "/pay", pay_payload(), rid, broker.facts())
+    assert broker.request_approval("ui")["code"]
+    for bad in (
+        "SELECT code FROM approvals",
+        "SELECT * FROM approvals",
+        "SELECT batch_hash FROM approvals",
+        "SELECT token_hash FROM agents",
+        "SELECT * FROM agents",
+    ):
+        with pytest.raises(sqlite3.DatabaseError):
+            db.readonly_rows(broker.conn, bad)
+    assert db.readonly_rows(broker.conn, "SELECT id, role, status FROM agents")[0]["id"] == a
+    assert db.readonly_rows(broker.conn, "SELECT id, status, summary FROM approvals")[0]["status"] == "pending"
+
+
+def test_null_executor_cannot_self_verify(broker):
+    proposer, _ = broker.register_agent("helper")
+    task = broker.create_task("pay", "g", "item", contract=PAY_CONTRACT)
+    seed_bill(broker)
+    rid = broker.reserve(proposer, task, "beg", 8200)
+    cid = broker.propose_commit(proposer, task, "pay", "beg", "POST", "/pay", pay_payload(), rid, broker.facts())
+    batch = broker.request_approval("ui")
+    broker.decide_batch(batch["id"], batch["code"], True)
+    with pytest.raises(ValueError):  # skipping start_execution is not allowed
+        broker.record_executed(cid, True, {"confirmation": "BL-1"})
+    broker.conn.execute("UPDATE commits SET status='executed' WHERE id=?", (cid,))  # force the bad state
+    exec_id, _ = broker.register_agent("executor")
+    with pytest.raises(ValueError):
+        broker.verify(exec_id, cid, {}, OkCtx())
+
+
+def test_record_executed_checks_executor_identity(broker):
+    proposer, executor, _, _ = executed_commit(broker)
+    t = broker.create_task("p2", "g", "item")
+    other, _ = broker.register_agent("executor")
+    rid = broker.reserve(proposer, t, "beg", 100)
+    seed_bill(broker, due=100)
+    cid = broker.propose_commit(proposer, t, "pay", "beg", "POST", "/pay2", pay_payload(100), rid, broker.facts())
+    batch = broker.request_approval("ui")
+    broker.decide_batch(batch["id"], batch["code"], True)
+    broker.start_execution(cid, executor)
+    with pytest.raises(ValueError):
+        broker.record_executed(cid, True, {}, executor_id=other)
+    broker.record_executed(cid, True, {}, executor_id=executor)
+
+
+def test_reservation_cannot_fund_two_commits(broker):
+    a, _ = broker.register_agent("helper")
+    t = broker.create_task("p", "g", "item")
+    seed_bill(broker)
+    rid = broker.reserve(a, t, "beg", 8200)
+    c1 = broker.propose_commit(a, t, "pay", "beg", "POST", "/pay", pay_payload(), rid, broker.facts())
+    c2 = broker.propose_commit(a, t, "pay", "beg", "POST", "/pay-again", pay_payload(), rid, broker.facts())
+    st = {r["id"]: r["status"] for r in broker.conn.execute("SELECT id, status FROM commits")}
+    assert st[c1] == "awaiting_approval" and st[c2] == "checks_failed"
+    # the loser must not release the winner's reservation
+    assert broker.conn.execute("SELECT status FROM reservations WHERE id=?", (rid,)).fetchone()[0] == "reserved"
+
+
+def test_reservation_must_belong_to_task(broker):
+    a, _ = broker.register_agent("helper")
+    t1, t2 = broker.create_task("a", "g", "item"), broker.create_task("b", "g", "item")
+    seed_bill(broker)
+    rid = broker.reserve(a, t1, "beg", 8200)
+    cid = broker.propose_commit(a, t2, "pay", "beg", "POST", "/pay", pay_payload(), rid, broker.facts())
+    assert broker.conn.execute("SELECT status FROM commits WHERE id=?", (cid,)).fetchone()[0] == "checks_failed"
+
+
+def test_abandoned_pin_expires_and_kill_clears(broker, clock):
+    a, _ = broker.register_agent("helper")
+    lead, _ = broker.register_agent("lead")
+    t1 = broker.create_task("one", "g", "item")
+    broker.reallocate(lead, a, t1)
+    other, _ = broker.register_agent("helper")
+    assert broker.claim(other) is None  # pinned to `a`
+    clock.t += 91
+    assert broker.claim(other)["id"] == t1  # pin expired
+
+    t2 = broker.create_task("two", "g", "item")
+    broker.reallocate(lead, a, t2)
+    broker.kill_agent(a)
+    assert broker.claim(other)["id"] == t2  # kill cleared the pin
+    assert broker.conn.execute("SELECT status FROM agents WHERE id=?", (a,)).fetchone()[0] == "killed"
+
+
+def test_kill_agent_reopens_claimed_task(broker):
+    a, _ = broker.register_agent("helper")
+    t = broker.create_task("one", "g", "item")
+    broker.claim(a)
+    broker.kill_agent(a)
+    assert broker.conn.execute("SELECT status FROM tasks WHERE id=?", (t,)).fetchone()[0] == "open"

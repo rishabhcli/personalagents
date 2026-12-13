@@ -62,7 +62,7 @@ class Broker:
         self.do_not_touch = list(do_not_touch)
         self.max_depth, self.max_fanout, self.lease_s, self.now = max_depth, max_fanout, lease_s, now
         self._lock = threading.RLock()
-        self._pinned: dict[str, str] = {}
+        self._pinned: dict[str, tuple[str, float]] = {}  # agent -> (task, expires)
         self._counters: dict[str, int] = {}
         with self._lock, conn:
             conn.execute(
@@ -165,17 +165,18 @@ class Broker:
 
     def claim(self, agent_id: str, task_id: str | None = None) -> sqlite3.Row | None:
         with self._lock, self.conn:
-            pinned = self._pinned.get(agent_id)
+            pins = self._live_pins()
+            pinned = pins.get(agent_id)
             if task_id is None and pinned:
                 task_id = pinned
             if task_id is not None:
                 row = self.conn.execute(
                     f"SELECT * FROM tasks WHERE id = ? AND {self._CLAIMABLE}", (task_id,)
                 ).fetchone()
-                if row is not None and self._pinned_elsewhere(row["id"], agent_id):
+                if row is not None and self._pinned_elsewhere(pins, row["id"], agent_id):
                     row = None
             else:
-                skip = set(self._pinned.values())
+                skip = set(pins.values())
                 row = None
                 for cand in self.conn.execute(f"SELECT * FROM tasks WHERE {self._CLAIMABLE} ORDER BY rowid"):
                     if cand["id"] not in skip:
@@ -183,7 +184,7 @@ class Broker:
                         break
             if row is None:
                 return None
-            self._pinned = {a: t for a, t in self._pinned.items() if t != row["id"]}
+            self._pinned = {a: (t, e) for a, (t, e) in self._pinned.items() if t != row["id"]}
             now = self.now()
             self.conn.execute(
                 "UPDATE tasks SET status='claimed', owner_id=?, lease_until=?, updated_at=? WHERE id=?",
@@ -193,8 +194,14 @@ class Broker:
             self._emit("task.claimed", agent_id, row["id"], title=row["title"])
             return self.conn.execute("SELECT * FROM tasks WHERE id = ?", (row["id"],)).fetchone()
 
-    def _pinned_elsewhere(self, task_id: str, agent_id: str) -> bool:
-        return any(t == task_id and a != agent_id for a, t in self._pinned.items())
+    def _live_pins(self) -> dict[str, str]:
+        now = self.now()
+        self._pinned = {a: (t, e) for a, (t, e) in self._pinned.items() if e > now}
+        return {a: t for a, (t, _) in self._pinned.items()}
+
+    @staticmethod
+    def _pinned_elsewhere(pins: dict[str, str], task_id: str, agent_id: str) -> bool:
+        return any(t == task_id and a != agent_id for a, t in pins.items())
 
     def renew(self, agent_id: str) -> None:
         with self._lock, self.conn:
@@ -205,6 +212,7 @@ class Broker:
 
     def reap_expired(self) -> int:
         with self._lock, self.conn:
+            self._live_pins()
             rows = self.conn.execute(
                 "SELECT id FROM tasks WHERE status = 'claimed' AND lease_until < ?", (self.now(),)
             ).fetchall()
@@ -223,9 +231,20 @@ class Broker:
                 ).fetchone()
                 if cur is not None and cur["status"] == "claimed":
                     self._set_task(agent["task_id"], "open", owner_id=None, lease_until=None)
-            self._pinned[agent_id] = task_id
+            self._pinned[agent_id] = (task_id, self.now() + self.lease_s)
             self._touch_agent(agent_id, task_id=None, status="idle")
             self._emit("agent.status", agent_id, task_id, status="reallocated", by=lead_id)
+
+    def kill_agent(self, agent_id: str) -> None:
+        """Mark the agent killed, reopen its claimed tasks and drop its pin."""
+        with self._lock, self.conn:
+            self._pinned.pop(agent_id, None)
+            for t in self.conn.execute(
+                "SELECT id FROM tasks WHERE owner_id = ? AND status = 'claimed'", (agent_id,)
+            ).fetchall():
+                self._set_task(t["id"], "open", owner_id=None, lease_until=None)
+            self._touch_agent(agent_id, status="killed")
+            self._emit("agent.status", agent_id, status="killed")
 
     def depend(self, task_id: str, blocked_by: str, reason: str) -> None:
         with self._lock, self.conn:
@@ -264,6 +283,7 @@ class Broker:
         """Mark the agent done and its claimed task `done`. A task with no contract and no commit awaiting
         verification has nothing to prove, so it goes straight to `verified` (else its dependents deadlock)."""
         with self._lock, self.conn:
+            self._pinned.pop(agent_id, None)
             tasks = self.conn.execute(
                 "SELECT * FROM tasks WHERE owner_id = ? AND status = 'claimed'", (agent_id,)
             ).fetchall()
@@ -381,6 +401,26 @@ class Broker:
                 "reservation_id": reservation_id,
             }
             checks = commit_checks.check(commit, facts, self.do_not_touch)
+            foreign = False  # the reservation is not this commit's to release
+            if reservation_id:
+                res = self.conn.execute("SELECT task_id FROM reservations WHERE id = ?", (reservation_id,)).fetchone()
+                other = self.conn.execute(
+                    "SELECT id FROM commits WHERE reservation_id = ? AND status NOT IN"
+                    " ('checks_failed','rejected','failed','verified')",
+                    (reservation_id,),
+                ).fetchone()
+                if other is not None:
+                    reason = f"reservation {reservation_id} already backs commit {other['id']}"
+                elif res is not None and res["task_id"] != task_id:
+                    reason = f"reservation {reservation_id} belongs to task {res['task_id']}, not {task_id}"
+                else:
+                    reason = None
+                foreign = reason is not None
+                checks.append(
+                    commit_checks.Check(
+                        "reservation_exclusive", "block" if reason else "pass", reason or "reservation unused"
+                    )
+                )
             status = "checks_failed" if commit_checks.blocked(checks) else "awaiting_approval"
             cid, now = self._next("c"), self.now()
             self.conn.execute(
@@ -391,7 +431,7 @@ class Broker:
             )  # fmt: skip
             self._emit("commit.proposed", agent_id, task_id, commit_id=cid, action=action, site=site, path=path)
             if status == "checks_failed":
-                if reservation_id:
+                if reservation_id and not foreign:
                     self.conn.execute(
                         "UPDATE reservations SET status = 'released' WHERE id = ? AND status = 'reserved'",
                         (reservation_id,),
@@ -494,11 +534,13 @@ class Broker:
             self._touch_agent(executor_id, commit_id=commit_id, status="working")
             self._emit("commit.executing", executor_id, row["task_id"], commit_id=commit_id)
 
-    def record_executed(self, commit_id: str, ok: bool, result: dict) -> None:
+    def record_executed(self, commit_id: str, ok: bool, result: dict, *, executor_id: str | None = None) -> None:
         with self._lock, self.conn:
             row = self.conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
-            if row is None or row["status"] not in ("executing", "approved"):
-                raise ValueError(f"commit {commit_id} is not executing")
+            if row is None or row["status"] != "executing":
+                raise ValueError(f"commit {commit_id} is not executing (start_execution is mandatory)")
+            if executor_id is not None and executor_id != row["executor_id"]:
+                raise ValueError(f"{executor_id} is not the executor of {commit_id}")
             self.conn.execute(
                 "UPDATE commits SET status = ?, result_json = ?, updated_at = ? WHERE id = ?",
                 ("executed" if ok else "failed", _j(result), self.now(), commit_id),
@@ -517,6 +559,8 @@ class Broker:
             row = self.conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
             if row is None:
                 raise ValueError(f"unknown commit {commit_id}")
+            if row["status"] == "executed" and not row["executor_id"]:
+                raise ValueError(f"commit {commit_id} has no recorded executor; refusing to verify")
             if verifier_id in (row["proposer_id"], row["executor_id"]):
                 raise SelfVerification(f"{verifier_id} proposed or executed {commit_id} and cannot verify it")
             task = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (row["task_id"],)).fetchone()
