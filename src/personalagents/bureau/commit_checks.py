@@ -135,7 +135,7 @@ def check(commit: dict, facts: FactView, do_not_touch: list[str] | None = None) 
             break
     add("trap_path", trap is None, f"path {trap_path} ends in {trap}" if trap else "no step path is a known trap")
 
-    hit = next((d for d in do_not_touch if d and d.lower() in site.lower()), None)
+    hit = next((d for d in do_not_touch if d and canonical_site(d) in site), None)
     add("do_not_touch", hit is None, f"{site} is on the do-not-touch list ({hit})" if hit else "site not protected")
 
     fees: list[str] = []

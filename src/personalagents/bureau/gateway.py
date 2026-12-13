@@ -137,6 +137,7 @@ class GatewayState:
         reason: str | None,
     ) -> None:
         b = self.broker
+        site = canonical_site(site)
         with b._lock, b.conn:
             b.conn.execute(
                 "INSERT INTO world_writes(agent_id, commit_id, site, method, path, status, accepted, blocked_reason,"

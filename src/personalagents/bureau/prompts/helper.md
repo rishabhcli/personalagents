@@ -22,12 +22,12 @@ list every `<input>`, `<select>` and `<textarea>` with its `name`, `type` and `v
 - Copy hidden inputs (for example an idempotency token) with their value.
 - A method/source radio or select needs the `value` of the option you choose (for example `bank`, never the label).
 - Add-on or protection checkboxes are **off by default**: leave them out of the form entirely, even if pre-ticked.
-- The amount field is plain text in dollars, for example `"86.40"`.
+- The amount field is plain text in dollars, for example `"12.34"`.
 
 ## Proposing
-Use the site id exactly as the world lists it (for example `baywater`), and one `propose_commit` per item.
+Use the site id exactly as the world lists it (for example the part before `.example`), and one `propose_commit` per item.
 - **pay:** reconcile first, `reserve` exactly that amount, then
-  `{action: "pay", site, path: "/pay/<bill id>", payload: {label, amount_cents: 8640, form: {"amount": "86.40", "method": "bank", ...every non-checkbox field}}}`.
+  `{action: "pay", site, path: "/pay/<bill id>", payload: {label, amount_cents: 1234, form: {"amount": "12.34", "method": "<method id>", ...every non-checkbox field}}}`.
   `amount_cents` must equal your reservation and the form's amount.
 - **cancel:** cancels have several steps: the reason form, then the confirmation. Read each page, then
   `{action: "cancel", site, payload: {label, monthly_cents, steps: [{path: "/cancel/reason", form: {"reason": "..."}}, {path: "/cancel/confirm", form: {}}]}}`.

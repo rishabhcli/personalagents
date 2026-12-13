@@ -208,3 +208,25 @@ async def test_dispute_with_txn_id_and_known_vendor_zero_passes(env):
     broker.publish(h, "merchants", [{"descriptor": "NIMBUS CLOUD SVCS", "name": None, "known_vendor": 0}], "no match")
     second = await call(state, h, "propose_commit", args)
     assert second["result"]["status"] == "awaiting_approval", second
+
+
+def test_do_not_touch_entries_are_canonicalised():
+    from personalagents.bureau import commit_checks
+
+    conn = db.connect(":memory:")
+    db.init(conn)
+    for entry in ("SafeHome.example", "https://safehome.example/"):
+        out = commit_checks.check(
+            {"action": "cancel", "site": "safehome", "path": "/cancel/confirm", "payload": {}},
+            commit_checks.FactView(conn),
+            [entry],
+        )
+        assert {c.rule: c.verdict for c in out}["do_not_touch"] == "block", entry
+
+
+async def test_log_write_canonicalises_site_so_duplicates_are_seen(env):
+    state, broker, _ = env
+    ex, _ = broker.register_agent("executor")
+    state._log_write(agent(broker, ex), None, "BayWater.example", "POST", "/pay/b1", 200, True, None)
+    assert broker.conn.execute("SELECT site FROM world_writes").fetchone()[0] == "baywater"
+    assert broker.facts().accepted_write("baywater", "/pay/b1")

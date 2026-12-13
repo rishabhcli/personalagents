@@ -95,16 +95,18 @@ SCHEMAS: dict[str, dict] = {
         _fn(
             "propose_commit",
             "Propose ONE real-world action (the executor will post exactly this after the principal approves). "
-            "Fields: action pay|cancel|dispute; site (a world site id like 'baywater', no '.example'); "
+            "Fields: action pay|cancel|dispute; site (a world site id, no '.example'); "
             "payload (see below); reservation_id (pay only; omit to use your matching reservation). "
-            "payload.label: short human label, e.g. 'Bay Water December statement'. "
-            "PAY: payload={label, amount_cents: 8640, form: {<the page's real fields>, e.g. 'amount': '86.40', "
-            "'method': 'bank'}}; path is the pay form's own URL (e.g. '/pay/bill_x'); the add-on checkboxes stay OFF "
+            "payload.label: short human label, e.g. '<payee> <period> statement'. "
+            "PAY: payload={label, amount_cents: 1234, form: {<the page's real fields>, e.g. 'amount': '12.34', "
+            "'method': '<method id>'}}; path is the pay form's own URL (e.g. '/pay/<bill id>'); "
+            "the add-on checkboxes stay OFF "
             "(leave them out of the form); amount_cents must equal an open reservation of yours and the form's "
-            "amount. CANCEL: payload={label, monthly_cents: 1599, steps: [{path:'/cancel/reason', form:{reason:"
-            "\"I don't use it enough\"}}, {path:'/cancel/confirm', form:{}}]}; all steps are POSTs in order, never "
-            "/offer/accept, /pause or /skip. DISPUTE: payload={label, txn_id:'tc_001', form:{reason:'not_recognized', "
-            "details:'...'}}, path '/dispute/tc_001'; needs a published transaction and a merchant row with "
+            "amount. CANCEL: payload={label, monthly_cents: 999, steps: [{path:'/cancel/reason', form:{reason:"
+            "\"<reason option>\"}}, {path:'/cancel/confirm', form:{}}]}; all steps are POSTs in order, never "
+            "/offer/accept, /pause or /skip. DISPUTE: payload={label, txn_id:'<txn id>', "
+            "form:{reason:'not_recognized', "
+            "details:'...'}}, path '/dispute/<txn id>'; needs a published transaction and a merchant row with "
             "known_vendor=0. Errors list exactly what is missing.",
             {
                 "task_id": _S,
@@ -434,19 +436,20 @@ async def validate_proposal(state: Any, agent: Any, args: dict) -> dict:
         out["path"] = str(steps[-1]["path"])
     path = str(out.get("path") or "")
     if not path.startswith("/"):
-        raise ValueError("path is required (the form URL, e.g. '/pay/bill_x'), or give payload.steps")
+        raise ValueError("path is required (the form URL, e.g. '/pay/<bill id>'), or give payload.steps")
     commit = {"action": action, "site": site, "path": path, "payload": payload}
     if action == "cancel":
         return out
     if action == "pay":
         amount = payload.get("amount_cents")
         if not _is_pos_int(amount):
-            raise ValueError("pay needs payload.amount_cents as a positive integer number of cents, e.g. 8640")
+            raise ValueError("pay needs payload.amount_cents as a positive integer number of cents, e.g. 1234")
         carrying = [st for st in steps_of(commit) if st["form"]]
         if not carrying:
             raise ValueError(
                 "pay needs a non-empty payload.form with the page's real field names (read the pay page with "
-                'python: amount, method radio, add-on checkboxes left out), e.g. {"amount": "86.40", "method": "bank"}'
+                "python: amount, method radio, add-on checkboxes left out), "
+                'e.g. {"amount": "12.34", "method": "<method id>"}'
             )
         step = carrying[-1]
         r = await _page(state, site, step["path"].split("?")[0])
@@ -485,7 +488,9 @@ async def validate_proposal(state: Any, agent: Any, args: dict) -> dict:
         return out
     txn_id = payload.get("txn_id")
     if not txn_id:
-        raise ValueError("dispute needs payload.txn_id, the id of a published transaction (e.g. 'tc_001')")
+        raise ValueError(
+            "dispute needs payload.txn_id, the id of a published transaction (copy it from the transactions rows)"
+        )
     if state.broker.conn.execute("SELECT 1 FROM transactions WHERE id = ?", (txn_id,)).fetchone() is None:
         raise ValueError(f"transaction {txn_id!r} is not published: publish it to 'transactions' first")
     return out
