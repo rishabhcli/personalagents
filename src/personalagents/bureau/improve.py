@@ -9,7 +9,9 @@ to every role's system prompt on the next run.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -43,10 +45,11 @@ def decisions_for_event(conn: sqlite3.Connection, ev: dict) -> list[tuple[str, s
     p = ev.get("payload") or {}
     out: list[tuple[str, str, str, str]] = []
     if typ == "commit.checks_failed":
-        row = conn.execute("SELECT checks_json FROM commits WHERE id = ?", (p.get("commit_id"),)).fetchone()
-        rules = []
-        if row and row[0]:
-            rules = [c.get("rule") for c in json.loads(row[0]) if c.get("verdict") == "block" and c.get("rule")]
+        rules = [r for r in (p.get("rules") or []) if isinstance(r, str)]
+        if not rules:  # until the broker puts `rules` in the event, fall back to the commit's recorded checks
+            row = conn.execute("SELECT checks_json FROM commits WHERE id = ?", (p.get("commit_id"),)).fetchone()
+            if row and row[0]:
+                rules = [c.get("rule") for c in json.loads(row[0]) if c.get("verdict") == "block" and c.get("rule")]
         out += [(agent, "commit_check", r, "block") for r in rules or ["unknown"]]
     elif typ == "verify.failed":
         for d in p.get("details") or [{}]:
@@ -57,17 +60,10 @@ def decisions_for_event(conn: sqlite3.Connection, ev: dict) -> list[tuple[str, s
     elif typ == "approval.decided":
         verdict = "expired" if p.get("expired") else "approved" if p.get("approved") else "rejected"
         out.append((agent, "approval", "human_gate", verdict))
-    elif typ in ("agent.status", "agent.finished") and (
-        typ == "agent.finished" or p.get("status") in ("done", "failed")
-    ):
-        notes = {p.get("note")}
-        if ev.get("agent_id"):
-            for r in conn.execute("SELECT result_json FROM tasks WHERE owner_id = ?", (ev["agent_id"],)):
-                try:
-                    notes.add((json.loads(r[0] or "{}") or {}).get("note"))
-                except (ValueError, AttributeError):
-                    pass
-        out += [(agent, "agent_loop", rule, "fail") for rule in sorted({x for x in map(_loop_rule, notes) if x})]
+    elif typ == "agent.finished":  # the note comes from the event itself, never from mutable task rows
+        rule = _loop_rule(p.get("note"))
+        if rule:
+            out.append((agent, "agent_loop", rule, "fail"))
     return out
 
 
@@ -98,6 +94,7 @@ class TraceBridge:
         self._stop = threading.Event()
         self._task: asyncio.Task | None = None
         self.emitted = 0
+        self.errors = 0
         if start_seq is None:
             row = broker.conn.execute("SELECT MAX(seq) FROM events").fetchone()
             start_seq = row[0] or 0
@@ -105,10 +102,12 @@ class TraceBridge:
 
     def poll_once(self) -> int:
         n = 0
-        rows = self.broker.conn.execute(
-            "SELECT seq, ts, type, agent_id, task_id, payload_json FROM events WHERE seq > ? ORDER BY seq",
-            (self.last_seq,),
-        ).fetchall()
+        lock = getattr(self.broker, "_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            rows = self.broker.conn.execute(
+                "SELECT seq, ts, type, agent_id, task_id, payload_json FROM events WHERE seq > ? ORDER BY seq",
+                (self.last_seq,),
+            ).fetchall()
         for r in rows:
             ev = _event_row(r)
             self.last_seq = ev["seq"]
@@ -122,13 +121,13 @@ class TraceBridge:
         while not self._stop.is_set():
             try:
                 await asyncio.to_thread(self.poll_once)
-            except Exception:  # never take the run down
-                pass
+            except Exception:  # never take the run down, but count it so a dead bridge is visible
+                self.errors += 1
             await asyncio.sleep(self.poll_s)
         try:  # drain once more so late events are not lost
             await asyncio.to_thread(self.poll_once)
         except Exception:
-            pass
+            self.errors += 1
 
     def start(self) -> asyncio.Task:
         self._stop.clear()
@@ -263,9 +262,9 @@ def fetch_failures(
                     spans_by_key.setdefault(k, []).append(sid)
             total = sum(counts.values())
             done = (
-                all(counts.get(k, 0) >= v for k, v in expected.items())
+                bool(urls) and all(counts.get(k, 0) >= v for k, v in expected.items())
                 if expected is not None
-                else (urls and total == prev_total)
+                else (bool(urls) and total == prev_total)
             )
             if done or time.monotonic() >= deadline:
                 report.complete = bool(done)
@@ -399,8 +398,10 @@ def template_for(kind: str, rule: str) -> str | None:
 
 
 def _mentions(text: str, terms: Iterable[str]) -> bool:
-    low = text.lower()
-    return any(t and len(t) >= 3 and t.lower() in low for t in terms)
+    return any(
+        t and len(t) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(t.lower())}(?![a-z0-9])", text.lower())
+        for t in terms
+    )
 
 
 def scenario_terms_from(scenario: dict) -> set[str]:

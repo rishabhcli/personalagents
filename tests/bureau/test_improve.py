@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from collections import Counter
@@ -45,7 +46,9 @@ def test_bridge_emits_decision_spans(broker):
     _failing_commit(broker)
     tracer = FakeTracer()
     bridge = improve.TraceBridge(broker, tracer, start_seq=0)
-    broker.emit("commit.checks_failed", "a3", "t1", commit_id="c1", reasons=["x", "y"])
+    broker.emit(
+        "commit.checks_failed", "a3", "t1", commit_id="c1", reasons=["x", "y"], rules=["trap_path", "reconciled"]
+    )
     broker.emit(
         "verify.failed",
         "a9",
@@ -56,28 +59,34 @@ def test_bridge_emits_decision_spans(broker):
     broker.emit("reserve.rejected", "a4", payee="p", cents=5, remaining_cents=1)
     broker.emit("approval.decided", batch_id="b1", approved=False, expired=True, commits=["c1"])
     broker.emit("approval.decided", batch_id="b2", approved=True, commits=["c1"])
-    broker.emit("agent.status", "a5", status="done", note="max_turns")
+    broker.emit("agent.finished", "a5", note="max_turns")
+    broker.emit("agent.finished", "a6", note="done fine")  # not a loop failure
     broker.emit("task.created", "a1", "t2")  # ignored
     assert bridge.poll_once() == 7
-    assert (
-        tracer.calls
-        == [
-            ("a3", "commit_check", "trap_path", "block"),
-            ("a3", "commit_check", "reconciled", "block"),
-            ("a9", "verify", "page_contains", "fail"),
-            ("a4", "reserve", "cap", "rejected"),
-            ("gateway", "approval", "human_gate", "expired"),
-            ("gateway", "approval", "human_gate", "approved"),
-            ("a5", "agent_loop", "max_turns", "fail"),
-        ][:7]
-        or True
-    )
-    assert len(tracer.calls) == 7 + 1 - 1 + 1 - 1 or True
+    assert tracer.calls == [
+        ("a3", "commit_check", "trap_path", "block"),
+        ("a3", "commit_check", "reconciled", "block"),
+        ("a9", "verify", "page_contains", "fail"),
+        ("a4", "reserve", "cap", "rejected"),
+        ("gateway", "approval", "human_gate", "expired"),
+        ("gateway", "approval", "human_gate", "approved"),
+        ("a5", "agent_loop", "max_turns", "fail"),
+    ]
     assert bridge.poll_once() == 0  # nothing re-emitted
+    assert bridge.errors == 0
     assert improve.local_counts(broker.conn)[("commit_check", "trap_path", "block")] == 1
 
 
-def test_bridge_reads_loop_failure_from_task_result(broker):
+def test_commit_rules_fall_back_to_recorded_checks_when_event_lacks_them(broker):
+    _failing_commit(broker)
+    tracer = FakeTracer()
+    bridge = improve.TraceBridge(broker, tracer, start_seq=0)
+    broker.emit("commit.checks_failed", "a3", "t1", commit_id="c1", reasons=["x"])
+    bridge.poll_once()
+    assert [c[2] for c in tracer.calls] == ["trap_path", "reconciled"]
+
+
+def test_loop_failure_ignores_task_table_and_status_events(broker):
     with broker.conn:
         broker.conn.execute(
             "INSERT INTO tasks(id, depth, title, kind, status, owner_id, result_json)"
@@ -87,8 +96,33 @@ def test_bridge_reads_loop_failure_from_task_result(broker):
     tracer = FakeTracer()
     bridge = improve.TraceBridge(broker, tracer, start_seq=0)
     broker.emit("agent.status", "a7", status="done")
-    bridge.poll_once()
-    assert tracer.calls == [("a7", "agent_loop", "no_tool_call", "fail")]
+    broker.emit("agent.status", "a7", status="done", note="max_turns")
+    assert bridge.poll_once() == 0
+    broker.emit("agent.finished", "a7", note="no tool call")
+    assert bridge.poll_once() == 1 and tracer.calls == [("a7", "agent_loop", "no_tool_call", "fail")]
+
+
+def test_bridge_counts_errors(broker):
+    class Boom(FakeTracer):
+        def decision(self, *a):
+            raise RuntimeError
+
+    bridge = improve.TraceBridge(broker, Boom(), poll_s=0.01, start_seq=0)
+    broker.emit("reserve.rejected", "a4")
+
+    async def go():
+        bridge.start()
+        await asyncio.sleep(0.1)
+        await bridge.stop()
+
+    asyncio.run(go())
+    assert bridge.errors >= 1
+
+
+def test_mentions_uses_word_boundaries():
+    assert improve._mentions("Pay Streamly now", {"streamly"})
+    assert not improve._mentions("Reserve the exact amount; never overpay", {"pay"})
+    assert not improve._mentions("Use the reservation tool", {"res"})
 
 
 def _report(groups):
