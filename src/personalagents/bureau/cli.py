@@ -28,7 +28,7 @@ def _world_group(sub: argparse._SubParsersAction) -> None:
     g.set_defaults(func=_world_gen)
     s = ws.add_parser("serve", help="serve a generated world on 127.0.0.1 (path proxy /x/<cap>/s/<site>/)")
     s.add_argument("scenario", type=Path)
-    s.add_argument("--port", type=int, default=8791)
+    s.add_argument("--port", type=int, default=8792)  # 8791 is the smol egress interceptor
     s.add_argument("--cap", default="dev")
     s.set_defaults(func=_world_serve)
 
@@ -60,8 +60,14 @@ def _world_serve(a: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="bureau")
     sub = p.add_subparsers(dest="group", required=True)
-    for reg in GROUPS:
+    # Later groups register on import. Read the registry from the canonical module: under `python -m`
+    # this file runs as __main__, while cli_bench registers into personalagents.bureau.cli.
+    from personalagents.bureau import cli as canonical
+    from personalagents.bureau import cli_bench, cli_run  # noqa: F401
+
+    for reg in canonical.GROUPS:
         reg(sub)
+    cli_run.register(sub)
     return p
 
 
