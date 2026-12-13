@@ -31,7 +31,10 @@ def select(items: list[Work], plan: Plan, previous: Context | None) -> tuple[lis
             return [], f"I checked {len(items)} open items. You have no {label} right now."
     if plan.topic:
         words = plan.topic.lower().split()
-        pool = [i for i in pool if all(w in (i.repo + " " + i.title).lower() for w in words)]
+        if "/" in plan.topic:
+            pool = [i for i in pool if i.repo.casefold() == plan.topic.casefold()]
+        else:
+            pool = [i for i in pool if all(w in (i.repo + " " + i.title).lower() for w in words)]
         if not pool:
             return [], "I couldn’t match that project to any of your open GitHub work."
     if plan.number:

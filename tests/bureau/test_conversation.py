@@ -90,6 +90,50 @@ def test_no_silent_switch_on_duplicate_or_missing_numbers():
     assert c.plan("why?", ctx).api_only
 
 
+def test_pasted_github_link_matches_exact_project_and_number():
+    extra = replace(FIRST, number=12)
+    wrong = replace(FIRST, repo="otherowner/backend")
+    plan = c.plan(f"draft a reply for {FIRST.url}/files#diff-aa")
+    assert triage.select([wrong, extra, *QUEUE], plan, None) == ([FIRST], "")
+    assert plan.output == "draft"
+
+
+def test_member_cannot_read_owner_followups_or_operate_accounts():
+    sent = []
+
+    async def send(text, to=None):
+        sent.append((to, text))
+
+    async def run():
+        s = Service(ServiceConfig(personal=True, db_path=":memory:"), photon=SimpleNamespace(send=send))
+        s.last = {"outcome": {"summary": "private owner report"}}
+        for prompt in ("why?", "status", "login enrolled", "my bills", "review my github"):
+            assert await s.submit("imessage", "other", prompt, reply_to="other") is None
+        assert not s.store.list() and not s.personal_jobs
+        assert len(sent) == 5 and all(to == "other" and "private owner report" not in msg for to, msg in sent)
+        req = await s.submit("imessage", "other", "DEMO Cancel streaming", reply_to="other")
+        assert req["run_id"] is None
+        s.store.close()
+
+    asyncio.run(run())
+
+
+def test_billing_checklist_separates_scheduled_payments_and_receipts(monkeypatch):
+    from personalagents.bureau.personal import live, memory
+
+    samples = [
+        memory.Note("receipt.md", 1, "Receipt for a scheduled payment of $31"),
+        memory.Note("other.md", 1, "Receipt for $ 12"),
+        memory.Note("bill.md", 1, "Invoice due by Tuesday, $27"),
+    ]
+    monkeypatch.setattr(memory, "search", lambda _: samples)
+    job = live.Job("which bills are due? separate autopay and receipts")
+    assert asyncio.run(job.execute(lambda: None))["status"] == "done"
+    assert "Receipts · 2" in job.phone_reply and "Autopay · 1" in job.phone_reply
+    assert "Due date mentions · 1" in job.phone_reply and "$31" not in job.phone_reply
+    assert job.result.read_text().count("- [ ]") == 3
+
+
 def test_queued_conversation_keeps_the_right_references_without_a_public_transcript():
     sent = []
 

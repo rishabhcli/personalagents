@@ -122,6 +122,14 @@ def plan(goal: str, previous: Context | None = None, *, semantic: bool = True) -
     if len(goal) > 800 or not clean(goal, 800) or _SENSITIVE.search(goal):
         raise PersonalError("Send a short request without credentials or codes.")
     text = " ".join(goal.lower().replace("’", "'").split()).rstrip(".!?")
+    # Resolve pasted links strictly against the enrolled account's open list.
+    # Never fetch a URL supplied in a message.
+    text = re.sub(
+        r"(?<![\w./-])(?:https?://)?github\.com/([\w-]+/[\w.-]+)/(?:pull|issues)/([1-9]\d{0,8})\b[^\s]*",
+        r"\1#\2",
+        text,
+        flags=re.ASCII,
+    )
     scope = next((k for k, v in _SCOPES.items() if re.search(v, text)), "all")
     output = next((k for k, v in _OUTPUTS.items() if re.search(v, text)), "")
     if not output and previous and re.search(r"\b(?:the other one|next best|second option|something else)\b", text):
