@@ -61,7 +61,12 @@ def seed_bill(b, site="beg", due=8200, pending=0):
 
 
 def pay_payload(cents=8200):
-    return {"form": {"amount": "82.00"}, "amount_cents": cents, "monthly_cents": 0, "label": "Bay Electric"}
+    return {
+        "form": {"amount": f"{cents / 100:.2f}"},
+        "amount_cents": cents,
+        "monthly_cents": 0,
+        "label": "Bay Electric",
+    }
 
 
 def executed_commit(b, contract=PAY_CONTRACT):

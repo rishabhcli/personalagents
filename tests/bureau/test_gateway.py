@@ -326,7 +326,8 @@ async def test_merchant_resolve_caches_hit_and_miss_not_error(broker, monkeypatc
     st = GatewayState(broker, FakeLLM(), FakeWorld(), None, BureauSettings(notte_api_key="k"), None, FakeTracer())
     assert (await tools.merchant_resolve(st, a, "NETFLIX.COM"))["name"] == "Netflix"
     assert (await tools.merchant_resolve(st, a, "ZZZ"))["found"] is False
-    assert (await tools.merchant_resolve(st, a, "FLAKY")) == {"found": False, "unknown": True}
+    flaky = await tools.merchant_resolve(st, a, "FLAKY")
+    assert flaky["found"] is False and flaky["unknown"] is True and "known_vendor: 0" in flaky["hint"]
     rows = {
         r["descriptor"]: r["known_vendor"]
         for r in broker.conn.execute("SELECT descriptor, known_vendor FROM merchants")
@@ -408,6 +409,10 @@ async def test_report_executed_records_through_the_tool(client, broker):
     ex, t = broker.register_agent("executor")
     approved_commit(broker, tid, ex, "streambox", "/cancel/confirm")
     await client.post("/v1/agent/next", json={}, headers=hdr(t))  # start_execution
+    early = await tool(client, t, "report_executed", {"ok": True, "confirmation": "BL-1", "path": "/cancel/confirm"})
+    assert not early["ok"] and "not posted yet" in early["error"]
+    w = await tool(client, t, "http_post", {"site": "streambox", "path": "/cancel/confirm"})
+    assert w["ok"], w
     r = await tool(client, t, "report_executed", {"ok": True, "confirmation": "BL-1", "path": "/cancel/confirm"})
     assert r["ok"], r
     assert broker.conn.execute("SELECT status FROM commits WHERE id='c9'").fetchone()[0] == "executed"

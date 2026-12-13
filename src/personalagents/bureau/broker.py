@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -12,7 +13,7 @@ import time
 from collections.abc import Callable
 
 from . import commit_checks, contracts
-from .commit_checks import FactView
+from .commit_checks import FactView, canonical_site, steps_of
 from .contracts import ContractContext, ContractResult
 
 PUBLISH_KINDS = {"transactions": "id", "subscriptions": "id", "bills": "id", "merchants": "descriptor"}
@@ -39,6 +40,11 @@ class CapExceeded(Exception):
     def __init__(self, remaining_cents: int):
         super().__init__(f"cap exceeded: {remaining_cents} cents remaining")
         self.remaining_cents = remaining_cents
+
+
+def _multi(row) -> bool:
+    steps = json.loads(row["payload_json"] or "{}").get("steps")
+    return isinstance(steps, list) and len(steps) > 1
 
 
 def _j(obj) -> str:
@@ -318,6 +324,8 @@ class Broker:
                     if not fk or key is None:
                         raise ValueError("a fact needs kind and key")
                     data = row.get("data", {k: v for k, v in row.items() if k not in ("kind", "key")})
+                    if fk == "payee":
+                        key = canonical_site(str(key))
                     self.conn.execute(
                         "INSERT INTO facts(kind, key, data_json, source_agent, created_at) VALUES (?,?,?,?,?)"
                         " ON CONFLICT(kind, key) DO UPDATE SET data_json=excluded.data_json,"
@@ -329,6 +337,10 @@ class Broker:
                     if row.get(pk) in (None, ""):
                         raise ValueError(f"each {kind} row needs {pk!r}")
                     cols = {k: v for k, v in row.items() if k in self._table_cols(kind)}
+                    if isinstance(cols.get("site"), str):
+                        cols["site"] = canonical_site(cols["site"])
+                    if isinstance(cols.get("payee"), str) and re.fullmatch(r"[A-Za-z0-9.:/_-]+", cols["payee"]):
+                        cols["payee"] = canonical_site(cols["payee"])
                     cols["source_agent"], cols["evidence"] = agent_id, evidence
                     names = ", ".join(cols)
                     marks = ", ".join("?" for _ in cols)
@@ -368,6 +380,7 @@ class Broker:
     def reserve(self, agent_id: str, task_id: str, payee: str, cents: int) -> str:
         if not isinstance(cents, int) or isinstance(cents, bool) or cents <= 0:
             raise ValueError("cents must be a positive integer")
+        payee = canonical_site(payee) if re.fullmatch(r"[A-Za-z0-9.:/_-]+", str(payee)) else payee
         with self._lock:
             reserved, spent = self._money()
             remaining = self.cap_cents - reserved - spent
@@ -391,6 +404,13 @@ class Broker:
     def propose_commit(
         self, agent_id, task_id, action, site, method, path, payload: dict, reservation_id, facts: FactView
     ) -> str:
+        site = canonical_site(site)
+        if isinstance(payload, dict) and isinstance(payload.get("steps"), list) and payload["steps"]:
+            for st in payload["steps"]:
+                if not isinstance(st, dict) or not str(st.get("path") or "").startswith("/"):
+                    raise ValueError("every step needs a path starting with '/'")
+            path = str(payload["steps"][-1]["path"])  # `path` is always the final step
+            method = "POST"
         with self._lock, self.conn:
             commit = {
                 "action": action,
@@ -436,8 +456,15 @@ class Broker:
                         "UPDATE reservations SET status = 'released' WHERE id = ? AND status = 'reserved'",
                         (reservation_id,),
                     )
-                reasons = [c.reason for c in commit_checks.blocked(checks)]
-                self._emit("commit.checks_failed", agent_id, task_id, commit_id=cid, reasons=reasons)
+                bad = commit_checks.blocked(checks)
+                self._emit(
+                    "commit.checks_failed",
+                    agent_id,
+                    task_id,
+                    commit_id=cid,
+                    rules=[c.rule for c in bad],
+                    reasons=[c.reason for c in bad],
+                )
             return cid
 
     def commits_for(self, batch_row) -> list[sqlite3.Row]:
@@ -453,6 +480,7 @@ class Broker:
     def _batch_hash(rows: list[sqlite3.Row]) -> str:
         parts = sorted(
             f"{r['id']}|{r['site']}|{r['path']}|{json.loads(r['payload_json'] or '{}').get('amount_cents', 0)}"
+            + (f"|{_j([[x['path'], x['form']] for x in steps_of(dict(r))])}" if _multi(r) else "")
             for r in rows
         )
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()

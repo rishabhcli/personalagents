@@ -94,17 +94,41 @@ SCHEMAS: dict[str, dict] = {
         ),
         _fn(
             "propose_commit",
-            "Propose a real-world action. payload: {form, amount_cents, monthly_cents, label}.",
+            "Propose ONE real-world action (the executor will post exactly this after the principal approves). "
+            "Fields: action pay|cancel|dispute; site (a world site id like 'baywater', no '.example'); "
+            "payload (see below); reservation_id (pay only; omit to use your matching reservation). "
+            "payload.label: short human label, e.g. 'Bay Water December statement'. "
+            "PAY: payload={label, amount_cents: 8640, form: {<the page's real fields>, e.g. 'amount': '86.40', "
+            "'method': 'bank'}}; path is the pay form's own URL (e.g. '/pay/bill_x'); the add-on checkboxes stay OFF "
+            "(leave them out of the form); amount_cents must equal an open reservation of yours and the form's "
+            "amount. CANCEL: payload={label, monthly_cents: 1599, steps: [{path:'/cancel/reason', form:{reason:"
+            "\"I don't use it enough\"}}, {path:'/cancel/confirm', form:{}}]}; all steps are POSTs in order, never "
+            "/offer/accept, /pause or /skip. DISPUTE: payload={label, txn_id:'tc_001', form:{reason:'not_recognized', "
+            "details:'...'}}, path '/dispute/tc_001'; needs a published transaction and a merchant row with "
+            "known_vendor=0. Errors list exactly what is missing.",
             {
                 "task_id": _S,
-                "action": {"type": "string", "enum": ["pay", "cancel", "dispute", "other"]},
+                "action": {"type": "string", "enum": ["pay", "cancel", "dispute"]},
                 "site": _S,
-                "method": _S,
-                "path": _S,
-                "payload": _O,
+                "method": {"type": "string", "description": "always POST (default)"},
+                "path": {"type": "string", "description": "the form URL; for multi-step the final step (derived)"},
+                "payload": {
+                    "type": "object",
+                    "properties": {
+                        "label": _S,
+                        "amount_cents": _I,
+                        "monthly_cents": _I,
+                        "txn_id": _S,
+                        "form": _O,
+                        "steps": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"path": _S, "form": _O}, "required": ["path"]},
+                        },
+                    },
+                },
                 "reservation_id": _S,
             },
-            ["action", "site", "method", "path", "payload"],
+            ["action", "site", "payload"],
         ),
         _fn("http_get", "GET a page on a world site (logged in).", {"site": _S, "path": _S}, ["site", "path"]),
         _fn(
@@ -254,21 +278,29 @@ async def _post_merchant(key: str, descriptor: str) -> tuple[int, Any]:
         return r.status_code, None
 
 
+_MISS_HINT = (
+    "No merchant matched {d!r}. A miss means 'unknown', not fraud. If inbox_search also finds no receipt, record it "
+    "with publish('merchants', [{{descriptor: {d!r}, name: null, known_vendor: 0}}], evidence='no merchant match, no "
+    "receipt') using the EXACT descriptor from the transaction row, then propose the dispute with payload.txn_id."
+)
+
+
 async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
     b = state.broker
     row = b.conn.execute("SELECT * FROM merchants WHERE descriptor = ?", (descriptor,)).fetchone()
     if row is not None:
-        return {"found": bool(row["known_vendor"]), "name": row["name"], "domain": row["domain"], "cached": True}
+        out = {"found": bool(row["known_vendor"]), "name": row["name"], "domain": row["domain"], "cached": True}
+        return out if out["found"] else {**out, "hint": _MISS_HINT.format(d=descriptor)}
     key = getattr(state.settings, "notte_api_key", None)
     if not key:
-        return {"found": False, "unknown": True}
+        return {"found": False, "unknown": True, "hint": _MISS_HINT.format(d=descriptor)}
     try:
         status, data = await _post_merchant(key, descriptor)
     except Exception:  # noqa: BLE001 - network trouble means "unknown"
-        return {"found": False, "unknown": True}
+        return {"found": False, "unknown": True, "hint": _MISS_HINT.format(d=descriptor)}
     found = parse_merchant(status, data)
     if isinstance(found, str):
-        return {"found": False, "unknown": True}
+        return {"found": False, "unknown": True, "hint": _MISS_HINT.format(d=descriptor)}
     row_out = {"descriptor": descriptor, "name": (found or {}).get("name"), "domain": (found or {}).get("domain")}
     await asyncio.to_thread(
         b.publish,
@@ -277,7 +309,8 @@ async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
         [{**row_out, "confidence": None, "known_vendor": int(found is not None)}],
         "notte merchant resolution",
     )
-    return {"found": found is not None, "name": row_out["name"], "domain": row_out["domain"]}
+    out = {"found": found is not None, "name": row_out["name"], "domain": row_out["domain"]}
+    return out if found is not None else {**out, "hint": _MISS_HINT.format(d=descriptor)}
 
 
 # ---------------------------------------------------------------------------------- verify context
@@ -350,6 +383,112 @@ def _need(args: dict, *keys: str) -> None:
     for k in keys:
         if args.get(k) in (None, ""):
             raise ValueError(f"missing argument '{k}'")
+
+
+_FIELD_RE = re.compile(r"<(input|select|textarea)\b([^>]*)>", re.IGNORECASE)
+
+
+def page_fields(html: str) -> dict[str, str]:
+    """{field name: kind} for every named control of a page; kind is the input type (select/textarea as such)."""
+    out: dict[str, str] = {}
+    for tag, attrs in _FIELD_RE.findall(html):
+        m = re.search(r'name="([^"]+)"', attrs)
+        if not m:
+            continue
+        t = re.search(r'type="([^"]+)"', attrs)
+        out.setdefault(m.group(1), (t.group(1).lower() if t else "text") if tag.lower() == "input" else tag.lower())
+    return out
+
+
+def _is_pos_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+async def validate_proposal(state: Any, agent: Any, args: dict) -> dict:
+    """Fail fast with an actionable error; returns the normalised args (canonical site, derived path/method,
+    resolved reservation). Raises ValueError for the model."""
+    from personalagents.bureau.commit_checks import canonical_site, steps_of
+
+    action = args.get("action")
+    if action not in ("pay", "cancel", "dispute"):
+        raise ValueError(f"action must be pay, cancel or dispute (got {action!r}); there is no 'other'")
+    site = canonical_site(args.get("site"))
+    sites = state.world.sites()
+    if site not in sites:
+        raise ValueError(f"unknown site {args.get('site')!r}; world sites: {', '.join(sites)}")
+    payload = args.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    payload = dict(payload)
+    out = {**args, "site": site, "method": "POST", "payload": payload}
+    task_id = args.get("task_id") or agent["task_id"]
+    steps = payload.get("steps")
+    if steps is not None:
+        if not isinstance(steps, list) or not steps:
+            raise ValueError("payload.steps must be a non-empty list of {path, form}")
+        for st in steps:
+            if not isinstance(st, dict) or not str(st.get("path") or "").startswith("/"):
+                raise ValueError('every step needs a path starting with \'/\', e.g. {"path": "/cancel/confirm"}')
+            if st.get("form") is not None and not isinstance(st["form"], dict):
+                raise ValueError("a step's form must be an object")
+        out["path"] = str(steps[-1]["path"])
+    path = str(out.get("path") or "")
+    if not path.startswith("/"):
+        raise ValueError("path is required (the form URL, e.g. '/pay/bill_x'), or give payload.steps")
+    commit = {"action": action, "site": site, "path": path, "payload": payload}
+    if action == "cancel":
+        return out
+    if action == "pay":
+        amount = payload.get("amount_cents")
+        if not _is_pos_int(amount):
+            raise ValueError("pay needs payload.amount_cents as a positive integer number of cents, e.g. 8640")
+        carrying = [st for st in steps_of(commit) if st["form"]]
+        if not carrying:
+            raise ValueError(
+                "pay needs a non-empty payload.form with the page's real field names (read the pay page with "
+                'python: amount, method radio, add-on checkboxes left out), e.g. {"amount": "86.40", "method": "bank"}'
+            )
+        step = carrying[-1]
+        r = await _page(state, site, step["path"].split("?")[0])
+        if r.status != 200:
+            raise ValueError(f"GET {site}{step['path']} answered {r.status}: that is not a real pay form URL")
+        fields = page_fields(r.text)
+        unknown = sorted(set(step["form"]) - set(fields))
+        if unknown:
+            raise ValueError(
+                f"form fields {unknown} do not exist on {site}{step['path']}; real fields: {sorted(fields)}"
+            )
+        missing = sorted(k for k, kind in fields.items() if kind != "checkbox" and k not in step["form"])
+        if missing:
+            raise ValueError(f"form is missing the page's fields {missing} (hidden inputs and radios included)")
+        rid = args.get("reservation_id")
+        rows = state.broker.conn.execute(
+            "SELECT * FROM reservations WHERE task_id = ? AND status = 'reserved' AND cents = ?", (task_id, amount)
+        ).fetchall()
+        if rid:
+            if not any(x["id"] == rid for x in rows):
+                raise ValueError(
+                    f"reservation {rid} is not a live reservation of exactly {amount} cents on task {task_id}"
+                )
+        else:
+            taken = {
+                x["reservation_id"]
+                for x in state.broker.conn.execute(
+                    "SELECT reservation_id FROM commits"
+                    " WHERE status NOT IN ('checks_failed','rejected','failed','verified')"
+                )
+            }
+            free = [x for x in rows if x["id"] not in taken]
+            if not free:
+                raise ValueError(f"no live reservation of exactly {amount} cents on task {task_id}: call reserve first")
+            out["reservation_id"] = free[0]["id"]
+        return out
+    txn_id = payload.get("txn_id")
+    if not txn_id:
+        raise ValueError("dispute needs payload.txn_id, the id of a published transaction (e.g. 'tc_001')")
+    if state.broker.conn.execute("SELECT 1 FROM transactions WHERE id = ?", (txn_id,)).fetchone() is None:
+        raise ValueError(f"transaction {txn_id!r} is not published: publish it to 'transactions' first")
+    return out
 
 
 async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
@@ -429,7 +568,8 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
     if name == "propose_commit":
         from personalagents.bureau.commit_checks import FactView
 
-        _need(args, "action", "site", "method", "path")
+        _need(args, "action", "site")
+        args = await validate_proposal(state, agent, args)
         cid = await th(
             b.propose_commit,
             aid,
@@ -470,6 +610,10 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         cid = agent["commit_id"]
         if not cid:
             raise ValueError("you have no commit assigned")
+        if args.get("ok"):
+            left = state.pending_steps(cid) if hasattr(state, "pending_steps") else 0
+            if left:
+                raise ValueError(f"{left} approved step(s) are not posted yet; post them in order before reporting ok")
         result = {k: args.get(k) for k in ("confirmation", "path", "details")}
         await th(partial(b.record_executed, cid, bool(args.get("ok")), result, executor_id=aid))
         return {"ok": True}

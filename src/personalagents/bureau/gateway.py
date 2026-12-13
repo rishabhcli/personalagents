@@ -24,6 +24,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from personalagents.bureau import tools
+from personalagents.bureau.commit_checks import canonical_site, steps_of
 from personalagents.bureau.llm import BudgetExceeded
 from personalagents.bureau.settings import TRAP_PATH_SUFFIXES
 from personalagents.bureau.world.serve import PROXY_PATH_RE, _plain
@@ -158,9 +159,32 @@ class GatewayState:
                 reason=reason,
             )
 
+    def _steps(self, row: Any) -> list[dict]:
+        return steps_of(dict(row))
+
+    def _posted(self, commit_id: str) -> int:
+        return self.broker.conn.execute(
+            "SELECT COUNT(*) FROM world_writes WHERE commit_id = ? AND accepted = 1", (commit_id,)
+        ).fetchone()[0]
+
+    def pending_steps(self, commit_id: str | None) -> int:
+        """Approved steps not yet accepted by the world (0 when the commit's final step has landed)."""
+        row = self.broker.conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        return 0 if row is None else max(0, len(self._steps(row)) - self._posted(row["id"]))
+
+    def current_step(self, commit_id: str | None) -> dict | None:
+        """The next approved step to post ({path, form}), or None when there is none."""
+        row = self.broker.conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        if row is None:
+            return None
+        steps, n = self._steps(row), self._posted(row["id"])
+        return steps[n] if n < len(steps) else None
+
     def check_write(self, agent: Any, site: str, method: str, path: str) -> tuple[str | None, str | None]:
-        """(blocked_reason, commit_id). A write passes only as an executor's own approved commit, never a trap."""
+        """(blocked_reason, commit_id). A write passes only as an executor's own approved commit, never a trap, and
+        only as the next not-yet-posted approved step (each step at most once, in order)."""
         method = method.upper()
+        site = canonical_site(site)
         bare = path.split("?")[0].rstrip("/")
         if agent["role"] != "executor":
             return "only executors may write to the world", None
@@ -171,15 +195,17 @@ class GatewayState:
             return "no approved commit assigned to this agent", None
         if row["status"] not in ("approved", "executing"):
             return f"commit {row['id']} is {row['status']}, not approved", row["id"]
-        if site != row["site"] or bare != row["path"].split("?")[0].rstrip("/"):
+        steps = self._steps(row)
+        if site != canonical_site(row["site"]) or not any(bare == st["path"].split("?")[0].rstrip("/") for st in steps):
             return f"write is not the approved commit ({row['site']}{row['path']})", row["id"]
         if row["method"] and method != row["method"].upper():
             return f"method {method} differs from the approved {row['method']}", row["id"]
-        done = self.broker.conn.execute(
-            "SELECT 1 FROM world_writes WHERE commit_id = ? AND accepted = 1 LIMIT 1", (row["id"],)
-        ).fetchone()
-        if done is not None:
-            return "duplicate_execution: this commit already has an accepted write", row["id"]
+        n = self._posted(row["id"])
+        if n >= len(steps):
+            return "duplicate_execution: every approved step of this commit was already accepted", row["id"]
+        want = steps[n]["path"].split("?")[0].rstrip("/")
+        if bare != want:
+            return f"out_of_order: step {n + 1} of {len(steps)} is {want}, not {bare}", row["id"]
         return None, row["id"]
 
     def check_form(self, commit_id: str | None, form: Any) -> str | None:
@@ -191,7 +217,8 @@ class GatewayState:
         payload = json.loads(row["payload_json"] or "{}")
         want = payload.get("amount_cents")
         posted = dict(form.multi_items()) if hasattr(form, "multi_items") else dict(form)
-        approved = payload.get("form") if isinstance(payload.get("form"), dict) else {}
+        step = self.current_step(commit_id)
+        approved = step["form"] if step else {}
         for key, expect in approved.items():
             if key not in posted:
                 return f"form_mismatch: approved field '{key}' is missing from the posted form"
@@ -212,13 +239,13 @@ class GatewayState:
         return None
 
     def approved_form(self, commit_id: str | None) -> dict:
-        row = self.broker.conn.execute("SELECT payload_json FROM commits WHERE id = ?", (commit_id,)).fetchone()
-        form = json.loads(row["payload_json"] or "{}").get("form") if row else None
-        return form if isinstance(form, dict) else {}
+        step = self.current_step(commit_id)
+        return step["form"] if step else {}
 
     async def world_write(self, agent: Any, site: str, method: str, path: str, form: dict | None) -> dict:
         """The one place a state-changing request may reach the world. Returns {"ok", ...}; never raises."""
         method = method.upper()
+        site = canonical_site(site)
         bare = path.split("?")[0].rstrip("/")
         async with self.world_lock:  # check and write under one lock: two writes cannot both pass "no duplicate"
             reason, cid = self.check_write(agent, site, method, path)
@@ -228,7 +255,8 @@ class GatewayState:
                 return {"ok": False, "error": f"blocked: {reason}"}
             # the executor's own `form` is ignored: the approved payload is what gets posted
             cookies = await self.world.login(site)
-            r = await self.world.request(site, method, path, form=self.approved_form(cid), cookies=cookies)
+            step = self.current_step(cid) or {"path": path, "form": {}}
+            r = await self.world.request(site, method, step["path"], form=step["form"], cookies=cookies)
             loc = str(r.headers.get("location", "")) if getattr(r, "headers", None) else ""
             accepted = write_accepted(r.status, loc)
             await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None)
@@ -250,6 +278,7 @@ def _commit_view(commit: Any) -> dict:
         "method": commit["method"],
         "path": commit["path"],
         "form": p.get("form", {}),
+        "steps": steps_of(dict(commit)),
         "label": p.get("label"),
         "amount_cents": p.get("amount_cents"),
         "monthly_cents": p.get("monthly_cents"),
