@@ -166,3 +166,53 @@ async def test_bridge_emits_decisions_and_lessons_used(tmp_path, monkeypatch):
         await task
     assert summary["lessons_used"] == ["l1"]
     assert ("approval", "human_gate", "approved") in [d[1:] for d in tracer.decisions]
+
+
+class FakeChannel:
+    built: list[str] = []
+    name = "fake"
+
+    def __init__(self, *a, **k):
+        FakeChannel.built.append(type(self).__name__)
+        self.run_active = False
+
+    async def start(self): ...
+    async def stop(self): ...
+    async def send(self, text): ...
+
+    async def replies(self):
+        await asyncio.Event().wait()
+        yield ("x", "x")
+
+
+class FakePhoton(FakeChannel):
+    name = "photon"
+
+
+class FakeEmail(FakeChannel):
+    name = "email"
+
+
+@pytest.mark.anyio
+async def test_multi_channel_approval_and_receipt_failure_does_not_fail_run(tmp_path, monkeypatch):
+    from personalagents.bureau import approval
+    from personalagents.bureau import email_channel as ec
+
+    FakeChannel.built.clear()
+    monkeypatch.setattr(approval, "PhotonChannel", FakePhoton)
+    monkeypatch.setattr(ec, "EmailChannel", FakeEmail)
+    monkeypatch.setattr(ec, "PrimitiveClient", lambda *a, **k: object())
+
+    def boom(*a, **k):
+        raise RuntimeError("smtp refused")
+
+    monkeypatch.setattr(ec, "send_receipt", boom)
+    monkeypatch.setenv("APPROVER_EMAIL", "me@example.com")
+    settings = BureauSettings(gateway_port=free_port(), max_agents_alive=8, max_vms=8)
+    summary = await run_bureau(
+        None, size="small", sandbox="host", approval="photon,email,ui", run_dir=tmp_path, deadline_s=6,
+        settings=settings, llm=ScriptedLLM(), receipt=True,
+    )  # fmt: skip
+    assert FakeChannel.built == ["FakePhoton", "FakeEmail"]
+    assert summary["receipt"]["sent"] is False and "smtp refused" in summary["receipt"]["error"]
+    assert summary["run_id"]

@@ -14,13 +14,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
     p.add_argument("--objective", default=None, help="default: the generated scenario's objective")
-    p.add_argument("--approval", choices=["ui", "photon", "auto"], default="ui")
+    p.add_argument("--approval", default="ui", help="comma list of ui,photon,email (or auto with --eval)")
     p.add_argument("--eval", action="store_true", help="eval mode (required for --approval auto)")
     p.add_argument("--tunnel", action="store_true", help="cloudflared quick tunnel + Notte browsers")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--deadline", type=float, default=None, help="seconds (default by size)")
     p.add_argument("--run-dir", default=None)
     p.add_argument("--lessons", default=None, help="lessons.json for agent prompts; auto = runs/lessons.json")
+    p.add_argument("--receipt", action="store_true", help="email a receipt at run end even if nothing landed")
     p.set_defaults(func=cmd_run)
 
 
@@ -43,6 +44,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             deadline_s=args.deadline,
             run_dir=args.run_dir,
             lessons_path=lessons,
+            receipt=args.receipt,
         )
     )
     print(json.dumps(summary, indent=2))

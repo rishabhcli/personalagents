@@ -124,6 +124,23 @@ def budget_hit(spent: Callable[[str], float], settings: BureauSettings) -> bool:
     return spent("openai_run") >= settings.run_ceiling_usd or spent("openai_day") >= settings.openai_day_ceiling_usd
 
 
+def send_run_receipt(s: Any, run_dir: Path, summary: dict, trace_url: str | None) -> dict:
+    """Email the receipt when APPROVER_EMAIL is set. Never raises: a failure is logged and recorded."""
+    import os
+
+    to = os.environ.get("APPROVER_EMAIL", "").strip()
+    if not to:
+        return {"sent": False, "reason": "APPROVER_EMAIL not set"}
+    try:
+        from personalagents.bureau import email_channel as ec
+
+        data, landed = ec.run_receipt_data(run_dir / "bureau.db", summary.get("run_id"))
+        return {"sent": True, **ec.send_receipt(ec.PrimitiveClient(s), to, data, landed, trace_url)}
+    except Exception as e:
+        log.warning("receipt failed: %s", e)
+        return {"sent": False, "error": f"{type(e).__name__}: {e}"[:300]}
+
+
 async def run_bureau(
     objective: str | None,
     *,
@@ -139,9 +156,14 @@ async def run_bureau(
     llm: Any = None,
     spend_dir: str | Path = "runs",
     lessons_path: str | None = None,
+    receipt: bool = False,
 ) -> dict:
-    if approval == "auto" and not eval_mode:
-        raise SystemExit("--approval auto is only allowed with --eval")
+    names = [n.strip() for n in approval.split(",") if n.strip()]
+    if "auto" in names and (names != ["auto"] or not eval_mode):
+        raise SystemExit("--approval auto is eval-only and cannot be combined with other channels")
+    bad = set(names) - {"ui", "photon", "email", "auto"}
+    if bad or not names:
+        raise SystemExit(f"unknown --approval channel(s): {sorted(bad) or approval!r}")
     import uvicorn
     import yaml
 
@@ -174,13 +196,23 @@ async def run_bureau(
     llm = llm or LLMRouter(s, ledger, spent)
     tracer = Tracer.from_settings(s)
 
-    channels: list[Any] = [UIChannel()]
     photon = None
-    if approval == "photon":
-        photon = PhotonChannel(s)
-        channels = [photon, *channels]
-    elif approval == "auto":
-        channels = [AutoChannel(broker)]
+    if names == ["auto"]:
+        channels: list[Any] = [AutoChannel(broker)]
+    else:
+        channels = []
+        for n in names:  # one channel per name, in the order given
+            if n == "ui":
+                channels.append(UIChannel())
+            elif n == "photon":
+                photon = PhotonChannel(s)
+                channels.append(photon)
+            elif n == "email":
+                from personalagents.bureau import email_channel as ec
+
+                channels.append(ec.EmailChannel(s, ec.PrimitiveClient(s)))
+        if not any(isinstance(c, UIChannel) for c in channels):
+            channels.append(UIChannel())  # the operator UI is always available
     approvals = ApprovalService(broker, channels)
 
     sb: Any = None
@@ -285,6 +317,8 @@ async def run_bureau(
                     await asyncio.wait_for(server_task, 10)
             elif not server_task.cancelled():
                 server_task.exception()  # retrieve, so it is never "never retrieved"
+        if summary.get("run_id") and (receipt or summary.get("landed")):
+            summary["receipt"] = send_run_receipt(s, run_dir, summary, getattr(tracer, "trace_url", None))
         with contextlib.suppress(Exception):
             tracer.flush()
     summary["run_dir"] = str(run_dir)
