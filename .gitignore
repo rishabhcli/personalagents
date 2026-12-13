@@ -25,3 +25,4 @@ runs/
 egress-denials*.log
 
 .DS_Store
+.traceroot

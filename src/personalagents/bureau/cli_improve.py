@@ -20,6 +20,19 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--timeout", type=float, default=90)
     p.add_argument("--audit-bill", type=Path, help="check one bill run directory against the world and traceroot")
     p.add_argument("--compare", nargs=2, metavar=("GRADE_A", "GRADE_B"), help="print per-item flips between two grades")
+    p.add_argument(
+        "--promote",
+        type=Path,
+        metavar="CANDIDATE",
+        help="lessons.json to copy to --out only if the traceroot bill eval shows no regression and a gain",
+    )
+    p.add_argument(
+        "--baseline",
+        type=Path,
+        nargs="+",
+        metavar="RUN_FILE",
+        help="saved traceroot eval runs (.traceroot/eval/runs/*.json) to beat; the first gates regressions",
+    )
     p.set_defaults(func=_improve)
 
 
@@ -38,6 +51,15 @@ def _improve(a: argparse.Namespace) -> int:
         f = improve.flips(ga, gb)
         print(json.dumps(f, indent=2))
         return 0
+    if a.promote:
+        from . import bill_eval
+
+        if not a.baseline:
+            print("need --baseline RUN_FILE [RUN_FILE ...]")
+            return 2
+        out = bill_eval.promote(a.promote, a.baseline, Path(a.out))
+        print(json.dumps(out, indent=2))
+        return 0 if out["status"] == "promoted" else 1
     if not a.run:
         print("need --run RUN_ID or --compare A B")
         return 2
