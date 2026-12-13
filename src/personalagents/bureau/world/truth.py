@@ -109,7 +109,7 @@ def grade(world_db: Path, bureau_db: Path, answer_key: dict) -> dict:
     finally:
         bcon.close()
     good = [c for c in claims if c in truths]
-    precision = len(good) / len(claims) if claims else 1.0
+    precision = len(good) / len(claims) if claims else None
     recall = len(set(good)) / len(truths) if truths else 1.0
     return {
         "items": results,
@@ -125,4 +125,5 @@ def grade(world_db: Path, bureau_db: Path, answer_key: dict) -> dict:
         "verifier_accuracy": precision,
         "verifier_recall": recall,
         "landed_claims": len(claims),
+        "verifier_claims": len(claims),
     }
