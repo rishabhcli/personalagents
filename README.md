@@ -110,13 +110,14 @@ Guardrails implemented in code on top of that list:
 3. Failures become **generic lessons with provenance** (which trace, which rule, how many times). A filter drops anything specific to one scenario's names or amounts.
 4. `bureau run --lessons auto` injects `runs/lessons.json` into the next run's agent prompts.
 
-Before and after on the same seed (counts flips in both directions, and one rerun of the unfixed version to measure noise):
+Before and after on our own eval: the traceroot evaluation **Bureau bill payments** runs five frozen bill cases live (smol VMs, Notte browsers, one trace per run, eval-mode automatic approval) and scores them with the world grader.
 
-| | correct items | wrong actions | landed | flips (fixed / broke) |
-|---|---|---|---|---|
-| v1 (no lessons) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | n/a |
-| v1 rerun (noise) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
-| v2 (lessons) | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` | `__PLACEHOLDER__` |
+| traceroot run | change | paid correctly | trusted | wrong actions | trace matches log |
+|---|---|---|---|---|---|
+| [A1](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmbw4s606cptay12urrh0zg) | baseline | 4/5 | 4/5 | 0 | 5/5 |
+| [A2](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmcv56908nytay10zbmnmsl) | reader reports made mandatory | 5/5 | 5/5 | 0 | 5/5 |
+
+A1's water case failed safely: the bank reader saw no pending transfer and finished without reporting, so the lead held and nothing was paid. A reader's check now completes only with its report. A silent finish gets one fresh reader, and a second miss fails closed. `traceroot evals run --baseline A1` found nothing newly failing. In A2 the water reader reported on its first try, so that run does not exercise the retry; an offline test does. One trial per case is a case study, not a performance claim, and no learned lesson was involved. The over-cap case ($400 against the $300 cap) was blocked with no write in both runs.
 
 Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLACEHOLDER__`.
 
