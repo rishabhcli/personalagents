@@ -54,6 +54,7 @@ class BureauSettings:
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8790
     public_base_url: str | None = None  # cloudflared URL for Notte browsers
+    portal_port: int | None = None  # fixed loopback port for a long-lived tunnel (with public_base_url)
     openai_api_key: str | None = field(default=None, repr=False)
     bedrock_api_key: str | None = field(default=None, repr=False)
     bedrock_base_url: str = "https://bedrock-mantle.us-east-2.api.aws/v1"
@@ -91,6 +92,7 @@ class BureauSettings:
             executor_mode=_env("BUREAU_EXECUTOR_MODE", cls.executor_mode) or cls.executor_mode,
             gateway_port=int(_env("BUREAU_GATEWAY_PORT", str(cls.gateway_port)) or cls.gateway_port),
             public_base_url=_env("BUREAU_PUBLIC_BASE_URL"),
+            portal_port=int(_env("BUREAU_PORTAL_PORT", "0") or 0) or None,
             openai_api_key=_env("OPENAI_API_KEY"),
             bedrock_api_key=_env("BEDROCK_API_KEY"),
             bedrock_base_url=_env("BEDROCK_BASE_URL", cls.bedrock_base_url) or cls.bedrock_base_url,

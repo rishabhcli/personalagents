@@ -340,8 +340,7 @@ async def run_bureau(
         if tunnel:
             from personalagents.bureau import browser as browser_mod
 
-            portal = browser_mod.PortalListener(state)
-            tunnel_proc, url = await asyncio.to_thread(browser_mod.start_tunnel, await portal.ready())
+            portal, tunnel_proc, url = await browser_mod.open_portal(state, s)
             s = replace(s, public_base_url=url)
             browser = browser_mod.BrowserPool(s, url)
             if hasattr(llm, "settings"):

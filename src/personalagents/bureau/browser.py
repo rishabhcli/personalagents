@@ -254,7 +254,7 @@ def stop_tunnel(proc: subprocess.Popen) -> None:
 class PortalListener:
     """Start a separate ephemeral loopback listener. Only ProxyGate is reachable from cloudflared."""
 
-    def __init__(self, state: Any):
+    def __init__(self, state: Any, port: int = 0):
         import socket
 
         import uvicorn
@@ -262,7 +262,8 @@ class PortalListener:
         from .gateway import ProxyGate
 
         self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
         self.port = self.sock.getsockname()[1]
         self.server = uvicorn.Server(
             uvicorn.Config(ProxyGate(state), lifespan="off", access_log=False, log_level="warning", proxy_headers=False)
@@ -283,3 +284,22 @@ class PortalListener:
             await asyncio.wait_for(self.task, timeout=10)
         finally:
             self.sock.close()
+
+
+async def open_portal(state: Any, settings: Any) -> tuple[PortalListener, subprocess.Popen | None, str]:
+    """Start the browser-only listener and return (listener, tunnel process or None, public base URL).
+
+    With BUREAU_PORTAL_PORT and BUREAU_PUBLIC_BASE_URL set, an operator-run tunnel already forwards that fixed
+    loopback port, so every run reuses it: trycloudflare refuses new quick tunnels with 429 after many runs.
+    Otherwise open a quick tunnel for this run, as before.
+    """
+    portal = PortalListener(state, port=settings.portal_port or 0)
+    port = await portal.ready()
+    if settings.public_base_url and settings.portal_port:
+        return portal, None, settings.public_base_url.rstrip("/")
+    try:
+        proc, url = await asyncio.to_thread(start_tunnel, port)
+    except BaseException:
+        await portal.close()
+        raise
+    return portal, proc, url

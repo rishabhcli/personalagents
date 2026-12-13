@@ -238,3 +238,44 @@ async def test_a_reader_that_finishes_without_reporting_gets_one_retry(state):
     assert current(state, retry)["task_id"] == tid
     await _finish(state, token2)
     assert b.conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "failed"
+
+
+@pytest.mark.anyio
+async def test_portal_reuses_a_long_lived_tunnel_when_configured(state, monkeypatch):
+    """trycloudflare refused new quick tunnels with 429 on 13 Dec. One tunnel must be able to serve every run."""
+    import dataclasses
+    import socket
+
+    from personalagents.bureau import browser as browser_mod
+
+    def no_new_tunnel(port, timeout=30.0):
+        raise AssertionError("a configured tunnel must be reused")
+
+    monkeypatch.setattr(browser_mod, "start_tunnel", no_new_tunnel)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    s = dataclasses.replace(state.settings, public_base_url="https://reuse.trycloudflare.com/", portal_port=port)
+    portal, proc, url = await browser_mod.open_portal(state, s)
+    try:
+        assert (portal.port, proc, url) == (port, None, "https://reuse.trycloudflare.com")
+    finally:
+        await portal.close()
+
+
+@pytest.mark.anyio
+async def test_portal_opens_a_quick_tunnel_by_default(state, monkeypatch):
+    from personalagents.bureau import browser as browser_mod
+
+    seen = []
+
+    def fake_tunnel(port, timeout=30.0):
+        seen.append(port)
+        return "proc", "https://fresh.trycloudflare.com"
+
+    monkeypatch.setattr(browser_mod, "start_tunnel", fake_tunnel)
+    portal, proc, url = await browser_mod.open_portal(state, state.settings)
+    try:
+        assert (proc, url, seen) == ("proc", "https://fresh.trycloudflare.com", [portal.port])
+    finally:
+        await portal.close()
