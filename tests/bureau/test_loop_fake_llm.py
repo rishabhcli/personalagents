@@ -124,3 +124,45 @@ async def test_scripted_swarm_lands_one_cancel(tmp_path):
     assert by["sub_streamly"]["correct"] and by["sub_streamly"]["actual"] == "cancel"
     assert g["mutations"] == 1
     assert g["verifier_accuracy"] == 1.0
+
+
+class DecisionTracer:
+    enabled = False
+
+    def __init__(self):
+        self.decisions: list[tuple] = []
+
+    def decision(self, *a):
+        self.decisions.append(a)
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+@pytest.mark.anyio
+async def test_bridge_emits_decisions_and_lessons_used(tmp_path, monkeypatch):
+    from personalagents.bureau import improve
+    from personalagents.bureau.tracing import Tracer
+
+    tracer = DecisionTracer()
+    monkeypatch.setattr(Tracer, "from_settings", classmethod(lambda cls, s, **k: tracer))
+    lessons = tmp_path / "lessons.json"
+    improve.save_lessons(
+        lessons,
+        [improve.Lesson("l1", "Never pay twice.", "commit_check", "dup", 2)],
+        "r0",
+    )
+    port = free_port()
+    settings = BureauSettings(gateway_port=port, max_agents_alive=8, max_vms=8)
+    stop = asyncio.Event()
+    task = asyncio.create_task(approver(port, stop))
+    try:
+        summary = await run_bureau(
+            None, size="small", sandbox="host", approval="ui", run_dir=tmp_path / "run", deadline_s=90,
+            settings=settings, llm=ScriptedLLM(), lessons_path=str(lessons),
+        )  # fmt: skip
+    finally:
+        stop.set()
+        await task
+    assert summary["lessons_used"] == ["l1"]
+    assert ("approval", "human_gate", "approved") in [d[1:] for d in tracer.decisions]

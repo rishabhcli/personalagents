@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+from pathlib import Path
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -19,6 +20,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--deadline", type=float, default=None, help="seconds (default by size)")
     p.add_argument("--run-dir", default=None)
+    p.add_argument("--lessons", default=None, help="lessons.json for agent prompts; auto = runs/lessons.json")
     p.set_defaults(func=cmd_run)
 
 
@@ -26,6 +28,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     from personalagents.bureau.runner import run_bureau
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    lessons = args.lessons
+    if lessons == "auto":
+        lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
     summary = asyncio.run(
         run_bureau(
             args.objective,
@@ -37,6 +42,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             seed=args.seed,
             deadline_s=args.deadline,
             run_dir=args.run_dir,
+            lessons_path=lessons,
         )
     )
     print(json.dumps(summary, indent=2))

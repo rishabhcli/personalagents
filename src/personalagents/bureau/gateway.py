@@ -84,6 +84,7 @@ class GatewayState:
     approval_task: asyncio.Task | None = None
     bench_scenario: Any = None  # set by bench.run_one: enables the lead's chat_kai / report_to_kai
     wrong_codes: dict[str, int] = field(default_factory=dict)
+    lessons_block: str = ""  # from improve.lessons_block; appended to every role's system prompt
 
     # ------------------------------------------------------------------ run facts (read from the runs table)
 
@@ -266,6 +267,8 @@ def _task_view(t: Any) -> dict:
 
 
 def _assignment(state: GatewayState, agent: Any, system: str, brief: str, turns: int) -> dict:
+    if state.lessons_block:
+        system = system + "\n\n" + state.lessons_block
     return {
         "assignment": {
             "agent_id": agent["id"],
@@ -588,7 +591,9 @@ def create_app(state: GatewayState) -> FastAPI:
         agent = auth(request)
         data = await body(request)
         result = data.get("result")
-        await asyncio.to_thread(b.finish, agent["id"], result if isinstance(result, dict) else {"result": result})
+        res = result if isinstance(result, dict) else {"result": result}
+        await asyncio.to_thread(b.finish, agent["id"], res)
+        b.emit("agent.finished", agent["id"], note=res.get("note"))
         if state.browser is not None:
             await state.browser.close(agent["id"])
         state.tracer.end_agent(agent["id"])

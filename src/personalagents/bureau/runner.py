@@ -138,13 +138,14 @@ async def run_bureau(
     settings: BureauSettings | None = None,
     llm: Any = None,
     spend_dir: str | Path = "runs",
+    lessons_path: str | None = None,
 ) -> dict:
     if approval == "auto" and not eval_mode:
         raise SystemExit("--approval auto is only allowed with --eval")
     import uvicorn
     import yaml
 
-    from personalagents.bureau import db
+    from personalagents.bureau import db, improve
     from personalagents.bureau.approval import ApprovalService, PhotonChannel, UIChannel
     from personalagents.bureau.broker import Broker
     from personalagents.bureau.gateway import GatewayState, create_app
@@ -190,6 +191,7 @@ async def run_bureau(
     server_task: asyncio.Task | None = None
     sched: Scheduler | None = None
     started_photon = False
+    bridge: Any = None
     summary: dict = {}
     try:
         if sandbox == "smol":
@@ -213,6 +215,11 @@ async def run_bureau(
                 llm.settings = s
 
         state = GatewayState(broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity)
+        lessons_used: list[str] = []
+        if lessons_path and Path(lessons_path).exists():
+            lessons = improve.load_lessons(lessons_path)
+            state.lessons_block = improve.lessons_block(lessons)
+            lessons_used = [le.id for le in lessons]
         app = create_app(state)
         server = uvicorn.Server(
             uvicorn.Config(app, host=s.gateway_host, port=s.gateway_port, log_level="warning", lifespan="on")
@@ -241,11 +248,19 @@ async def run_bureau(
             await photon.start()
             started_photon = True
             photon.run_active = True
+        bridge = improve.TraceBridge(broker, tracer)
+        bridge.start()
         tracer.start_run(run_id, objective)
         summary = await sched.run(
-            objective, {"cap_cents": key.get("cap_cents", s.cap_cents)}, deadline_s or DEADLINES_S.get(size, 300.0)
+            objective,
+            {"cap_cents": key.get("cap_cents", s.cap_cents), "lessons_used": lessons_used},
+            deadline_s or DEADLINES_S.get(size, 300.0),
         )
+        summary["lessons_used"] = lessons_used
     finally:
+        if bridge is not None:
+            with contextlib.suppress(Exception):
+                await bridge.stop()
         if photon is not None:
             photon.run_active = False
             if started_photon:

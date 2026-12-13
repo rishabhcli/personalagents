@@ -623,3 +623,25 @@ async def test_proxied_pay_must_keep_every_approved_form_value(broker):
     assert (await go({"amount": "82.00"})).status_code == 403
     ok = await go({"method": " bank ", "amount": "82", "csrf": "hidden", "idem": "x"})
     assert ok.status_code == 200
+
+
+async def test_lessons_block_in_every_role_system_prompt(client, broker, state):
+    state.lessons_block = "LESSONS LEARNED:\n- never pay twice"
+    broker.create_task("look at streambox", "goal", "item")
+    _, th = broker.register_agent("helper")
+    h = (await client.post("/v1/agent/next", json={}, headers=hdr(th))).json()["assignment"]
+    assert h["system"].endswith("\n\nLESSONS LEARNED:\n- never pay twice")
+    with broker._lock, broker.conn:
+        broker.conn.execute(
+            "INSERT INTO runs(id, objective, status, started_at, config_json) VALUES ('r', 'o', 'running', 0, '{}')"
+        )
+    _, tl = broker.register_agent("lead")
+    lead = (await client.post("/v1/agent/next", json={}, headers=hdr(tl))).json()["assignment"]
+    assert "never pay twice" in lead["system"]
+
+
+async def test_finish_emits_agent_finished_with_note(client, broker):
+    a, t = broker.register_agent("helper")
+    await client.post("/v1/finish", json={"result": {"note": "max_turns"}}, headers=hdr(t))
+    ev = events(broker, "agent.finished")
+    assert len(ev) == 1
