@@ -95,6 +95,11 @@ def format_batch(batch: Any, commits: Sequence[Any]) -> str:
         elif action == "pay":
             spend += cents
             line = f"pay {label} {_usd(cents)}"
+            if _get(c, "predicate"):
+                proof = json.loads(_get(c, "predicate"))
+                if proof.get("type") == "payment_posted":
+                    due = proof["due_cents"]
+                    line += f" by bank, no extras ({_usd(due)} due less {_usd(due - cents)} in transit)"
         elif action == "dispute":
             line = f"dispute {_usd(cents)} {label}"
         else:
@@ -110,6 +115,8 @@ def format_batch(batch: Any, commits: Sequence[Any]) -> str:
     if savings:
         totals.append(f"Saves {_usd(savings)}/mo")
     lines.append(" | ".join(totals) if totals else "No money leaves your accounts.")
+    if len(commits) == 1 and _get(commits[0], "predicate") and _get(commits[0], "action") == "pay":
+        lines.append(f"Reply NO {_get(batch, 'code', '')} to decline.")
     lines.append(f"Reply YES {_get(batch, 'code', '')} to approve all.")
     return "\n".join(lines[:MAX_BATCH_LINES])
 
@@ -203,6 +210,7 @@ class PhotonChannel:
         self._replies: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self._objectives: asyncio.Queue[str] = asyncio.Queue()
         self._sio: Any = None
+        self._seen: dict[str, None] = {}
 
     def __repr__(self) -> str:
         return f"PhotonChannel(thread={'open' if self.space_id else 'closed'})"
@@ -217,8 +225,20 @@ class PhotonChannel:
             self.rejected_senders += 1
             log.info("photon: ignored message from non-approver")
             return
-        self.space_id = (obj.get("space") or {}).get("id") or self.space_id
-        self.sender_id = (obj.get("receivedBy") or {}).get("id") or self.sender_id
+        space = obj.get("space") or {}
+        line = (obj.get("receivedBy") or {}).get("id")
+        if space.get("kind") not in (None, "direct") or not space.get("id") or not line:
+            return
+        if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
+            return
+        mid = obj.get("id")
+        if mid and mid in self._seen:
+            return
+        if mid:
+            self._seen[mid] = None
+            if len(self._seen) > 2048:
+                del self._seen[next(iter(self._seen))]
+        self.space_id, self.sender_id = space["id"], line
         text = ((obj.get("content") or {}).get("text") or "").strip()
         if not text:
             return
@@ -303,7 +323,7 @@ class PhotonChannel:
             await sio.emit("subscribe", {"startSeq": 0, "apiVersion": self._version})
 
         @sio.on("delivery")
-        async def delivery(event):
+        async def delivery(event, metadata=None):
             try:
                 self.handle_event(event)
             except Exception:  # never kill the socket on a malformed event

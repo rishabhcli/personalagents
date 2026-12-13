@@ -8,6 +8,7 @@ from typing import Protocol
 
 
 class ContractContext(Protocol):
+    def outcome(self, predicate: dict) -> bool: ...
     def fetch(self, site: str, path: str) -> str: ...
     def emails(self, query: str) -> list[str]: ...
     def sql(self, query: str) -> list[dict]: ...
@@ -38,6 +39,8 @@ def predicates_of(contract) -> list[dict]:
 
 def _check(pred: dict, ctx: ContractContext) -> tuple[bool, str]:
     kind = pred.get("type")
+    if kind in ("payment_posted", "subscription_cancelled", "dispute_submitted"):
+        return ctx.outcome(pred), f"{kind} {pred['entity']} matched gateway receipt and world"
     if kind == "page_matches":
         page = ctx.fetch(pred["site"], pred["path"])
         return bool(re.search(pred["regex"], page or "")), f"{pred['site']}{pred['path']} ~ {pred['regex']}"

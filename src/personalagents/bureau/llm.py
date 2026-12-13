@@ -21,6 +21,7 @@ import openai
 from openai import AsyncOpenAI
 
 from personalagents.bureau.settings import BureauSettings
+from .compute import BudgetExceeded
 
 # USD per 1M tokens: (input, cached input, output); cache writes are billed at CACHE_WRITE_PRICES.
 PRICES: dict[str, tuple[float, float, float]] = {"gpt-6.3-astra": (8.00, 0.40, 40.00)}
@@ -42,8 +43,9 @@ _FAILOVER_ERRORS = (
 )
 
 
-class BudgetExceeded(Exception):
-    """Raised before a call when the OpenAI day ceiling or the run ceiling would be crossed."""
+PRICES.update({"gpt-6.2-sol":(2.0,0.1,10.0),"gpt-6-luna":(0.1,0.01,0.5),
+               "zai.glm-5":(1.0,1.0,3.2),"moonshotai.kimi-k2.5":(.60,.60,3.)})
+CACHE_WRITE_PRICES.update({"gpt-6.2-sol":2.5,"gpt-6-luna":.125})
 
 
 def split_model(spec: str) -> tuple[str, str]:
@@ -54,7 +56,7 @@ def split_model(spec: str) -> tuple[str, str]:
 def compute_cost(model: str, tokens_in: int, tokens_cached: int, tokens_out: int, cache_write: int = 0) -> float:
     p = PRICES.get(model)
     if p is None:
-        return 0.0
+        raise BudgetExceeded(f"unpriced route {model}")
     ordinary = max(tokens_in - tokens_cached - cache_write, 0)
     write = CACHE_WRITE_PRICES.get(model, p[0])
     return (ordinary * p[0] + tokens_cached * p[1] + cache_write * write + tokens_out * p[2]) / 1e6
@@ -97,7 +99,7 @@ def to_responses_tools(tools: list[dict]) -> list[dict]:
                 "name": f["name"],
                 "description": f.get("description", ""),
                 "parameters": f.get("parameters", {"type": "object", "properties": {}}),
-                "strict": False,
+                "strict": f.get("strict", False),
             }
         )
     return out
@@ -169,8 +171,12 @@ class LLMRouter:
         ledger: Callable[[dict], None],
         spent_usd: Callable[[str], float],
         client_factory: Callable[[str], AsyncOpenAI] | None = None,
+        compute=None,
+        broker=None,
     ):
         self.settings = settings
+        self.compute,self.broker=compute,broker
+        self.last_route={}
         self.ledger = ledger
         self.spent_usd = spent_usd
         self._factory = client_factory or self._default_client
@@ -198,7 +204,7 @@ class LLMRouter:
     # -- policy
     def _pick_model(self, role: str) -> str:
         spec = self.settings.model_for(role)
-        if role == "verifier" and split_model(spec)[0].startswith("openai"):
+        if self.settings.swarm_policy=="flat" and role == "verifier" and split_model(spec)[0].startswith("openai"):
             if self.spent_usd("openai_run") > HOT_FRACTION * self.settings.run_ceiling_usd:
                 return self.settings.model_helper
         return spec
@@ -222,12 +228,15 @@ class LLMRouter:
         spec = self._pick_model(role)
         provider, model = split_model(spec)
         self._check_budget(provider)
-        can_fail_over = role in ("helper", "executor") and spec != self.settings.model_helper_alt
+        can_fail_over = self.settings.swarm_policy=="flat" and role in ("helper", "executor") and spec != self.settings.model_helper_alt
         try:
             return await self._call(agent_id, role, provider, model, messages, tools, short_timeout=can_fail_over)
         except Exception as e:
             if not (can_fail_over and self._should_fail_over(e)):
                 raise
+        if self.broker:
+            self.broker.emit("route.fallback",agent_id,reason="provider_error",requested=spec,
+                selected=self.settings.model_helper_alt)
         provider, model = split_model(self.settings.model_helper_alt)
         self._check_budget(provider)
         return await self._call(agent_id, role, provider, model, messages, tools, short_timeout=False)
@@ -245,7 +254,19 @@ class LLMRouter:
         client = self._client(provider)
         if provider == "bedrock" and short_timeout:
             client = client.with_options(timeout=BEDROCK_TIMEOUT_S, max_retries=0)
+        effort,limit,timeout=self.settings.profile(role)
+        if self.settings.swarm_policy!="flat" or self.compute:
+            client=client.with_options(timeout=BEDROCK_TIMEOUT_S if short_timeout and provider=="bedrock" else timeout,max_retries=0)
         async with self._sem(provider):
+            if self.broker and self.broker.swarm:
+                self.broker.swarm.check_live(agent_id)
+            if self.compute:
+                # Byte count plus framing deliberately overestimates text tokens.
+                upper=len(json.dumps([messages,tools]).encode())+128*(len(messages)+len(tools)+1)
+                if upper>272000:
+                    raise BudgetExceeded("compact the conversation before long-context pricing")
+                maximum=compute_cost(model,upper,0,limit,cache_write=upper)
+                ticket=self.compute.reserve(provider,maximum,role in ("executor","verifier"))
             t0 = time.perf_counter()
             if provider == "openai-responses":
                 msg, usage = await self._responses(client, role, model, messages, tools)
@@ -253,6 +274,10 @@ class LLMRouter:
                 msg, usage = await self._completions(client, provider, role, model, messages, tools)
         latency_ms = int((time.perf_counter() - t0) * 1000)
         tin, cached, tout, written = usage
+        cost=compute_cost(model,tin,cached,tout,written)
+        if self.compute and (tin or tout):
+            self.compute.settle(ticket,cost)
+        self.last_route[agent_id]=(provider+":"+model,effort)
         self.ledger(
             {
                 "agent_id": agent_id,
@@ -262,7 +287,8 @@ class LLMRouter:
                 "tokens_in": tin,
                 "tokens_cached": cached,
                 "tokens_out": tout,
-                "cost_usd": compute_cost(model, tin, cached, tout, written),
+                "cost_usd": cost,
+                **({"tier":role,"effort":effort} if self.broker else {}),
                 "latency_ms": latency_ms,
                 "created_at": datetime.now(UTC).isoformat(),
             }
@@ -279,8 +305,8 @@ class LLMRouter:
         kw: dict[str, Any] = {
             "model": model,
             "input": items,
-            "reasoning": {"effort": "low"},
-            "max_output_tokens": 2000,
+            "reasoning": {"effort": self.settings.profile(role)[0] or "low"},
+            "max_output_tokens": self.settings.profile(role)[1],
             "prompt_cache_key": f"bureau-{role}",
         }
         if instructions:
@@ -308,7 +334,9 @@ class LLMRouter:
         if tools:
             kw["tools"] = tools
         if provider == "bedrock":
-            kw["max_completion_tokens"] = 600
+            kw["max_completion_tokens"] = self.settings.profile(role)[1]
+            if role=="specialist":
+                kw["reasoning_effort"]="high"
             if tools:
                 kw["tool_choice"] = "auto"
                 kw["parallel_tool_calls"] = True

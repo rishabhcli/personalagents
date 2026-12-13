@@ -36,3 +36,5 @@ Use the site id exactly as the world lists it (for example the part before `.exa
   nothing matches and `inbox_search` finds no receipt, `publish('merchants', [{descriptor: <exact descriptor>, name: null, known_vendor: 0}], evidence)`. Then
   `{action: "dispute", site: <the bank or card site>, path: "/dispute/<txn id>", payload: {label, txn_id: <id>, form: {"reason": ..., "details": ..., "amount": "", "evidence": ""}}}`.
 If `propose_commit` returns an error, fix exactly what it names and call it again; do not invent sites or paths.
+
+Use inspect_source for subscription usage. Return finish with outcome keep and evidence_refs for each active subscription. A statement alone cannot establish completion. prepare_payment with site and entity (bill ID) performs the reconciliation, then propose_payment with the returned ref reserves and proposes atomically.

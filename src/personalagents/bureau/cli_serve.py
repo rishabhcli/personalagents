@@ -17,6 +17,8 @@ def _serve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
     p.add_argument("--approval", default="photon,email,ui", help="comma list passed to each run (ui,photon,email)")
+    p.add_argument("--bill", help="pair one verified Primitive statement with a Photon payment request")
+    p.add_argument("--tunnel", action="store_true", help="require browser submission in child runs")
     p.add_argument("--lessons", default=None, help="lessons.json for runs; auto = runs/lessons.json")
     p.add_argument("--no-photon", action="store_true", help="do not listen for iMessage requests")
     p.add_argument("--no-email", action="store_true", help="do not poll the Primitive inbox")
@@ -56,9 +58,15 @@ def cmd_serve(a: argparse.Namespace) -> int:
         from pathlib import Path
 
         lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
+    if a.bill:
+        if not photon or not email_client or "photon" not in names:
+            raise SystemExit("--bill needs configured Photon and Primitive channels and Photon approval")
+        names = ["photon", "ui"]
     cfg = ServiceConfig(
+        bill_id=a.bill,
+        extra_run_args=["--tunnel"] if a.tunnel else [],
         size=a.size,
-        sandbox=a.sandbox,
+        sandbox="smol" if a.bill else a.sandbox,
         approval=",".join(names),
         lessons=lessons,
         port=a.port,

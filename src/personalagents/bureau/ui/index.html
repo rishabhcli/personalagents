@@ -48,9 +48,13 @@ canvas{display:block;width:100%;height:100%}
 #apr form{display:flex;gap:6px}
 #code{flex:1;min-width:0;font:700 26px ui-monospace,Menlo,monospace;letter-spacing:.2em;text-align:center;background:#0b0e14;color:var(--fg);border:2px solid var(--amber);border-radius:6px;padding:2px 6px}
 #approve{font:800 18px inherit;background:var(--green);color:#001;border:0;border-radius:6px;padding:0 16px;cursor:pointer}
+#decline{color:var(--red);border:1px solid currentColor;background:none;border-radius:6px;cursor:pointer}
+#decline:disabled{display:none}
 #approve:disabled{background:var(--gray);cursor:default}
 #apr-msg{font-size:14px;min-height:18px}
 button.mini{background:#1b2335;color:var(--fg);border:1px solid var(--line);border-radius:5px;font-size:12px;padding:1px 8px;cursor:pointer}
+#teams{font-size:13px;color:var(--dim);border-top:1px solid var(--line);padding:5px 10px;overflow:auto;max-height:40%}
+#teams b{color:var(--fg)} #teams .move{color:var(--green)}
 #treelist{font:13px/1.45 ui-monospace,Menlo,monospace;padding:6px 10px;white-space:pre;display:none}
 .lg{display:flex;gap:10px;font-size:12px;color:var(--dim);text-transform:none;letter-spacing:0}
 .lg i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:3px}
@@ -78,7 +82,7 @@ button.mini{background:#1b2335;color:var(--fg);border:1px solid var(--line);bord
   <div id="main">
     <div class="panel"><h2><span>swarm · 1 dot = 1 agent in its own VM</span>
       <span class="lg"><span>◆ lead</span><span>★ captain</span><span><i style="background:var(--blue)"></i>working</span><span><i style="background:#9fd0ff"></i>starting</span><span><i style="background:var(--gray)"></i>idle</span><span><i style="background:var(--amber)"></i>blocked</span><span><i style="background:var(--green)"></i>done</span><span><i style="background:var(--red)"></i>failed</span><span><i style="background:var(--violet)"></i>killed</span></span></h2>
-      <div class="body" id="swarm"><canvas id="swarmcv"></canvas></div></div>
+      <div class="body" id="swarm"><canvas id="swarmcv"></canvas></div><div id="teams" hidden></div></div>
     <div class="panel"><h2><span>task tree · <span id="tree-n">0</span> tasks</span>
       <span><span class="lg" style="display:inline-flex"><span><i style="background:var(--gray)"></i>open</span><span><i style="background:var(--blue)"></i>claimed</span><span><i style="background:var(--teal)"></i>done</span><span><i style="background:var(--green)"></i>verified</span></span> <button class="mini" id="treemode">list</button></span></h2>
       <div class="body" id="treebody"><canvas id="treecv"></canvas><div id="treelist"></div></div></div>
@@ -90,7 +94,7 @@ button.mini{background:#1b2335;color:var(--fg);border:1px solid var(--line);bord
       <div id="commitwrap">
         <div class="body" id="commits"></div>
         <div id="apr"><div id="apr-title">no approval requested</div><div id="apr-lines"></div>
-          <form id="aprform"><input id="code" autocomplete="off" inputmode="numeric" placeholder="code" aria-label="approval code"><button id="approve" type="submit" disabled>APPROVE</button></form>
+          <form id="aprform"><input id="code" autocomplete="off" inputmode="numeric" placeholder="code" aria-label="approval code"><button id="approve" type="submit" disabled>APPROVE</button><button id="decline" type="submit" disabled>DECLINE</button></form>
           <div id="apr-msg"></div></div>
       </div></div>
     <div class="panel"><h2><span>landed · verified confirmations</span><span id="landed-n"></span></h2><div class="body" id="landed"></div></div>
@@ -135,7 +139,7 @@ function drawSwarm(){
   const{g,w,h}=setup($("swarmcv"));const ags=S.agents||[];
   const title={};(S.tasks||[]).forEach(t=>{if(t.depth===1)title[t.id]=t.title});
   const groups=new Map();groups.set("",[]);
-  ags.forEach(a=>{const k=a.area||"";if(!groups.has(k))groups.set(k,[]);groups.get(k).push(a)});
+  ags.forEach(a=>{const k=a.team_id||a.area||"";if(!groups.has(k))groups.set(k,[]);groups.get(k).push(a)});
   const gl=[...groups.entries()].filter(e=>e[1].length);
   gl.forEach(e=>e[1].sort((x,y)=>(x.role==="lead"?-1:0)-(y.role==="lead"?-1:0)));
   const pad=10,head=20;let size=18,per,need;
@@ -148,7 +152,7 @@ function drawSwarm(){
     list.forEach((a,i)=>{const x=pad+(i%per)*step+size/2,yy=y+Math.floor(i/per)*step+size/2,col=agentColor(a.status);
       g.fillStyle=col;
       if(a.role==="lead"){g.font=`${size+8}px system-ui`;g.textAlign="center";g.fillText("◆",x,yy)}
-      else if((a.delegated||0)>=3){g.font=`${size+6}px system-ui`;g.textAlign="center";g.fillText("★",x,yy)}
+      else if(a.tier==="captain"||(!a.tier&&(a.delegated||0)>=3)){g.font=`${size+6}px system-ui`;g.textAlign="center";g.fillText("★",x,yy)}
       else{g.beginPath();g.arc(x,yy,size/2,0,6.2832);g.fill();
         if(a.role==="executor"){g.strokeStyle="#fff";g.lineWidth=1.2;g.stroke()}}});
     y+=Math.ceil(list.length/per)*step+6}
@@ -203,6 +207,20 @@ function renderStats(){
   $("s-save").textContent=pct.toFixed(0)+"%";$("s-save").style.color=pct>=tgt?C.green:C.fg;
   $("sv-bar").style.width=Math.min(100,pct)+"%";$("sv-tgt").style.left=Math.min(99,tgt)+"%";
   $("s-save-sub").innerHTML=`<b>${usd(sv.monthly_cents||0)}/mo</b> saved of ${usd(sv.baseline_monthly_cents||0)} · target ${tgt}%`;
+  const info=S.swarm, roster=$("teams");
+  roster.hidden=!info;
+  if(info){
+    const titles=Object.fromEntries(info.teams.map(t=>[t.id,t.title]));
+    const cost=info.cost_per_verified_item==null?"—":usd2(info.cost_per_verified_item);
+    roster.innerHTML=[
+      "<b>"+esc(info.policy)+"</b> · "+info.verified_items+" verified items · "+cost+" per item · "+info.reuse+" reused · "+info.retries+" retries",
+      ...info.teams.map(t=>{
+        const staff=S.agents.filter(a=>a.team_id===t.id&&["working","idle"].includes(a.status));
+        return "<b>"+esc(t.title)+"</b> · "+esc(t.captain_id||"queued")+" · "+esc(t.status)+" · "+t.used+"/"+t.allowance+" calls · "+staff.map(a=>esc(a.tier+" "+a.id)).join(", ");
+      }),
+      ...info.moves.slice(-4).map(m=>'<span class="move">'+esc(m.agent+" · "+titles[m.old_team]+" → "+titles[m.team]+" · "+m.reason)+"</span>")
+    ].join("<br>");
+  }
   $("tree-n").textContent=n0(c.tasks_total||(S.tasks||[]).length);
 }
 function renderBrowsers(){
@@ -217,13 +235,13 @@ function renderCommits(){
   const cs=S.commits||[];$("commit-n").textContent=cs.length+" actions";
   const money=c=>c.monthly_cents?usd(c.monthly_cents)+"/mo":c.amount_cents?usd(c.amount_cents):"";
   $("commits").innerHTML=cs.map(c=>`<div class="row"><span class="tag" style="background:${colorOf(c.status)}">${esc(c.status)}</span><span class="t">${esc(c.action)} ${esc(c.label)}</span><span class="amt">${money(c)}</span></div>`).join("")||'<div class="empty">no commits yet</div>';
-  const a=S.approval,btn=$("approve");
+  const a=S.approval,btn=$("approve");$("decline").disabled=true;
   if(!a){$("apr-title").textContent="no approval requested";$("apr-lines").innerHTML="";btn.disabled=true;return}
-  const pend=a.status==="pending";
-  $("apr-title").innerHTML=`approval ${esc(a.id)} · ${(a.lines||[]).length} actions · <span style="color:${colorOf(pend?"blocked":a.status==="approved"?"verified":"failed")}">${esc(a.status)}</span>`;
+  const pend=a.status==="pending"&&!!a.code;
+  $("apr-title").innerHTML=`${a.automatic?"automatic evaluation":"approval"} ${esc(a.id)} · ${(a.lines||[]).length} actions · <span style="color:${colorOf(pend?"blocked":a.status==="approved"?"verified":"failed")}">${esc(a.status)}</span>`;
   $("apr-lines").innerHTML=(a.lines||[]).map(l=>`<div>${esc(l)}</div>`).join("");
   if(aprBatch!==a.id){aprBatch=a.id;const m=String(a.code||"").match(/\d{3,}/);$("code").value=m?m[0]:"";$("apr-msg").textContent=""}
-  btn.disabled=!pend;
+  btn.disabled=!pend;$("decline").disabled=!pend||DEMO;
 }
 function renderLanded(){
   const l=S.landed||[];$("landed-n").textContent=l.length;
@@ -245,10 +263,11 @@ addEventListener("resize",scheduleRender);
 
 /* ---------- approval ---------- */
 $("aprform").onsubmit=async e=>{e.preventDefault();if(!S||!S.approval)return;const msg=$("apr-msg");
+  const decision=e.submitter?.id==="decline"?"NO":"YES";
   const code=$("code").value.replace(/^\s*yes\s+/i,"").trim();msg.textContent="sending…";msg.style.color="";
   if(DEMO){msg.textContent="demo: approved";msg.style.color=C.green;demoApproved=true;return}
-  try{const r=await fetch("/v1/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({batch_id:S.approval.id,code})});
-    const j=await r.json().catch(()=>({}));msg.textContent=r.ok&&j.ok!==false?"approved, resuming…":"rejected: "+(j.error||r.status);msg.style.color=r.ok&&j.ok!==false?C.green:C.red;load()}
+  try{const r=await fetch("/v1/approve",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({batch_id:S.approval.id,code,decision})});
+    const j=await r.json().catch(()=>({}));msg.textContent=r.ok&&j.ok!==false?(decision==="YES"?"approval sent…":"decline sent…"):"rejected: "+(j.error||r.status);msg.style.color=r.ok&&j.ok!==false?C.green:C.red;load()}
   catch(err){msg.textContent="error: "+err;msg.style.color=C.red}};
 
 /* ---------- live data ---------- */

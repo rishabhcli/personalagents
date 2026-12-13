@@ -53,6 +53,7 @@ _SUBTASK = {
         "title": _S,
         "goal": _S,
         "kind": {"type": "string", "enum": ["area", "item", "check"]},
+        "work_key":_S,"call_budget":_I,
         "contract": {"type": "object", "description": "predicates the verifier checks, see org rules"},
     },
     "required": ["title", "goal", "kind"],
@@ -171,6 +172,25 @@ SCHEMAS["chat_kai"] = _fn("chat_kai", "Message Kai (the user) on BayChat and rea
 SCHEMAS["report_to_kai"] = _fn("report_to_kai", "Send Kai your final report on BayChat.", {"text": _S}, ["text"])
 
 
+for spec in [
+    _fn("inspect_source","Obtain a checked source summary and evidence ref. entity is the bill id for bill/bank/inbox checks.",
+        {"source":{"type":"string","enum":["subscription","bill","bank","inbox","charge"]},"site":_S,"entity":_S},["source","site"]),
+    _fn("prepare_payment","Check the bill, bank, inbox and live payment form. Returns exact preview and evidence ref.",{"site":_S,"entity":_S},["site","entity"]),
+    _fn("propose_payment","Atomically reserve and propose a prepared payment.",{"ref":_S},["ref"]),
+    _fn("yield_for_children","Save progress and wait for verified check results.",{"checkpoint":_S},["checkpoint"]),
+    _fn("offer_help","Volunteer after finishing this task.",{"reason":_S}),
+    _fn("request_help","Invite an idle worker to this open task.",{"task_id":_S,"reason":_S},["task_id","reason"]),
+    _fn("handoff","Return this investigation to the queue with a checkpoint.",{"checkpoint":_S},["checkpoint"]),
+    _fn("escalate","Report a blocker and return control.",{"reason":_S,"checkpoint":_S},["reason"]),
+]:
+    SCHEMAS[spec["function"]["name"]]=spec
+SCHEMAS["finish"]["function"]["parameters"]["properties"].update({"evidence_refs":{"type":"array","items":_S},"outcome":_S})
+ROLE_TOOLS["helper"]+=("inspect_source","prepare_payment","propose_payment")
+ROLE_TOOLS["captain"]=("read_board","note","delegate","request_help","http_get","inbox_search","inspect_source","escalate","finish")
+ROLE_TOOLS["worker"]=tuple(n for n in ROLE_TOOLS["helper"] if n not in ("claim_task","sql","python","read_file"))+("offer_help","handoff","escalate","yield_for_children")
+ROLE_TOOLS["specialist"]=("inspect_source","escalate","finish")
+
+
 def allowed(role: str, bench: bool = False) -> tuple[str, ...]:
     extra = BENCH_LEAD_TOOLS if bench and role == "lead" else ()
     return ROLE_TOOLS.get(role, ()) + extra
@@ -178,6 +198,28 @@ def allowed(role: str, bench: bool = False) -> tuple[str, ...]:
 
 def schemas(role: str, bench: bool = False) -> list[dict]:
     return [SCHEMAS[n] for n in allowed(role, bench) if n in SCHEMAS]
+
+
+def run_schemas(state: Any, agent: Any) -> list[dict]:
+    """Apply the same narrow tool set to model calls and untrusted VM requests."""
+    role = agent["role"]
+    if getattr(state, "bill_flow", None) and role in ("lead", "helper"):
+        return [state.bill_flow.schema(role), SCHEMAS["finish"]]
+    available = schemas(agent["tier"] or role, getattr(state, "bench_scenario", None) is not None)
+    if state.broker.swarm:
+        hidden={"claim_task","reallocate","request_approval"}
+        if not state.broker.swarm.adaptive:
+            hidden.update(("offer_help","request_help","handoff"))
+        if agent["tier"]=="worker" and not state.broker.swarm.glm:
+            hidden.add("delegate")
+        available=[t for t in available if t["function"]["name"] not in hidden]
+    if getattr(state.settings, "executor_mode", "http") == "browser" and role in ("executor", "verifier"):
+        row = state.broker.conn.execute("SELECT action FROM commits WHERE id=?", (agent["commit_id"],)).fetchone()
+        if row and row[0] == "pay":
+            step = _fn("browser_submit", "Submit only the approved payment once in Notte.") if role == "executor" else SCHEMAS["verify"]
+            return [step, SCHEMAS["finish"]]
+        return [t for t in available if t["function"]["name"] != "http_post"]
+    return available
 
 
 def clip(value: Any, limit: int = OUT_LIMIT) -> Any:
@@ -340,6 +382,12 @@ class VerifyContext:
                 terms = _terms(p["query"])
                 self.mail[p["query"]] = [t for t in corpus.values() if terms and all(x in t.lower() for x in terms)]
 
+    def outcome(self,predicate):
+        from .outcomes import check_outcome
+        row=self.state.broker.conn.execute("SELECT confirmation FROM receipts WHERE commit_id=?",
+            (self.commit["id"],)).fetchone()
+        return bool(row and check_outcome(self.state.world,predicate,row[0]))
+
     def fetch(self, site: str, path: str) -> str:
         return self.pages.get((site, path), "")
 
@@ -498,14 +546,14 @@ async def validate_proposal(state: Any, agent: Any, args: dict) -> dict:
 
 async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
     """Run one tool for one agent. Always returns {"ok", "result", "error"}."""
-    role, aid = agent_row["role"], agent_row["id"]
+    role, aid = agent_row["tier"] or agent_row["role"], agent_row["id"]
     if not isinstance(args, dict):
         args = {}
     if name == "http_post" and role != "executor":
         # not in this role's toolbox, but still routed so the blocked write is logged (world.blocked)
         res = await state.world_write(agent_row, str(args.get("site", "")), "POST", str(args.get("path", "")), {})
         out = {"ok": False, "result": res, "error": str(res.get("error"))}
-    elif name not in SCHEMAS or name not in allowed(role, getattr(state, "bench_scenario", None) is not None):
+    elif not any(t["function"]["name"] == name for t in run_schemas(state, agent_row)):
         out = {"ok": False, "result": None, "error": f"tool '{name}' is not available to a {role}"}
     elif name in LOCAL_TOOLS:
         out = {"ok": False, "result": None, "error": f"'{name}' runs inside your VM, not through the gateway"}
@@ -524,6 +572,43 @@ async def dispatch(state: Any, agent_row: Any, name: str, args: dict) -> dict:
 async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
     b, aid = state.broker, agent["id"]
     th = asyncio.to_thread
+    if getattr(state, "bill_flow", None) and agent["role"] in ("lead", "helper"):
+        return await state.bill_flow.run_tool(state, agent, args)
+    if b.swarm:
+        b.swarm.guard(aid)
+        if name in ("request_help","offer_help","handoff","escalate","yield_for_children"):
+            return await th(b.swarm.help,aid,name,args)
+        if name in ("inspect_source","prepare_payment"):
+            from .commit_checks import canonical_site
+            site=canonical_site(args["site"])
+            source="preview" if name=="prepare_payment" else args["source"]
+            if name=="inspect_source" and source=="preview":
+                raise ValueError("use prepare_payment")
+            entity=args.get("entity","")
+            if agent["tier"]=="specialist":
+                task=b.swarm.task(agent["task_id"])
+                contract=json.loads(task["contract_json"] or "{}")
+                if (source,site,entity)!=(contract.get("source"),contract.get("site"),contract.get("entity","")):
+                    raise ValueError("outside specialist scope")
+            if name=="prepare_payment":
+                if not re.fullmatch(r"[\w-]+",entity):
+                    raise ValueError("invalid bill id")
+                r=await _page(state,site,"/pay/"+entity)
+                if r.status!=200 or not {"amount","method"}<=page_fields(r.text).keys():
+                    raise ValueError("payment form unavailable")
+            return await th(b.swarm.observe,aid,source,site,entity)
+        if name=="propose_payment":
+            return await th(b.swarm.propose_payment,aid,args["ref"])
+        if name=="reallocate":
+            raise ValueError("captains request help and workers volunteer at safe boundaries")
+        if name=="claim_task":
+            raise ValueError("finish this assignment first")
+        if name=="depend":
+            b.swarm.guard(aid,args["task_id"])
+            if not b.swarm.task(args["blocked_by"]):
+                raise ValueError("unknown blocker")
+        if name=="request_approval":
+            return {"requested":b.ready_to_batch(),"managed_by":"scheduler"}
     if name == "read_board":
         return await th(b.board)
     if name == "sql":
@@ -550,8 +635,8 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return {"task_ids": ids}
     if name == "depend":
         _need(args, "task_id", "blocked_by")
-        await th(b.depend, args["task_id"], args["blocked_by"], args.get("reason", ""))
-        return {"ok": True}
+        released=await th(b.depend,args["task_id"],args["blocked_by"],args.get("reason",""),agent_id=aid)
+        return {"ok": True,"released":True} if released else {"ok":True}
     if name == "reallocate":
         _need(args, "agent_id", "task_id")
         await th(b.reallocate, aid, args["agent_id"], args["task_id"])
@@ -606,8 +691,32 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
     if name == "merchant_resolve":
         _need(args, "descriptor")
         return await merchant_resolve(state, aid, args["descriptor"])
+    if name == "browser_submit":
+        from .payment_browser import payment_step
+
+        cid = agent["commit_id"]
+        row = b.conn.execute("SELECT * FROM commits WHERE id=?", (cid,)).fetchone()
+        if (not row or row["executor_id"] != aid or row["status"] != "executing"
+                or cid in state.browser_attempts):
+            raise ValueError("payment unavailable or already attempted")
+        state.browser_attempts.add(cid)
+        try:
+            result = await payment_step(state, agent, dict(row))
+        except (ValueError, RuntimeError):
+            # A dropped browser response cannot authorize a second submission. If the gateway
+            # captured a receipt, pass that through the usual independent verifier.
+            receipt = b.conn.execute("SELECT confirmation FROM receipts WHERE commit_id=?", (cid,)).fetchone()
+            if not receipt:
+                await th(partial(b.record_executed, cid, False, {"details": "unconfirmed"}, executor_id=aid))
+                raise
+            result = {"confirmation": receipt[0], "details": "gateway receipt, verification required"}
+        await th(partial(b.record_executed, cid, True, result, executor_id=aid))
+        return result
     if name.startswith("browser_"):
-        return await _browser(state, aid, name, args)
+        try:
+            return await _browser(state, agent, name, args)
+        except Exception:
+            raise RuntimeError("browser action unavailable or outside the assigned site") from None
     if name in ("chat_kai", "report_to_kai"):
         _need(args, "text")
         return await _chat(state, args["text"])
@@ -624,32 +733,45 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return {"ok": True}
     if name == "verify":
         _need(args, "commit_id")
+        if args["commit_id"]!=agent["commit_id"]:
+            raise ValueError("verifier must be assigned to this commit")
         commit = _row_dict(b.conn.execute("SELECT * FROM commits WHERE id = ?", (args["commit_id"],)).fetchone())
         if commit is None:
             raise ValueError("unknown commit")
         task = b.conn.execute("SELECT contract_json FROM tasks WHERE id = ?", (commit["task_id"],)).fetchone()
+        if state.settings.executor_mode == "browser" and commit["action"] == "pay":
+            from .payment_browser import payment_step
+
+            await payment_step(state, agent, commit)
         ctx = VerifyContext(state, commit)
         if task is not None and task["contract_json"]:
             await ctx.prefetch(json.loads(task["contract_json"]))
         res = await th(b.verify, aid, args["commit_id"], args.get("evidence") or {}, ctx)
-        state.tracer.decision(aid, "verify", args["commit_id"], "ok" if res.ok else "failed")
+        # TraceBridge owns verify.ok and verify.failed, including the actual failure rule.
         return {"verified": bool(res.ok), "details": res.details}
     raise ValueError(f"unhandled tool {name}")
 
 
-async def _browser(state: Any, aid: str, name: str, args: dict) -> Any:
+async def _browser(state: Any, agent: Any, name: str, args: dict) -> Any:
+    aid = agent["id"]
     pool = state.browser
     if pool is None:
         raise RuntimeError("browsers are not enabled for this run")
     if name == "browser_open":
         _need(args, "site")
-        return await pool.open(aid, args["site"], args.get("path") or "/")
+        row = state.broker.conn.execute("SELECT site FROM commits WHERE id=?", (agent["commit_id"],)).fetchone()
+        path = args.get("path") or "/"
+        if not row or row[0] != args["site"] or not re.fullmatch(r"/[a-zA-Z0-9/_-]*", path):
+            raise ValueError("invalid assigned browser page")
+        await pool.open(aid, row[0], path)
+        return {"opened": True}
     if name == "browser_act":
         _need(args, "instruction")
-        return await pool.act(aid, args["instruction"])
+        result = await pool.act(aid, args["instruction"])
+        return {"success": result["success"]}
     if name == "browser_observe":
-        return {"observation": await pool.observe(aid)}
+        return {"observation": (await pool.observe(aid)).replace(pool.cap_for(aid), "[hidden]")}
     if name == "browser_scrape":
-        return {"text": await pool.scrape(aid)}
+        return {"text": (await pool.scrape(aid)).replace(pool.cap_for(aid), "[hidden]")}
     await pool.close(aid)
     return {"ok": True}

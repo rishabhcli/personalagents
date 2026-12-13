@@ -18,6 +18,7 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--llm", action="store_true", help="also ask the lead model for lessons the templates miss")
     p.add_argument("--out", default="runs/lessons.json")
     p.add_argument("--timeout", type=float, default=90)
+    p.add_argument("--audit-bill", type=Path, help="check one bill run directory against the world and traceroot")
     p.add_argument("--compare", nargs=2, metavar=("GRADE_A", "GRADE_B"), help="print per-item flips between two grades")
     p.set_defaults(func=_improve)
 
@@ -26,6 +27,12 @@ def _improve(a: argparse.Namespace) -> int:
     from personalagents.bureau import improve
     from personalagents.bureau.settings import BureauSettings
 
+    if a.audit_bill:
+        from .bill_report import bill_report
+
+        report = bill_report(a.audit_bill, remote=BureauSettings.from_env())
+        print(json.dumps(report, indent=2))
+        return 0 if report["stack_verified"] else 1
     if a.compare:
         ga, gb = (json.loads(Path(x).read_text()) for x in a.compare)
         f = improve.flips(ga, gb)
@@ -59,6 +66,10 @@ def _improve(a: argparse.Namespace) -> int:
         print(f"open traceroot signals: {len(report.signals)}")
         for sg in report.signals[:5]:
             print("  " + json.dumps(sg)[:200])
+
+    if not report.complete or not report.consistent or not report.trace_urls:
+        print("No lessons written. Require complete traceroot data matching the local run.")
+        return 1
 
     terms: set[str] = set()
     sc = Path(a.scenario) if a.scenario else run_dir / "scenario.yaml"

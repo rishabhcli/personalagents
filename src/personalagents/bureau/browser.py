@@ -1,7 +1,7 @@
 """Notte browser pool for executor agents, plus the cloudflared quick-tunnel helpers.
 
 Each browser gets an unguessable capability string; the gateway's `/x/{cap}/s/{site}/...` proxy checks it
-via `agent_for_cap`. Viewer URLs carry a session-scoped JWT (not the API key), so they are safe to project.
+via `agent_for_cap`. Keep viewer URLs and browser capabilities on the host.
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ class _Entry:
     viewer_url: str
     cap: str
     site: str
+    path: str = "/"
+    expires: float = 0.0
 
 
 def _default_client(settings: Any) -> Any:
@@ -70,9 +72,16 @@ class BrowserPool:
 
     def agent_for_cap(self, cap: str) -> str | None:
         for agent_id, e in list(self._entries.items()):
-            if secrets.compare_digest(e.cap, cap):
+            if secrets.compare_digest(e.cap, cap) and time.monotonic() < e.expires:
                 return agent_id
         return None
+
+    def permits(self, agent_id: str, site: str, path: str, method: str) -> bool:
+        e = self._entries.get(agent_id)
+        if not e or e.site != site or time.monotonic() >= e.expires:
+            return False
+        # Only the assigned document can be read. The gateway checks each write separately.
+        return method == "POST" or (method == "GET" and path == e.path)
 
     def url_for(self, cap: str, site: str, path: str) -> str:
         path = path if path.startswith("/") else "/" + path
@@ -86,7 +95,7 @@ class BrowserPool:
 
     # ------------------------------------------------------------------ lifecycle
 
-    async def open(self, agent_id: str, site: str, path: str = "/") -> dict[str, str]:
+    async def open(self, agent_id: str, site: str, path: str = "/", *, navigate: bool = True) -> dict[str, str]:
         with self._lock:
             if agent_id in self._entries or agent_id in self._reserved:
                 raise RuntimeError(f"agent {agent_id} already has a browser open")
@@ -95,11 +104,14 @@ class BrowserPool:
             self._reserved.add(agent_id)
         try:
             entry = await asyncio.to_thread(self._start, site)
+            entry.path = path
+            entry.expires = time.monotonic() + 15 * 60
             self._entries[agent_id] = entry
         finally:
             self._reserved.discard(agent_id)
         try:
-            await asyncio.to_thread(self._goto, entry.session, self.url_for(entry.cap, site, path))
+            if navigate:
+                await asyncio.to_thread(self._goto, entry.session, self.url_for(entry.cap, site, path))
         except Exception:
             await self.close(agent_id)
             raise
@@ -152,6 +164,24 @@ class BrowserPool:
         return e
 
     # ------------------------------------------------------------------ actions
+
+    async def payment_page(self, agent_id: str, site: str, path: str, form: dict | None) -> dict:
+        """Drive the assigned document in Notte. CDP and viewer tokens never leave the host."""
+        from playwright.async_api import async_playwright
+
+        from .payment_browser import drive_page
+
+        await self.open(agent_id, site, path, navigate=False)
+        try:
+            entry = self._entry(agent_id)
+            async with async_playwright() as pw:
+                endpoint = await asyncio.to_thread(entry.session.cdp_url)
+                browser = await pw.chromium.connect_over_cdp(endpoint, timeout=20000)
+                context = browser.contexts[0]
+                page = context.pages[0] if context.pages else await context.new_page()
+                return await drive_page(page, self.url_for(entry.cap, site, path), form, self._goto_retry_s)
+        finally:
+            await self.close(agent_id)
 
     async def act(self, agent_id: str, instruction: str) -> dict[str, Any]:
         s = self._entry(agent_id).session
@@ -219,3 +249,37 @@ def stop_tunnel(proc: subprocess.Popen) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+class PortalListener:
+    """Start a separate ephemeral loopback listener. Only ProxyGate is reachable from cloudflared."""
+
+    def __init__(self, state: Any):
+        import socket
+
+        import uvicorn
+
+        from .gateway import ProxyGate
+
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.server = uvicorn.Server(
+            uvicorn.Config(ProxyGate(state), lifespan="off", access_log=False, log_level="warning", proxy_headers=False)
+        )
+        self.task = asyncio.create_task(self.server.serve(sockets=[self.sock]))
+
+    async def ready(self) -> int:
+        while not self.server.started:
+            if self.task.done():
+                self.task.result()
+                raise RuntimeError("browser listener exited before startup")
+            await asyncio.sleep(0.01)
+        return self.port
+
+    async def close(self) -> None:
+        self.server.should_exit = True
+        try:
+            await asyncio.wait_for(self.task, timeout=10)
+        finally:
+            self.sock.close()

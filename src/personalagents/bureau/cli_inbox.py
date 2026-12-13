@@ -87,11 +87,11 @@ def _watch(a: argparse.Namespace) -> int:
             if a.start:
                 from personalagents.bureau.runner import run_bureau
 
-                summary = asyncio.run(run_bureau(obj.text, size=a.size, approval=a.approval))
+                summary = asyncio.run(run_bureau(obj.text, size=a.size, approval=a.approval, suppress_receipt=True))
                 run_dir = Path(summary.get("run_dir", ""))
                 if (run_dir / "bureau.db").exists():
                     s, landed = ec.run_receipt_data(run_dir / "bureau.db", run_dir.name)
-                    print(ec.send_receipt(client, approver, s, landed, summary.get("trace_url")))
+                    client.reply(obj.email_id, ec.receipt_text(s, landed, summary.get("trace_url")))
         if a.once:
             return 0
         time.sleep(a.poll)

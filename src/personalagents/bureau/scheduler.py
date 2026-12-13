@@ -41,6 +41,7 @@ class Scheduler:
         budget_exceeded: Callable[[], bool] | None = None,
         close_hold_s: float = CLOSE_HOLD_S,
         run_id: str | None = None,
+        bill_flow: Any = None,
     ):
         self.broker = broker
         self.sandbox = sandbox
@@ -51,6 +52,7 @@ class Scheduler:
         self.budget_exceeded = budget_exceeded
         self.close_hold_s = close_hold_s
         self.run_id: str | None = run_id
+        self.bill_flow = bill_flow
         self.root_id: str | None = None
         self.lead_id: str | None = None
         self.started_at = 0.0
@@ -69,6 +71,7 @@ class Scheduler:
         """End the run at the next tick ("budget" when an LLM ceiling is hit, "user" for a global stop)."""
         if self._stop_reason is None:
             self._stop_reason = reason
+            self.broker.stopped=True
 
     # ------------------------------------------------------------------ db helpers
 
@@ -80,12 +83,46 @@ class Scheduler:
 
     # ------------------------------------------------------------------ run
 
-    async def run(self, objective: str, rules: dict, deadline_s: float) -> dict:
+    async def run(self, objective: str, rules: dict, deadline_s: float, *,resume=False) -> dict:
         self.started_at = self.now()
         self.deadline = self.started_at + deadline_s
-        self.run_id = self._start_run(objective, rules)
-        self.root_id = self.broker.create_task(objective[:120], objective, "objective", contract=rules.get("contract"))
+        s=self.settings
+        self.helper_limit=rules.get("max_helpers",s.max_agents_alive)
+        rules={**rules,"swarm_policy":s.swarm_policy,"routes":{k:[s.model_for(k),*s.profile(k)] for k in
+            (["lead","helper","executor","verifier"] if s.swarm_policy=="flat" else ["lead","captain","worker","specialist","executor","verifier"])}}
+        if resume:
+            run=self._rows("SELECT * FROM runs WHERE status='running'")[0]
+            prior=json.loads(run["config_json"])
+            self.started_at=run["started_at"]
+            self.deadline=prior["deadline"]
+            self.run_id=run["id"]
+            self.root_id=self._rows("SELECT id FROM tasks WHERE kind='objective'")[0][0]
+        else:
+            rules["deadline"]=self.deadline
+            self.run_id = self._start_run(objective, rules)
+            self.root_id = self.broker.create_task(objective[:120], objective, "objective", contract=rules.get("contract"))
+        if self.bill_flow:
+            self.bill_flow.prepare(self.broker, self.root_id)
+            self.close_hold_s = min(self.close_hold_s, 1)
+        elif self.broker.world or s.swarm_policy!="flat":
+            from .swarm import Swarm
+            sw=Swarm(self.broker,s,self.root_id,self.deadline)
+            if resume:
+                sw.recover()
+                self._expire_pending()
+                for cid,aid in self._rows("SELECT id,executor_id FROM commits WHERE status='executing'"):
+                    self._assigned["executor",cid]=aid
+                self._recover_commit_agents()
+            self.close_hold_s=min(self.close_hold_s,1)
+            if s.swarm_policy!="flat" and not s.glm_high_verified:
+                self.broker.emit("tier.unavailable",tier="specialist",reason="high effort unconfirmed")
+        if self.now()>=self.deadline:
+            return self._finish_run("stopped: deadline")
         self.lead_id = await self._spawn("lead")
+        if resume:
+            with self.broker._lock,self.broker.conn:
+                for team,captain in self._rows("SELECT id,captain_id FROM teams WHERE captain_id IS NOT NULL"):
+                    self.broker.swarm.membership(captain,team,self.lead_id,"resumed")
         status: str | None = None
         try:
             while True:
@@ -104,12 +141,28 @@ class Scheduler:
     async def tick(self) -> None:
         if self.budget_exceeded is not None and self.budget_exceeded():
             self.stop("budget")
+        if self._stop_reason or self.now()>=self.deadline:
+            return
         self.broker.reap_expired()
         self._reap_dead()
-        await self._spawn_helpers()
+        if self.broker.swarm:
+            leader=self.broker.swarm.agent(self.lead_id)
+            if leader["status"] in ("killed","failed"):
+                self.stop("lead " + leader["status"])
+                return
+            if leader["status"]=="done" and not self._count("SELECT count(*) FROM tasks WHERE kind!='objective'"):
+                self.stop("no work delegated")
+                return
         self._recover_commit_agents()
+        if self.broker.swarm:
+            with self.broker._lock,self.broker.conn:
+                self.broker.swarm.advance()
+            for aid,vm in self._rows("SELECT id,vm FROM agents WHERE status='killed' AND vm IS NOT NULL"):
+                await self.sandbox.kill(aid)
+                self._set_agent(aid,vm=None)
         await self._spawn_for_commits("approved", "executor")
         await self._spawn_for_commits("executed", "verifier")
+        await self._spawn_helpers()
         self._maybe_request_approval()
         self._maybe_close_root()
 
@@ -148,6 +201,36 @@ class Scheduler:
         return max(0, waiting - ghosts)
 
     async def _spawn_helpers(self) -> None:
+        b=self.broker
+        sw=b.swarm
+        if sw:
+            s=self.settings
+            caps={"captain":s.max_captains,"worker":s.max_workers,"specialist":s.max_specialists,"helper":self.helper_limit}
+            with b._lock,b.conn:
+                idle=self._rows("SELECT * FROM agents WHERE role='helper' AND status='idle' ORDER BY updated_at")
+                for a in idle:
+                    if sw.claim(a["id"]) is None and self.now()-a["updated_at"]>1.5:
+                        b._touch_agent(a["id"],status="done")
+                ready=sw.ready()
+                alive=self._rows("SELECT tier,count(*) FROM agents WHERE role='helper' AND status IN ('starting','working','idle') GROUP BY tier")
+                room=min(self._room(),self.helper_limit-sum(n for _,n in alive))
+                # Keep two slots free when possible. Small pools can evict idle workers.
+                if min(s.max_agents_alive,s.max_vms)>4:
+                    room=min(room,max(0,self._room()-2))
+                for tier,n in alive:
+                    caps[tier]-=n
+                batch=[]
+                for t in ready:
+                    tier=t["required_tier"]
+                    if room<=0:
+                        break
+                    if caps.get(tier,0)>0:
+                        batch.append((sw.manager(t),tier,t))
+                        room-=1
+                        caps[tier]-=1
+            if batch:
+                await asyncio.gather(*(self._spawn("helper",parent_id=m,tier=tier,task=t) for m,tier,t in batch))
+            return
         n = min(self.claimable_open() - self.waiting_helpers(), self._room())
         if n > 0:
             await asyncio.gather(*(self._spawn("helper", parent_id=self.lead_id) for _ in range(n)))
@@ -178,11 +261,14 @@ class Scheduler:
             if not aid:
                 continue
             row = self._rows("SELECT status FROM agents WHERE id = ?", (aid,))
-            if not row or row[0][0] not in ("failed", "killed"):
+            if not row or row[0][0] not in ("failed", "killed","done"):
                 continue
             c = self._rows("SELECT status, executor_id, reservation_id FROM commits WHERE id = ?", (cid,))[0]
             if role == "executor" and c["status"] == "executing":
-                if self._count("SELECT COUNT(*) FROM world_writes WHERE commit_id = ? AND accepted = 1", (cid,)):
+                if self.broker.uncertain(cid):
+                    if self._count("SELECT COUNT(*) FROM receipts WHERE commit_id=?",(cid,)):
+                        self.broker.record_executed(cid,True,{"reconciled":True})
+                        continue
                     # the write may have landed: a second executor could double-submit, so do not retry
                     self._fail_commit(cid, "executor died after an accepted write; not retried (no double spend)")
                     continue
@@ -206,6 +292,9 @@ class Scheduler:
         """Give up on a commit: mark it failed and release its reservation."""
         self._set_commit(cid, "failed")
         with self.broker._lock, self.broker.conn:
+            if self.broker.uncertain(cid):
+                self.broker._emit("commit.uncertain",commit_id=cid,reason=why)
+                return
             self.broker.conn.execute(
                 "UPDATE reservations SET status = 'released' WHERE status = 'reserved'"
                 " AND id = (SELECT reservation_id FROM commits WHERE id = ?)",
@@ -213,9 +302,19 @@ class Scheduler:
             )
         self.broker.emit("note", commit_id=cid, body=f"commit {cid} failed: {why}")
 
-    async def _spawn(self, role: str, parent_id: str | None = None, commit_id: str | None = None) -> str:
+    async def _spawn(self, role: str, parent_id: str | None = None, commit_id: str | None = None, tier=None,task=None) -> str:
         b = self.broker
-        agent_id, token = b.register_agent(role, parent_id, self.settings.model_for(role))
+        tier=tier or role
+        agent_id, token = b.register_agent(role, parent_id, self.settings.model_for(tier))
+        if b.swarm:
+            with b._lock,b.conn:
+                b._touch_agent(agent_id,tier=tier,team_id=task["team_id"] if task else None)
+                if role=="lead":
+                    b.swarm.lead=agent_id
+                    b._touch_agent(agent_id,task_id=self.root_id,epoch=1)
+                elif task and not b.swarm.claim(agent_id,task["id"]):
+                    b.swarm.retire(agent_id)
+                    return agent_id
         if commit_id is not None:
             self._set_agent(agent_id, commit_id=commit_id)  # before the process asks for its assignment
         try:
@@ -286,6 +385,8 @@ class Scheduler:
         if not self._all_work_finished() or self._lead_busy():
             self._quiet_since = None
             return
+        if self.broker.swarm and self.broker.swarm.review("final"):
+            return
         if self._quiet_since is None:
             self._quiet_since = self.now()
             return
@@ -302,6 +403,8 @@ class Scheduler:
         n = self._commit_counts()
         if n["failed"]:
             return f"{n['failed']} commit(s) failed"
+        if self.broker.swarm:
+            return self.broker.swarm.unverified()
         if not n["verified"]:
             return "no commit was verified"
         return None
@@ -327,7 +430,11 @@ class Scheduler:
             return
         if self._count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'"):
             return  # one batch at a time (the lead may have asked already)
+        if self.broker.swarm and not self.broker.ready_to_batch():
+            return
         if not self.settled() and self.now() < self.deadline - APPROVAL_LEAD_S:
+            return
+        if self.broker.swarm and self.broker.swarm.review("before approval"):
             return
         timeout_s = max(self.deadline - self.now(), 5.0)
         self._approval = asyncio.create_task(self.approvals.request_and_wait(timeout_s))
@@ -369,6 +476,11 @@ class Scheduler:
         b = self.broker
         ended = self.now()
         with b._lock, b.conn:
+            b.stopped=True
+            if b.swarm or self.bill_flow:
+                b.conn.execute("UPDATE reservations SET status='released' WHERE status='reserved' AND NOT EXISTS(SELECT 1 FROM commits c JOIN submissions s ON s.commit_id=c.id WHERE c.reservation_id=reservations.id)")
+                b.conn.execute("UPDATE assignments SET state='stopped',ended=? WHERE state='active'",(ended,))
+                b.conn.execute("UPDATE agents SET token_hash=NULL")
             b.conn.execute(
                 "UPDATE runs SET status = ?, ended_at = ? WHERE id = ?",
                 ("done" if status.startswith("done") else "stopped", ended, self.run_id),
@@ -389,6 +501,10 @@ class Scheduler:
             "run_id": self.run_id,
             "status": status,
             "elapsed_s": round((ended if ended is not None else self.now()) - self.started_at, 1),
+            "swarm_policy":self.settings.swarm_policy,
+            **({"swarm":self.broker.swarm.metrics()} if self.broker.swarm else {}),
+            "agents_by_tier":by("SELECT coalesce(tier,role),COUNT(*) FROM agents GROUP BY coalesce(tier,role)"),
+            "team_moves":self._count("SELECT COUNT(*) FROM events WHERE type='team.moved'"),
             "agents_total": self._count("SELECT COUNT(*) FROM agents"),
             "agents_by_role": by("SELECT role, COUNT(*) FROM agents GROUP BY role"),
             "tasks_by_status": by("SELECT status, COUNT(*) FROM tasks GROUP BY status"),
