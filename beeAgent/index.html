@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fffaf0">
+  <title>Astra — Bee Swarm</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ink: #111814;
+      --panel: rgba(24, 34, 28, .89);
+      --line: rgba(224, 237, 214, .12);
+      --text: #f4f1e5;
+      --muted: #9ba99b;
+      --amber: #ffc66d;
+      --amber-soft: #e7a94e;
+      --green: #9bd0a4;
+      --mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+      --ui: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; }
+    body {
+      overflow: hidden;
+      color: var(--text);
+      background:
+        radial-gradient(ellipse at 5% 10%, rgba(255, 195, 105, .11), transparent 31%),
+        radial-gradient(ellipse at 88% 78%, rgba(76, 126, 82, .15), transparent 39%),
+        linear-gradient(135deg, #101713 0%, #141c17 52%, #0d1411 100%);
+      font-family: var(--ui);
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: .2;
+      background-image: radial-gradient(rgba(230, 236, 216, .2) .7px, transparent .7px);
+      background-size: 22px 22px;
+      mask-image: linear-gradient(110deg, black, transparent 72%);
+    }
+
+    button { font: inherit; }
+    .topbar {
+      height: 88px;
+      padding: 12px clamp(20px, 4vw, 58px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      border-bottom: 1px solid rgba(224, 237, 214, .08);
+      background: rgba(12, 18, 14, .42);
+      position: relative;
+      z-index: 10;
+      backdrop-filter: blur(14px);
+    }
+
+    .brand { display: flex; align-items: center; gap: 13px; min-width: 190px; }
+    .brand-mark {
+      width: 54px;
+      height: 54px;
+      object-fit: contain;
+      image-rendering: pixelated;
+      filter: drop-shadow(0 5px 14px rgba(0, 0, 0, .24));
+    }
+    .brand-copy { display: grid; gap: 2px; }
+    .brand-kicker, .micro-label {
+      color: var(--muted);
+      font: 700 9px/1.2 var(--mono);
+      letter-spacing: .17em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 0; font-size: 23px; line-height: 1; letter-spacing: -.045em; font-weight: 750; }
+    .brand-name { color: var(--amber); }
+
+    .top-controls { display: flex; align-items: center; gap: 22px; }
+    .live-state {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      color: #d9e1d6;
+      font: 700 10px/1 var(--mono);
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+    .live-dot, .tiny-dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 4px rgba(155, 208, 164, .11), 0 0 13px rgba(155, 208, 164, .55);
+      flex: 0 0 auto;
+    }
+    .top-divider { width: 1px; height: 27px; background: var(--line); }
+    .top-metric { display: grid; gap: 4px; min-width: 76px; }
+    .top-metric span { color: var(--muted); font: 700 8px/1 var(--mono); letter-spacing: .13em; }
+    .top-metric strong { font: 700 15px/1 var(--mono); color: var(--text); }
+    .top-metric strong.amber { color: var(--amber); }
+    .reset-button {
+      border: 1px solid rgba(255, 198, 109, .38);
+      color: var(--amber);
+      background: rgba(255, 198, 109, .08);
+      border-radius: 8px;
+      padding: 10px 13px;
+      cursor: pointer;
+      font: 700 9px/1 var(--mono);
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      transition: background .2s, border-color .2s, transform .2s;
+    }
+    .reset-button:hover { background: rgba(255, 198, 109, .17); border-color: var(--amber); transform: translateY(-1px); }
+    .reset-button:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+
+    .scene {
+      height: calc(100vh - 88px);
+      min-height: 620px;
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+    }
+    .scene-glow {
+      position: absolute;
+      width: 45vw;
+      height: 45vw;
+      right: -17vw;
+      bottom: -27vw;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(89, 151, 91, .14), transparent 67%);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    .hive-art {
+      position: absolute;
+      left: -88px;
+      top: -30px;
+      width: clamp(360px, 34vw, 462px);
+      aspect-ratio: 1;
+      z-index: 6;
+      pointer-events: none;
+    }
+    .hive-art img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: pixelated;
+      filter: drop-shadow(0 18px 18px rgba(0, 0, 0, .17));
+    }
+    .hive-exit {
+      position: absolute;
+      left: 52%;
+      top: 76%;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 205, 119, .94);
+      box-shadow: 0 0 0 5px rgba(255, 193, 95, .13), 0 0 18px rgba(255, 186, 79, .8);
+      transform: translate(-50%, -50%);
+      animation: exit-pulse 1.8s ease-in-out infinite;
+    }
+    @keyframes exit-pulse {
+      50% { box-shadow: 0 0 0 9px rgba(255, 193, 95, .03), 0 0 22px rgba(255, 186, 79, .55); }
+    }
+    .hive-caption {
+      position: absolute;
+      left: 27px;
+      top: 366px;
+      width: 205px;
+      display: grid;
+      gap: 7px;
+      z-index: 7;
+      pointer-events: none;
+    }
+    .hive-caption .micro-label { color: var(--amber-soft); }
+    .hive-caption strong { font-size: 18px; letter-spacing: -.03em; }
+    .hive-caption p { margin: 0; color: #aeb9aa; font-size: 11px; line-height: 1.55; max-width: 184px; }
+    .queue-label {
+      margin-top: 4px;
+      color: #d8ddce;
+      font: 700 9px/1 var(--mono);
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    .queue-label b { color: var(--amber); font-weight: 700; }
+
+    .board {
+      position: absolute;
+      z-index: 2;
+      top: clamp(38px, 7vh, 68px);
+      right: clamp(20px, 4vw, 60px);
+      bottom: 34px;
+      left: clamp(250px, 23vw, 354px);
+      padding: clamp(17px, 2vw, 27px);
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      background:
+        linear-gradient(135deg, rgba(25, 36, 29, .91), rgba(18, 26, 21, .9)),
+        var(--panel);
+      box-shadow: 0 25px 80px rgba(0, 0, 0, .2), inset 0 1px 0 rgba(255, 255, 255, .035);
+      backdrop-filter: blur(14px);
+    }
+    .board-head {
+      min-height: 76px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .board-kicker {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font: 700 9px/1 var(--mono);
+      letter-spacing: .16em;
+      text-transform: uppercase;
+    }
+    .board-kicker .tiny-dot { width: 6px; height: 6px; box-shadow: 0 0 9px rgba(155, 208, 164, .55); }
+    h2 { margin: 12px 0 5px; font-size: clamp(20px, 2vw, 27px); line-height: 1; letter-spacing: -.055em; font-weight: 680; }
+    h2 .period { color: var(--amber); }
+    .board-subtitle { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+    .formation-badge {
+      min-width: 112px;
+      padding: 10px 13px;
+      text-align: right;
+      border: 1px solid rgba(255, 198, 109, .2);
+      border-radius: 10px;
+      background: rgba(255, 198, 109, .055);
+    }
+    .formation-num { color: var(--amber); font: 700 17px/1.1 var(--mono); }
+    .formation-label { margin-top: 5px; color: var(--muted); font: 700 8px/1 var(--mono); letter-spacing: .12em; }
+
+    .grid-caption {
+      min-height: 24px;
+      padding: 0 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: #8d9a8d;
+      border-bottom: 1px solid rgba(224, 237, 214, .08);
+      font: 700 8px/1 var(--mono);
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    .grid-caption-left { display: inline-flex; align-items: center; gap: 8px; }
+    .grid-caption-left .tiny-dot { width: 5px; height: 5px; background: var(--amber); box-shadow: none; }
+    #flightSummary { color: #b9c4b6; text-align: right; }
+
+    .bee-grid {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      grid-template-rows: repeat(5, minmax(68px, 1fr));
+      gap: clamp(6px, .8vw, 11px);
+    }
+    .bee-slot {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      padding: 7px 8px 6px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      border: 1px solid rgba(218, 232, 210, .1);
+      border-radius: 11px;
+      background: linear-gradient(145deg, rgba(35, 49, 39, .72), rgba(23, 34, 27, .62));
+      transition: border-color .35s, background .35s, box-shadow .35s, transform .35s;
+    }
+    .bee-slot::after {
+      content: "";
+      position: absolute;
+      right: -13px;
+      bottom: -17px;
+      width: 40px;
+      height: 40px;
+      border: 1px solid rgba(255, 198, 109, .08);
+      border-radius: 50%;
+      pointer-events: none;
+    }
+    .slot-head, .slot-foot {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      min-width: 0;
+      font-family: var(--mono);
+    }
+    .slot-index { color: #d1dacb; font-size: 8px; font-weight: 700; letter-spacing: .08em; }
+    .slot-coordinate { color: #778778; font-size: 7px; white-space: nowrap; }
+    .slot-foot { color: #829083; font-size: 7px; letter-spacing: .1em; text-transform: uppercase; }
+    .slot-state {
+      overflow: hidden;
+      color: #7d8b7e;
+      font-size: 7px;
+      font-weight: 700;
+      letter-spacing: .05em;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .slot-led {
+      width: 5px;
+      height: 5px;
+      flex: 0 0 auto;
+      border-radius: 50%;
+      background: #58675b;
+    }
+    .bee-seat { flex: 1; min-height: 34px; position: relative; }
+    .bee-slot.is-queued { opacity: .68; }
+    .bee-slot.is-flying {
+      border-color: rgba(255, 198, 109, .42);
+      background: rgba(63, 52, 32, .62);
+      box-shadow: 0 0 17px rgba(255, 198, 109, .08);
+    }
+    .bee-slot.is-flying .slot-state { color: var(--amber); }
+    .bee-slot.is-flying .slot-led { background: var(--amber); box-shadow: 0 0 9px rgba(255, 198, 109, .7); }
+    .bee-slot.is-working {
+      border-color: rgba(155, 208, 164, .3);
+      background: linear-gradient(145deg, rgba(38, 61, 43, .7), rgba(24, 44, 31, .64));
+      box-shadow: inset 0 0 20px rgba(107, 173, 117, .035);
+      opacity: 1;
+    }
+    .bee-slot.is-working .slot-state { color: #a5d6aa; }
+    .bee-slot.is-working .slot-led { background: var(--green); box-shadow: 0 0 8px rgba(155, 208, 164, .65); }
+
+    .board-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 18px;
+      color: #879486;
+      font: 700 8px/1 var(--mono);
+      letter-spacing: .11em;
+      text-transform: uppercase;
+    }
+    .board-foot strong { color: #c8d4c5; }
+    .progress-track {
+      height: 3px;
+      flex: 1;
+      max-width: 220px;
+      overflow: hidden;
+      border-radius: 4px;
+      background: rgba(224, 237, 214, .09);
+    }
+    .progress-fill {
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, #d99745, #ffd27c);
+      box-shadow: 0 0 10px rgba(255, 198, 109, .55);
+      transition: width .25s linear;
+    }
+
+    #flightCanvas {
+      position: absolute;
+      inset: 0;
+      z-index: 4;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .sprite-bank {
+      position: fixed;
+      left: -10000px;
+      top: -10000px;
+      width: 315px;
+      height: 315px;
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .sprite-bank img { width: 315px; height: 315px; object-fit: contain; image-rendering: pixelated; }
+    .scene-note {
+      position: absolute;
+      left: 27px;
+      bottom: 23px;
+      z-index: 7;
+      color: #718072;
+      font: 700 8px/1 var(--mono);
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      pointer-events: none;
+    }
+    .scene-note span { color: #a7b3a4; }
+
+    @media (max-width: 1080px) {
+      .top-controls { gap: 14px; }
+      .board { left: 246px; right: 20px; padding: 17px; }
+      .bee-grid { gap: 6px; }
+      .bee-slot { padding: 6px 5px 5px; }
+      .slot-coordinate { font-size: 6px; }
+    }
+    @media (max-width: 900px) {
+      body { overflow: auto; }
+      .topbar { height: 82px; padding-inline: 18px; }
+      .scene { height: auto; min-height: 1060px; overflow: hidden; }
+      .hive-art { left: -102px; top: -66px; width: 380px; }
+      .hive-caption { left: 185px; top: 70px; width: 190px; }
+      .hive-caption p { max-width: 175px; }
+      .board { top: 244px; left: 18px; right: 18px; bottom: 25px; padding: 17px; }
+      .bee-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(52px, 1fr)); }
+      .scene-note { display: none; }
+    }
+    @media (max-width: 560px) {
+      .topbar { height: 76px; padding-inline: 13px; gap: 8px; }
+      .brand { min-width: 0; gap: 7px; }
+      .brand-mark { width: 42px; height: 42px; }
+      .brand-kicker { font-size: 7px; }
+      h1 { font-size: 20px; }
+      .top-controls { gap: 10px; }
+      .live-state, .top-divider, .top-metric { display: none; }
+      .reset-button { padding: 9px 10px; font-size: 8px; }
+      .scene { min-height: 1120px; }
+      .hive-art { left: -118px; top: -74px; width: 340px; }
+      .hive-caption { left: 136px; top: 60px; width: 180px; }
+      .hive-caption strong { font-size: 15px; }
+      .hive-caption p { font-size: 10px; }
+      .board { top: 220px; left: 10px; right: 10px; bottom: 18px; padding: 13px 11px; gap: 9px; border-radius: 17px; }
+      .board-head { min-height: 70px; gap: 8px; }
+      .board-subtitle { max-width: 250px; font-size: 10px; }
+      .formation-badge { min-width: 80px; padding: 8px 8px; }
+      .formation-num { font-size: 13px; }
+      .formation-label { font-size: 6px; }
+      .grid-caption { font-size: 7px; letter-spacing: .08em; }
+      .bee-grid { gap: 5px; grid-template-rows: repeat(10, minmax(55px, 1fr)); }
+      .bee-slot { padding: 5px 4px; border-radius: 8px; }
+      .slot-index { font-size: 7px; }
+      .slot-coordinate { font-size: 6px; }
+      .slot-state, .slot-foot { font-size: 6px; }
+      .bee-seat { min-height: 36px; }
+      .board-foot { font-size: 6px; letter-spacing: .06em; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+    /* Astra: open, light, and intentionally unboxed */
+    :root {
+      color-scheme: light;
+      --text: #3b301e;
+      --muted: #8a795b;
+      --amber: #c48a20;
+      --amber-soft: #aa7718;
+      --green: #8a9b58;
+    }
+    body {
+      overflow: hidden;
+      color: var(--text);
+      background: linear-gradient(115deg, #fffdf7 0%, #fff8e6 47%, #fffdf6 100%);
+    }
+    body::before, .scene-glow { display: none !important; }
+    .topbar {
+      height: 72px;
+      padding: 10px clamp(18px, 3vw, 42px);
+      justify-content: flex-end;
+      border: 0;
+      background: transparent;
+      backdrop-filter: none;
+    }
+    .brand { display: none; }
+    .top-controls { gap: clamp(12px, 2.2vw, 28px); }
+    .live-state { color: #786344; }
+    .live-dot, .tiny-dot { background: #d5a43f; box-shadow: none; }
+    .top-divider { background: rgba(122, 97, 52, .18); }
+    .top-metric span { color: #988666; }
+    .top-metric strong { color: #4c3d27; }
+    .top-metric strong.amber { color: #bf8520; }
+    .reset-button {
+      padding: 8px 0;
+      color: #85621e;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      text-decoration: underline;
+      text-underline-offset: 4px;
+    }
+    .reset-button:hover { color: #b57d16; background: transparent; border: 0; transform: none; }
+
+    .scene { height: calc(100vh - 72px); min-height: 620px; }
+    .hive-art { left: -122px; top: -28px; width: clamp(360px, 34vw, 462px); }
+    .hive-art img { filter: none; }
+    .hive-exit {
+      width: 7px;
+      height: 7px;
+      background: #fff9e8;
+      border: 1px solid #c58c24;
+      box-shadow: 0 0 0 4px rgba(232, 188, 91, .16);
+      animation: none;
+    }
+    .hive-caption { left: 30px; top: 366px; gap: 8px; width: 215px; }
+    .hive-caption .micro-label { color: #9a742d; }
+    .hive-caption strong { color: #3c2d14; font-size: 25px; letter-spacing: .12em; }
+    .hive-caption p { color: #75664d; font-size: 12px; max-width: 195px; }
+    .queue-label { color: #776344; }
+    .queue-label b { color: #bc8420; }
+
+    .board {
+      top: clamp(46px, 7vh, 68px);
+      left: clamp(250px, 22vw, 350px);
+      right: clamp(22px, 4vw, 58px);
+      bottom: 38px;
+      padding: 0;
+      gap: 11px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+      backdrop-filter: none;
+    }
+    .board-head { min-height: 70px; align-items: flex-start; }
+    .board-kicker { color: #927c55; }
+    .board-kicker .tiny-dot { background: #c48a20; box-shadow: none; }
+    h2 { color: #3b301e; font-size: clamp(21px, 2vw, 27px); }
+    h2 .period { color: #c48a20; }
+    .board-subtitle { color: #85775e; }
+    .formation-badge {
+      min-width: 0;
+      padding: 3px 0 0 14px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+    .formation-num { color: #9f721d; }
+    .formation-label { color: #938263; }
+    .grid-caption { min-height: 22px; border: 0; color: #a18a5f; }
+    .grid-caption-left .tiny-dot { background: #d5a43f; }
+    #flightSummary { color: #7c6a4a; }
+    .bee-grid {
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      grid-template-rows: repeat(5, minmax(68px, 1fr));
+      gap: clamp(8px, 1vw, 14px);
+    }
+    .bee-slot {
+      padding: 2px 3px;
+      overflow: visible;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      transition: none;
+    }
+    .bee-slot::after { display: none; }
+    .slot-head { justify-content: center; }
+    .slot-index { color: #80643a; font-size: 9px; }
+    .slot-coordinate, .slot-foot { display: none; }
+    .bee-seat { min-height: 42px; }
+    .bee-slot.is-queued { opacity: .42; }
+    .bee-slot.is-flying, .bee-slot.is-working {
+      opacity: 1;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+    }
+    .slot-state { display: none; }
+    .board-foot { color: #8c7957; }
+    .board-foot strong { color: #5e4b2c; }
+    .progress-track { height: 2px; background: rgba(141, 112, 55, .16); }
+    .progress-fill { background: #d8a337; box-shadow: none; }
+    .scene-note { display: none; }
+
+    @media (max-width: 1080px) {
+      .board { left: 246px; right: 20px; padding: 0; }
+    }
+    @media (max-width: 900px) {
+      body { overflow: auto; }
+      .topbar { height: 64px; padding-inline: 18px; }
+      .scene { height: auto; min-height: 1060px; }
+      .hive-art { left: -105px; top: -68px; width: 380px; }
+      .hive-caption { left: 182px; top: 72px; width: 190px; }
+      .board { top: 244px; left: 18px; right: 18px; bottom: 25px; padding: 0; }
+      .bee-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(52px, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .topbar { height: 58px; padding-inline: 13px; }
+      .top-controls { gap: 11px; }
+      .live-state, .top-divider { display: none; }
+      .top-metric { min-width: 55px; }
+      .top-metric span { font-size: 7px; }
+      .top-metric strong { font-size: 12px; }
+      .reset-button { font-size: 8px; }
+      .scene { min-height: 1120px; }
+      .hive-art { left: -112px; top: -76px; width: 340px; }
+      .hive-caption { left: 136px; top: 58px; width: 175px; }
+      .hive-caption strong { font-size: 20px; }
+      .hive-caption p { font-size: 10px; }
+      .board { top: 218px; left: 12px; right: 12px; bottom: 18px; gap: 8px; }
+      .board-head { min-height: 66px; gap: 8px; }
+      .board-subtitle { max-width: 240px; font-size: 10px; }
+      .formation-badge { padding-left: 6px; }
+      .formation-num { font-size: 13px; }
+      .formation-label { font-size: 6px; }
+      .bee-grid { gap: 6px; grid-template-rows: repeat(10, minmax(55px, 1fr)); }
+      .board-foot { font-size: 6px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-controls">
+      <div class="live-state"><span class="live-dot"></span><span id="sequenceLabel">HIVE ONLINE</span></div>
+      <div class="top-divider"></div>
+      <div class="top-metric"><span>IN FLIGHT</span><strong class="amber" id="flightCount">00</strong></div>
+      <div class="top-metric"><span>WORKING</span><strong id="workingCount">00</strong></div>
+      <button class="reset-button" id="resetButton" type="button" aria-label="Restart the 50 bee flight sequence">Restart swarm</button>
+    </div>
+  </header>
+
+  <main class="scene" id="scene">
+    <div class="scene-glow" aria-hidden="true"></div>
+
+    <div class="hive-art" id="hiveArt">
+      <img src="assets/hive-branch.webp" alt="Pixel-art beehive hanging from a branch">
+      <span class="hive-exit" id="hiveExit" aria-hidden="true"></span>
+    </div>
+
+    <aside class="hive-caption" aria-label="Astra hive launch status">
+      <div class="micro-label">HIVE / ORIGIN</div>
+      <strong>ASTRA</strong>
+      <p>One hive. Fifty bees finding their places.</p>
+      <div class="queue-label"><b id="queuedCount">50</b> bees in the swarm</div>
+    </aside>
+
+    <section class="board" aria-label="Bee worker formation">
+      <div class="board-head">
+        <div>
+          <div class="board-kicker"><span class="tiny-dot"></span> Astra's workers</div>
+          <h2>Open work field<span class="period">.</span></h2>
+          <p class="board-subtitle">One place for every bee, in clear rows and columns.</p>
+        </div>
+        <div class="formation-badge">
+          <div class="formation-num" id="formationCount">5 × 10</div>
+          <div class="formation-label">ROWS × COLUMNS</div>
+        </div>
+      </div>
+      <div class="grid-caption">
+        <span class="grid-caption-left"><span class="tiny-dot"></span> WORK FIELD</span>
+        <span id="flightSummary" aria-live="polite">Preparing lift-off</span>
+      </div>
+      <div class="bee-grid" id="beeGrid" aria-label="50 organized bee work cells"></div>
+      <div class="board-foot">
+        <span>50 WORKERS</span>
+        <div class="progress-track" aria-label="Arrival progress"><div class="progress-fill" id="progressFill"></div></div>
+        <span id="progressLabel">0 / 50 SEATED</span>
+      </div>
+    </section>
+
+    <div class="scene-note">local animation lab <span>· 1357</span></div>
+    <canvas id="flightCanvas" aria-hidden="true"></canvas>
+  </main>
+
+  <div class="sprite-bank" aria-hidden="true">
+    <img id="mascotSprite" src="assets/bee-mascot.webp" alt="">
+    <img id="flyingSprite" src="assets/bee-flap.gif" alt="">
+    <img id="workingSprite" src="assets/bee-typing.gif" alt="">
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var COUNT = 50;
+      var LAUNCH_STAGGER = 92;
+      var scene = document.getElementById("scene");
+      var grid = document.getElementById("beeGrid");
+      var canvas = document.getElementById("flightCanvas");
+      var context = canvas.getContext("2d", { alpha: true, desynchronized: true });
+      var exitMarker = document.getElementById("hiveExit");
+      var flyingSprite = document.getElementById("flyingSprite");
+      var workingSprite = document.getElementById("workingSprite");
+      var mascot = document.getElementById("mascotSprite");
+      var slots = [];
+      var bees = [];
+      var pixelRatio = 1;
+      var lastHudUpdate = 0;
+      var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      function pad(value) {
+        return String(value).padStart(2, "0");
+      }
+
+      function makeSlots() {
+        var fragment = document.createDocumentFragment();
+        for (var i = 0; i < COUNT; i += 1) {
+          var slot = document.createElement("article");
+          slot.className = "bee-slot is-queued";
+          slot.setAttribute("aria-label", "Bee " + pad(i + 1) + ", queued");
+          slot.innerHTML =
+            '<div class="slot-head"><span class="slot-index">BEE ' + pad(i + 1) + '</span><span class="slot-coordinate">A · 01</span></div>' +
+            '<div class="bee-seat"></div>' +
+            '<div class="slot-foot"><span class="slot-led"></span><span class="slot-state">QUEUED</span></div>';
+          fragment.appendChild(slot);
+        }
+        grid.appendChild(fragment);
+        slots = Array.prototype.slice.call(grid.children);
+        bees = slots.map(function (slot, index) {
+          return {
+            index: index,
+            slot: slot,
+            phase: "queued",
+            startAt: 0,
+            duration: 0,
+            start: { x: 0, y: 0 },
+            control1: { x: 0, y: 0 },
+            control2: { x: 0, y: 0 },
+            target: { x: 0, y: 0 },
+            x: 0,
+            y: 0,
+            size: 42,
+            workSize: 54,
+            turnScale: -1,
+            tilt: 0,
+            direction: 1,
+            drift: index * .73
+          };
+        });
+      }
+
+      function setSlotPhase(bee, phase) {
+        bee.phase = phase;
+        bee.slot.classList.remove("is-queued", "is-flying", "is-working");
+        bee.slot.classList.add("is-" + phase);
+        var state = bee.slot.querySelector(".slot-state");
+        var aria = "queued";
+        if (phase === "flying") {
+          state.textContent = "IN FLIGHT";
+          aria = "in flight";
+        } else if (phase === "working") {
+          state.textContent = "WORKING";
+          aria = "working";
+        } else {
+          state.textContent = "QUEUED";
+        }
+        bee.slot.setAttribute("aria-label", "Bee " + pad(bee.index + 1) + ", " + aria);
+      }
+
+      function curveFor(start, target, index, columns) {
+        var dx = target.x - start.x;
+        var lane = (index % columns) / Math.max(1, columns - 1) - .5;
+        var lift = Math.min(150, Math.max(64, Math.abs(dx) * .18));
+        return {
+          start: { x: start.x, y: start.y },
+          control1: { x: start.x + dx * .26, y: start.y - lift + lane * 26 },
+          control2: { x: start.x + dx * .76, y: target.y - lift * .66 + lane * 18 },
+          target: { x: target.x, y: target.y }
+        };
+      }
+
+      function currentColumns() {
+        if (!slots.length) return 10;
+        var firstTop = slots[0].getBoundingClientRect().top;
+        var columns = 0;
+        for (var i = 0; i < slots.length; i += 1) {
+          if (Math.abs(slots[i].getBoundingClientRect().top - firstTop) < 2) columns += 1;
+        }
+        return Math.max(1, columns);
+      }
+
+      function layout() {
+        var sceneRect = scene.getBoundingClientRect();
+        pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+        canvas.width = Math.max(1, Math.round(sceneRect.width * pixelRatio));
+        canvas.height = Math.max(1, Math.round(sceneRect.height * pixelRatio));
+        context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+        context.imageSmoothingEnabled = false;
+
+        var columns = currentColumns();
+        var rows = Math.ceil(COUNT / columns);
+        document.getElementById("formationCount").textContent = rows + " × " + columns;
+
+        var markerRect = exitMarker.getBoundingClientRect();
+        var exit = {
+          x: markerRect.left - sceneRect.left + markerRect.width / 2,
+          y: markerRect.top - sceneRect.top + markerRect.height / 2
+        };
+
+        slots.forEach(function (slot, index) {
+          var seatRect = slot.querySelector(".bee-seat").getBoundingClientRect();
+          var target = {
+            x: seatRect.left - sceneRect.left + seatRect.width / 2,
+            y: seatRect.top - sceneRect.top + seatRect.height / 2
+          };
+          var size = Math.min(50, seatRect.width * .46, seatRect.height * .68);
+          var row = Math.floor(index / columns);
+          var col = index % columns;
+          var coordinate = slot.querySelector(".slot-coordinate");
+          coordinate.textContent = String.fromCharCode(65 + row) + " · " + pad(col + 1);
+          bees[index].target = target;
+          bees[index].size = Math.max(26, size);
+          bees[index].workSize = Math.min(66, seatRect.width * .64, seatRect.height * .9);
+          bees[index].direction = target.x >= exit.x ? 1 : -1;
+          if (bees[index].phase === "queued") {
+            bees[index].x = exit.x;
+            bees[index].y = exit.y;
+          } else if (bees[index].phase === "working") {
+            bees[index].x = target.x;
+            bees[index].y = target.y;
+          } else if (bees[index].phase === "flying") {
+            var flight = curveFor({ x: bees[index].x, y: bees[index].y }, target, index, columns);
+            bees[index].start = flight.start;
+            bees[index].control1 = flight.control1;
+            bees[index].control2 = flight.control2;
+            bees[index].target = flight.target;
+            bees[index].startAt = performance.now();
+            bees[index].duration = 760;
+          }
+        });
+      }
+
+      function easeInOut(t) {
+        return t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+
+      function bezier(a, b, c, d, t) {
+        var inverse = 1 - t;
+        return inverse * inverse * inverse * a +
+          3 * inverse * inverse * t * b +
+          3 * inverse * t * t * c +
+          t * t * t * d;
+      }
+
+      function drawTrail(bee, alpha) {
+        var tail = bee.direction > 0 ? -1 : 1;
+        for (var i = 1; i <= 3; i += 1) {
+          context.globalAlpha = alpha * (0.34 - i * .075);
+          context.fillStyle = i === 1 ? "#ffd583" : "#e9ac5b";
+          context.beginPath();
+          context.arc(bee.x + tail * i * 5, bee.y + i * 2.1, 1.35 - i * .19, 0, Math.PI * 2);
+          context.fill();
+        }
+        context.globalAlpha = 1;
+      }
+
+      function drawSprite(bee, sprite, isFlying) {
+        if (!sprite || !sprite.complete || !sprite.naturalWidth) return;
+        var drawSize = isFlying ? bee.size : bee.workSize;
+        context.save();
+        context.translate(bee.x, bee.y);
+        if (isFlying) {
+          context.rotate(bee.tilt);
+          context.scale(bee.turnScale, 1);
+        }
+        context.drawImage(sprite, -drawSize / 2, -drawSize / 2, drawSize, drawSize);
+        context.restore();
+      }
+
+      function updateHud(now) {
+        if (now - lastHudUpdate < 150) return;
+        lastHudUpdate = now;
+        var working = 0;
+        var flying = 0;
+        var queued = 0;
+        bees.forEach(function (bee) {
+          if (bee.phase === "working") working += 1;
+          else if (bee.phase === "flying") flying += 1;
+          else queued += 1;
+        });
+        document.getElementById("workingCount").textContent = pad(working);
+        document.getElementById("flightCount").textContent = pad(flying);
+        document.getElementById("queuedCount").textContent = String(queued);
+        document.getElementById("progressLabel").textContent = working + " / " + COUNT + " SEATED";
+        document.getElementById("progressFill").style.width = (working / COUNT * 100) + "%";
+        var summary = document.getElementById("flightSummary");
+        var sequence = document.getElementById("sequenceLabel");
+        if (working === COUNT) {
+          summary.textContent = "ALL 50 BEES IN THEIR CELLS";
+          sequence.textContent = "SWARM AT WORK";
+        } else if (flying > 0) {
+          summary.textContent = flying + " AIRBORNE · " + queued + " READY";
+          sequence.textContent = "FLIGHT SEQUENCE";
+        } else {
+          summary.textContent = "PREPARING LIFT-OFF";
+          sequence.textContent = "HIVE ONLINE";
+        }
+      }
+
+      function animate(now) {
+        if (context && !document.hidden) {
+          var width = scene.clientWidth;
+          var height = scene.clientHeight;
+          context.clearRect(0, 0, width, height);
+          for (var i = 0; i < bees.length; i += 1) {
+            var bee = bees[i];
+            if (bee.phase === "queued" && now >= bee.startAt) {
+              setSlotPhase(bee, "flying");
+            }
+
+            if (bee.phase === "flying") {
+              var raw = Math.min(1, Math.max(0, (now - bee.startAt) / bee.duration));
+              var t = easeInOut(raw);
+              var turnT = easeInOut(Math.max(0, Math.min(1, (raw - .74) / .26)));
+              var previousX = bee.x;
+              var previousY = bee.y;
+              bee.turnScale = bee.direction > 0 ? -Math.cos(Math.PI * turnT) : 1;
+              bee.x = bezier(bee.start.x, bee.control1.x, bee.control2.x, bee.target.x, t);
+              bee.y = bezier(bee.start.y, bee.control1.y, bee.control2.y, bee.target.y, t);
+              bee.tilt = Math.max(-.16, Math.min(.16, Math.atan2(bee.y - previousY, bee.x - previousX) * .16));
+              if (raw >= 1) {
+                bee.x = bee.target.x;
+                bee.y = bee.target.y;
+                setSlotPhase(bee, "working");
+              } else {
+                drawTrail(bee, .38);
+                drawSprite(bee, flyingSprite, true);
+              }
+            }
+
+            if (bee.phase === "working") {
+              bee.x = bee.target.x + Math.sin(now / 620 + bee.drift) * 1.1;
+              bee.y = bee.target.y + Math.sin(now / 510 + bee.drift) * 1.25;
+              drawSprite(bee, reducedMotion ? mascot : workingSprite, false);
+            }
+          }
+          updateHud(now);
+        }
+        window.requestAnimationFrame(animate);
+      }
+
+      function startSwarm() {
+        var now = performance.now();
+        var columns = currentColumns();
+        var markerRect = exitMarker.getBoundingClientRect();
+        var sceneRect = scene.getBoundingClientRect();
+        var exit = {
+          x: markerRect.left - sceneRect.left + markerRect.width / 2,
+          y: markerRect.top - sceneRect.top + markerRect.height / 2
+        };
+
+        bees.forEach(function (bee, index) {
+          var target = bee.target;
+          var flight = curveFor(exit, target, index, columns);
+          bee.start = flight.start;
+          bee.control1 = flight.control1;
+          bee.control2 = flight.control2;
+          bee.target = flight.target;
+          bee.x = exit.x;
+          bee.y = exit.y;
+          bee.turnScale = bee.direction > 0 ? -1 : 1;
+          bee.tilt = 0;
+          bee.startAt = now + 520 + index * LAUNCH_STAGGER;
+          bee.duration = 1850 + Math.min(720, Math.hypot(target.x - exit.x, target.y - exit.y) * .34);
+          setSlotPhase(bee, reducedMotion ? "working" : "queued");
+          if (reducedMotion) {
+            bee.x = target.x;
+            bee.y = target.y;
+          }
+        });
+        lastHudUpdate = 0;
+        updateHud(now - 200);
+      }
+
+      function waitForImage(image) {
+        return new Promise(function (resolve) {
+          if (image.complete && image.naturalWidth) {
+            resolve();
+            return;
+          }
+          image.addEventListener("load", resolve, { once: true });
+          image.addEventListener("error", resolve, { once: true });
+        });
+      }
+
+      makeSlots();
+      Promise.all([waitForImage(flyingSprite), waitForImage(workingSprite), waitForImage(mascot)]).then(function () {
+        layout();
+        startSwarm();
+        window.requestAnimationFrame(animate);
+      });
+
+      document.getElementById("resetButton").addEventListener("click", startSwarm);
+      var resizeObserver = new ResizeObserver(function () { layout(); });
+      resizeObserver.observe(scene);
+      window.addEventListener("resize", layout, { passive: true });
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) layout();
+      });
+    }());
+  </script>
+</body>
+</html>
