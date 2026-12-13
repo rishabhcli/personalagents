@@ -305,46 +305,55 @@ async def test_returned_message_fed_back_has_no_extra_keys():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("tier,model,effort",[
-    ("lead","gpt-6.3-astra","xhigh"),
-    ("captain","gpt-6.2-sol","medium"),
-    ("worker","gpt-6-luna","low"),
-    ("specialist","zai.glm-5","high")
-])
-async def test_tree_profile_requests(tier,model,effort):
-    calls=[]
+@pytest.mark.parametrize(
+    "tier,model,effort",
+    [
+        ("lead", "gpt-6.3-astra", "xhigh"),
+        ("captain", "gpt-6.2-sol", "medium"),
+        ("worker", "gpt-6-luna", "low"),
+        ("specialist", "zai.glm-5", "high"),
+    ],
+)
+async def test_tree_profile_requests(tier, model, effort):
+    calls = []
+
     def handler(request):
-        body=json.loads(request.content)
+        body = json.loads(request.content)
         calls.append(body)
-        return httpx.Response(200,json=cc_body("ok") if tier=="specialist" else resp_body([]))
-    router,rows=make_router(handler,swarm_policy="adaptive",glm_high_verified=True)
-    await router.chat("a1",tier,[{"role":"user","content":"inspect"}],TOOLS)
-    req,=calls
-    assert req["model"]==model and req["tools"]
-    assert req.get("reasoning_effort",req.get("reasoning",{}).get("effort"))==effort
-    assert rows[0]["cost_usd"]>0
-    assert req.get("max_output_tokens",req.get("max_completion_tokens"))==router.settings.profile(tier)[1]
+        return httpx.Response(200, json=cc_body("ok") if tier == "specialist" else resp_body([]))
+
+    router, rows = make_router(handler, swarm_policy="adaptive", glm_high_verified=True)
+    await router.chat("a1", tier, [{"role": "user", "content": "inspect"}], TOOLS)
+    (req,) = calls
+    assert req["model"] == model and req["tools"]
+    assert req.get("reasoning_effort", req.get("reasoning", {}).get("effort")) == effort
+    assert rows[0]["cost_usd"] > 0
+    assert req.get("max_output_tokens", req.get("max_completion_tokens")) == router.settings.profile(tier)[1]
 
 
 def test_concurrent_compute_holds(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
+
     from personalagents.bureau.compute import ComputeLedger
-    s=BureauSettings(openai_day_ceiling_usd=3)
-    ledgers=[ComputeLedger(tmp_path,str(i),s) for i in range(8)]
+
+    s = BureauSettings(openai_day_ceiling_usd=3)
+    ledgers = [ComputeLedger(tmp_path, str(i), s) for i in range(8)]
+
     def reserve(ledger):
         try:
-            return ledger.reserve("openai-responses",1.0,False)
+            return ledger.reserve("openai-responses", 1.0, False)
         except BudgetExceeded:
             return None
+
     with ThreadPoolExecutor(8) as pool:
-        holds=list(pool.map(reserve,ledgers))
-    assert len([h for h in holds if h])==3
+        holds = list(pool.map(reserve, ledgers))
+    assert len([h for h in holds if h]) == 3
     with pytest.raises(BudgetExceeded):
-        compute_cost("unknown",1,0,1)
-    ledger=ledgers[0]
-    ticket=ledger.reserve("bedrock",2.39,False)
+        compute_cost("unknown", 1, 0, 1)
+    ledger = ledgers[0]
+    ticket = ledger.reserve("bedrock", 2.39, False)
     with pytest.raises(BudgetExceeded):
-        ledger.reserve("bedrock",.1,False)
-    ledger.reserve("bedrock",.5,True)
-    ledger.settle(ticket,0.01)
-    assert ledger.reserve("bedrock",1,False)
+        ledger.reserve("bedrock", 0.1, False)
+    ledger.reserve("bedrock", 0.5, True)
+    ledger.settle(ticket, 0.01)
+    assert ledger.reserve("bedrock", 1, False)

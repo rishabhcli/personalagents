@@ -347,7 +347,7 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
         elif bid in {"cloudnest", "tunewave", "fitloop"}:
             sub["sessions_90d"] = 12
         else:
-            sub["sessions_90d"] = 5 if verdict=="keep" else 0
+            sub["sessions_90d"] = 5 if verdict == "keep" else 0
         if "skip_instead" in dp:
             sub["next_ship"] = "Dec 12"
         subscription[f"sub_{bid}"] = sub
@@ -430,7 +430,7 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
     tx["tx_unauth_001"] = {
         "account": "coastbank_visa",
         "date": "2026-12-06",
-        "cardholder_recognized":False,
+        "cardholder_recognized": False,
         "merchant": "GlobalTech Support",
         "descriptor": "GLOBALTECH SUPPORT 888-555-0147",
         "amount": "189.00",
@@ -463,7 +463,7 @@ def generate(seed: int, size: Size) -> tuple[dict, dict]:
             "account": "coastbank_visa",
             "date": f"2026-12-0{2 + i}",
             "merchant": merch,
-            "cardholder_recognized":True,
+            "cardholder_recognized": True,
             "descriptor": desc,
             "amount": amt,
         }
@@ -724,7 +724,7 @@ def vary_power_bill(scenario: dict, key: dict, total: int, pending: int) -> None
     seed["message"]["m_baypower_pending"].update(
         subject=f"Payment of ${dollars(pending)} received, posting Dec 11",
         body=f"We received your partial payment of ${dollars(pending)} (arrives Dec 11). "
-             f"Remaining balance on the December statement is ${dollars(total - pending)}.",
+        f"Remaining balance on the December statement is ${dollars(total - pending)}.",
     )
     item = next(i for i in key["items"] if i["id"] == "bill_baypower_dec")
     item.update(amount_cents=total - pending, reason="Reconcile the new statement and pending payment.")

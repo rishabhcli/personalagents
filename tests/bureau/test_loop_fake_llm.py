@@ -57,9 +57,11 @@ class ScriptedLLM:
                 )  # fmt: skip
             if "tunewave" in brief:
                 if not n:
-                    return call("inspect_source",site="tunewave",source="subscription")
-                return call("finish",outcome="keep",evidence_refs=[json.loads(messages[-1]["content"])["result"]["ref"]])
-            return call("finish",result="proposed cancel")
+                    return call("inspect_source", site="tunewave", source="subscription")
+                return call(
+                    "finish", outcome="keep", evidence_refs=[json.loads(messages[-1]["content"])["result"]["ref"]]
+                )
+            return call("finish", result="proposed cancel")
         if role == "executor":
             if n == 0:
                 return call("http_post", site="streamly", path="/cancel/confirm", form={})
@@ -113,7 +115,8 @@ async def test_scripted_swarm_lands_one_cancel(tmp_path):
             run_dir=tmp_path,
             deadline_s=90,
             settings=settings,
-            llm=ScriptedLLM(), suppress_receipt=True,
+            llm=ScriptedLLM(),
+            suppress_receipt=True,
         )
     finally:
         stop.set()

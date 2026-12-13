@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -12,9 +11,10 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 
 from . import commit_checks, contracts, outcomes
-from .commit_checks import FactView, canonical_site, steps_of
+from .commit_checks import FactView, canonical_site
 from .contracts import ContractContext, ContractResult
 
 PUBLISH_KINDS = {"transactions": "id", "subscriptions": "id", "bills": "id", "merchants": "descriptor"}
@@ -65,11 +65,11 @@ class Broker:
         now: Callable[[], float] = time.time,
     ):
         self.conn = conn
-        self.stopped=False
-        self.world=None
-        self.root_id=None
-        self.swarm=None
-        self.deadline=None
+        self.stopped = False
+        self.world = None
+        self.root_id = None
+        self.swarm = None
+        self.deadline = None
         self.cap_cents = cap_cents
         self.do_not_touch = list(do_not_touch)
         self.max_depth, self.max_fanout, self.lease_s, self.now = max_depth, max_fanout, lease_s, now
@@ -173,11 +173,11 @@ class Broker:
             raise FanoutExceeded(f"{len(subtasks)} subtasks > {self.max_fanout}")
         with self._lock, self.conn:  # all or nothing
             if self.swarm:
-                return self.swarm.delegate(agent_id,parent_id,subtasks)
+                return self.swarm.delegate(agent_id, parent_id, subtasks)
             if parent_id is None:
-                root=self.conn.execute("SELECT id FROM tasks WHERE kind='objective'").fetchone()
+                root = self.conn.execute("SELECT id FROM tasks WHERE kind='objective'").fetchone()
                 if root:
-                    parent_id=root[0]
+                    parent_id = root[0]
             return [
                 self._insert_task(
                     s["title"], s.get("goal", ""), s.get("kind", "item"), parent_id, s.get("contract"), agent_id
@@ -193,7 +193,7 @@ class Broker:
     def claim(self, agent_id: str, task_id: str | None = None) -> sqlite3.Row | None:
         with self._lock, self.conn:
             if self.swarm:
-                return self.swarm.claim(agent_id,task_id)
+                return self.swarm.claim(agent_id, task_id)
             pins = self._live_pins()
             pinned = pins.get(agent_id)
             if task_id is None and pinned:
@@ -236,11 +236,13 @@ class Broker:
         with self._lock, self.conn:
             if self.swarm:
                 self.swarm.check_live(agent_id)
-                self.conn.execute("UPDATE assignments SET lease_until=? WHERE agent_id=? AND state='active'",
-                                  (min(self.deadline,self.now()+self.lease_s),agent_id))
+                self.conn.execute(
+                    "UPDATE assignments SET lease_until=? WHERE agent_id=? AND state='active'",
+                    (min(self.deadline, self.now() + self.lease_s), agent_id),
+                )
             self.conn.execute(
                 "UPDATE tasks SET lease_until = ? WHERE owner_id = ? AND status = 'claimed'",
-                (min(self.deadline or float("inf"),self.now() + self.lease_s), agent_id),
+                (min(self.deadline or float("inf"), self.now() + self.lease_s), agent_id),
             )
 
     def reap_expired(self) -> int:
@@ -283,11 +285,15 @@ class Broker:
             self._touch_agent(agent_id, status="killed")
             self._emit("agent.status", agent_id, status="killed")
 
-    def depend(self, task_id: str, blocked_by: str, reason: str, *,agent_id=None):
+    def depend(self, task_id: str, blocked_by: str, reason: str, *, agent_id=None):
         with self._lock, self.conn:
             if self.swarm:
-                owner=self.swarm.guard(agent_id,task_id)
-                if owner["role"]!="helper" or not self.swarm.task(blocked_by) or self.swarm.row("SELECT 1 FROM commits WHERE task_id=? AND status!='checks_failed'",task_id):
+                owner = self.swarm.guard(agent_id, task_id)
+                if (
+                    owner["role"] != "helper"
+                    or not self.swarm.task(blocked_by)
+                    or self.swarm.row("SELECT 1 FROM commits WHERE task_id=? AND status!='checks_failed'", task_id)
+                ):
                     raise ValueError("only open investigations can wait")
             if task_id == blocked_by or self._reaches(blocked_by, task_id):
                 raise CycleError(f"{task_id} -> {blocked_by} would form a cycle")
@@ -299,7 +305,7 @@ class Broker:
             task = self.conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if blocker and task and blocker["status"] != "verified" and task["status"] in ("open", "claimed"):
                 if self.swarm:
-                    self.swarm.end(owner,"blocked")
+                    self.swarm.end(owner, "blocked")
                 self._set_task(task_id, "blocked", owner_id=None, lease_until=None)
                 return bool(self.swarm)
 
@@ -329,12 +335,17 @@ class Broker:
         verification has nothing to prove, so it goes straight to `verified` (else its dependents deadlock)."""
         with self._lock, self.conn:
             if self.swarm:
-                return self.swarm.finish(agent_id,result)
+                return self.swarm.finish(agent_id, result)
             self._pinned.pop(agent_id, None)
             tasks = self.conn.execute(
                 "SELECT * FROM tasks WHERE owner_id = ? AND status = 'claimed'", (agent_id,)
             ).fetchall()
-            failed = result.get("note") in ("budget","max_turns","no tool call") or str(result.get("note","")).startswith("llm error") or bool(result.get("failed")) or result.get("status") in ("failed", "error")
+            failed = (
+                result.get("note") in ("budget", "max_turns", "no tool call")
+                or str(result.get("note", "")).startswith("llm error")
+                or bool(result.get("failed"))
+                or result.get("status") in ("failed", "error")
+            )
             for t in tasks:
                 if failed:
                     status = "failed"
@@ -342,7 +353,9 @@ class Broker:
                     open_commit = self.conn.execute(
                         "SELECT 1 FROM commits WHERE task_id = ? AND status != 'verified'", (t["id"],)
                     ).fetchone()
-                    children = self.conn.execute("SELECT 1 FROM tasks WHERE parent_id=? AND status!='verified'",(t["id"],)).fetchone()
+                    children = self.conn.execute(
+                        "SELECT 1 FROM tasks WHERE parent_id=? AND status!='verified'", (t["id"],)
+                    ).fetchone()
                     status = "verified" if not t["contract_json"] and not open_commit and not children else "done"
                 self._set_task(t["id"], status, result_json=_j(result))
             self._touch_agent(agent_id, status="failed" if failed else "done")
@@ -400,7 +413,7 @@ class Broker:
     def note(self, agent_id: str, body: str, kind: str = "note", task_id: str | None = None) -> None:
         with self._lock, self.conn:
             if self.swarm:
-                self.swarm.guard(agent_id,task_id)
+                self.swarm.guard(agent_id, task_id)
             self.conn.execute(
                 "INSERT INTO notes(agent_id, task_id, kind, body, created_at) VALUES (?,?,?,?,?)",
                 (agent_id, task_id, kind, body, self.now()),
@@ -429,7 +442,7 @@ class Broker:
         payee = canonical_site(payee) if re.fullmatch(r"[A-Za-z0-9.:/_-]+", str(payee)) else payee
         with self._lock:
             if self.swarm:
-                self.swarm.authorize_action(agent_id,task_id)
+                self.swarm.authorize_action(agent_id, task_id)
             reserved, spent = self._money()
             remaining = self.cap_cents - reserved - spent
             if cents > remaining:
@@ -461,8 +474,10 @@ class Broker:
             method = "POST"
         with self._lock, self._transaction():
             if self.swarm:
-                self.swarm.authorize_action(agent_id,task_id)
-                if self.conn.execute("SELECT 1 FROM tasks WHERE parent_id=? AND status!='verified'",(task_id,)).fetchone():
+                self.swarm.authorize_action(agent_id, task_id)
+                if self.conn.execute(
+                    "SELECT 1 FROM tasks WHERE parent_id=? AND status!='verified'", (task_id,)
+                ).fetchone():
                     raise ValueError("required checks are incomplete")
             commit = {
                 "action": action,
@@ -476,28 +491,33 @@ class Broker:
             predicate = intent = None
             if self.world and not commit_checks.blocked(checks):
                 try:
-                    predicate=outcomes.compile_action(self.world,commit)
-                    intent=_j([action,site,predicate["entity"]])
-                    if self.conn.execute("SELECT 1 FROM commits WHERE intent=? OR (task_id=? AND status!='checks_failed')",
-                                         (intent,task_id)).fetchone():
+                    predicate = outcomes.compile_action(self.world, commit)
+                    intent = _j([action, site, predicate["entity"]])
+                    if self.conn.execute(
+                        "SELECT 1 FROM commits WHERE intent=? OR (task_id=? AND status!='checks_failed')",
+                        (intent, task_id),
+                    ).fetchone():
                         raise ValueError("intent or task already proposed")
                     if self.swarm:
-                        scope=json.loads(self.swarm.task(task_id)["contract_json"] or "{}")
-                        if any(scope.get(k) and scope[k]!=predicate[k] for k in ("entity","site")):
+                        scope = json.loads(self.swarm.task(task_id)["contract_json"] or "{}")
+                        if any(scope.get(k) and scope[k] != predicate[k] for k in ("entity", "site")):
                             raise ValueError("action outside task scope")
                     if self.root_id:
                         if self.conn.execute("SELECT 1 FROM approvals WHERE status!='expired'").fetchone():
                             raise ValueError("batch already closed")
-                        self._ensure_scope(commit,predicate)
-                    payload={**payload, "label":site+" "+predicate["entity"],
-                            "monthly_cents":predicate.get("monthly_cents",0)}
-                    if action!="pay":
-                        payload.pop("amount_cents",None)
-                    if action=="pay" and facts.reservation(reservation_id)["payee"]!=site:
+                        self._ensure_scope(commit, predicate)
+                    payload = {
+                        **payload,
+                        "label": site + " " + predicate["entity"],
+                        "monthly_cents": predicate.get("monthly_cents", 0),
+                    }
+                    if action != "pay":
+                        payload.pop("amount_cents", None)
+                    if action == "pay" and facts.reservation(reservation_id)["payee"] != site:
                         raise ValueError("reservation payee mismatch")
-                except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
-                    predicate=intent=None
-                    checks.append(commit_checks.Check("outcome_contract","block",str(exc)))
+                except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+                    predicate = intent = None
+                    checks.append(commit_checks.Check("outcome_contract", "block", str(exc)))
             foreign = False  # the reservation is not this commit's to release
             if reservation_id:
                 res = self.conn.execute("SELECT task_id FROM reservations WHERE id = ?", (reservation_id,)).fetchone()
@@ -526,9 +546,9 @@ class Broker:
                 (cid, task_id, agent_id, action, site, method, path, _j(payload), reservation_id,
                  _j([c.to_dict() for c in checks]), status, now, now),
             )  # fmt: skip
-            if predicate and status=="awaiting_approval":
-                self.conn.execute("UPDATE commits SET intent=?,predicate=? WHERE id=?", (intent,_j(predicate),cid))
-                self.conn.execute("UPDATE tasks SET contract_json=? WHERE id=?",(_j(predicate),task_id))
+            if predicate and status == "awaiting_approval":
+                self.conn.execute("UPDATE commits SET intent=?,predicate=? WHERE id=?", (intent, _j(predicate), cid))
+                self.conn.execute("UPDATE tasks SET contract_json=? WHERE id=?", (_j(predicate), task_id))
             self._emit("commit.proposed", agent_id, task_id, commit_id=cid, action=action, site=site, path=path)
             if status == "checks_failed":
                 if reservation_id and not foreign:
@@ -547,31 +567,37 @@ class Broker:
                 )
             return cid
 
-    def _ensure_scope(self,commit,predicate):
+    def _ensure_scope(self, commit, predicate):
         if self.stopped:
             raise ValueError("run stopped")
-        goal=self.conn.execute("SELECT goal FROM tasks WHERE id=?",(self.root_id,)).fetchone()[0].lower()
+        goal = self.conn.execute("SELECT goal FROM tasks WHERE id=?", (self.root_id,)).fetchone()[0].lower()
         from .objectives import require_scope
-        require_scope(self.world,goal,commit["action"],predicate)
 
-    def approval_valid(self,row):
-        batch=self.conn.execute("SELECT * FROM approvals WHERE id=?",(row["batch_id"],)).fetchone()
-        if not batch or batch["status"]!="approved" or row["id"] not in json.loads(batch["commit_ids_json"]):
+        require_scope(self.world, goal, commit["action"], predicate)
+
+    def approval_valid(self, row):
+        batch = self.conn.execute("SELECT * FROM approvals WHERE id=?", (row["batch_id"],)).fetchone()
+        if not batch or batch["status"] != "approved" or row["id"] not in json.loads(batch["commit_ids_json"]):
             return False
-        return self._batch_hash(self.commits_for(batch))==batch["batch_hash"] and self._fresh(row)
+        return self._batch_hash(self.commits_for(batch)) == batch["batch_hash"] and self._fresh(row)
 
-    def _fresh(self,row):
+    def _fresh(self, row):
         if not row["predicate"]:
             return not self.world
         try:
-            commit={**dict(row),"payload":json.loads(row["payload_json"])}
-            pred=outcomes.compile_action(self.world,commit)
-            if row["action"]=="pay":
-                r=self.facts().reservation(row["reservation_id"])
-                if not r or r["status"]!="reserved" or r["cents"]!=pred["amount_cents"] or r["task_id"]!=row["task_id"]:
+            commit = {**dict(row), "payload": json.loads(row["payload_json"])}
+            pred = outcomes.compile_action(self.world, commit)
+            if row["action"] == "pay":
+                r = self.facts().reservation(row["reservation_id"])
+                if (
+                    not r
+                    or r["status"] != "reserved"
+                    or r["cents"] != pred["amount_cents"]
+                    or r["task_id"] != row["task_id"]
+                ):
                     return False
-            return _j(pred)==row["predicate"]
-        except (ValueError,KeyError,TypeError,ArithmeticError):
+            return _j(pred) == row["predicate"]
+        except (ValueError, KeyError, TypeError, ArithmeticError):
             return False
 
     def commits_for(self, batch_row) -> list[sqlite3.Row]:
@@ -585,8 +611,19 @@ class Broker:
 
     @staticmethod
     def _batch_hash(rows: list[sqlite3.Row]) -> str:
-        fields=("id","task_id","proposer_id","action","site","method","path","payload_json","reservation_id","predicate")
-        parts=sorted(_j([r[k] for k in fields]) for r in rows)
+        fields = (
+            "id",
+            "task_id",
+            "proposer_id",
+            "action",
+            "site",
+            "method",
+            "path",
+            "payload_json",
+            "reservation_id",
+            "predicate",
+        )
+        parts = sorted(_j([r[k] for k in fields]) for r in rows)
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()
 
     def request_approval(self, channel: str) -> sqlite3.Row | None:
@@ -602,9 +639,21 @@ class Broker:
                 for row in rows:
                     if not self._fresh(row):
                         self._reject_stale(row)
-                rows=[r for r in rows if self._fresh(r)]
+                rows = [r for r in rows if self._fresh(r)]
             if not rows:
                 return None
+            if self.swarm:
+                from .objectives import names
+
+                goal = self.swarm.task(self.root_id)["goal"].lower()
+                if re.search(r"together|one batch|both payments", goal):
+                    targets, _ = names(self.world, goal, "pay")
+                    actual = {r["site"] for r in rows if r["action"] == "pay"}
+                    if targets - actual or ("both" in goal and len(actual) < 2):
+                        for r in rows:
+                            self._reject_stale(r)
+                        self._emit("approval.incomplete", missing=sorted(targets - actual))
+                        return None
             batch_id, now = self._next("b"), self.now()
             bhash = self._batch_hash(rows)
             salt = secrets.token_hex(8)
@@ -624,19 +673,23 @@ class Broker:
             self._emit("approval.requested", batch_id=batch_id, commits=[r["id"] for r in rows], channel=channel)
             return self.conn.execute("SELECT * FROM approvals WHERE id = ?", (batch_id,)).fetchone()
 
-    def _reject_stale(self,row):
-        self.conn.execute("UPDATE commits SET status='rejected' WHERE id=?",(row["id"],))
-        self.conn.execute("UPDATE reservations SET status='released' WHERE id=? AND status='reserved'",(row["reservation_id"],))
-        self._set_task(row["task_id"],"failed")
-        self._emit("approval.stale",task_id=row["task_id"],commit_id=row["id"])
+    def _reject_stale(self, row):
+        self.conn.execute("UPDATE commits SET status='rejected' WHERE id=?", (row["id"],))
+        self.conn.execute(
+            "UPDATE reservations SET status='released' WHERE id=? AND status='reserved'", (row["reservation_id"],)
+        )
+        self._set_task(row["task_id"], "failed")
+        self._emit("approval.stale", task_id=row["task_id"], commit_id=row["id"])
 
     def ready_to_batch(self):
-        if self.swarm and self.swarm.agent(self.swarm.lead)["status"] in ("working","starting"):
+        if self.swarm and self.swarm.agent(self.swarm.lead)["status"] in ("working", "starting"):
             return False
         if self.stopped or self.conn.execute("SELECT 1 FROM approvals WHERE status!='expired'").fetchone():
             return False
         # Planning may be complete while its action outcomes are still waiting on approval.
-        return not self.conn.execute("SELECT 1 FROM tasks WHERE kind!='objective' AND status IN ('claimed','open')").fetchone()
+        return not self.conn.execute(
+            "SELECT 1 FROM tasks WHERE kind!='objective' AND status IN ('claimed','open')"
+        ).fetchone()
 
     def decide_batch(self, batch_id: str, code: str, approve: bool) -> bool:
         with self._lock, self.conn:
@@ -645,13 +698,19 @@ class Broker:
                 return False
             now = self.now()
             ids = json.loads(row["commit_ids_json"])
-            current=self.commits_for(row)
-            if approve and (self.stopped or self._batch_hash(current)!=row["batch_hash"] or
-                    any(r["batch_id"]!=batch_id or r["status"]!="awaiting_approval" or not self._fresh(r) for r in current)):
+            current = self.commits_for(row)
+            if approve and (
+                self.stopped
+                or self._batch_hash(current) != row["batch_hash"]
+                or any(
+                    r["batch_id"] != batch_id or r["status"] != "awaiting_approval" or not self._fresh(r)
+                    for r in current
+                )
+            ):
                 for r in current:
-                    if r["status"]=="awaiting_approval":
+                    if r["status"] == "awaiting_approval":
                         self._reject_stale(r)
-                self.conn.execute("UPDATE approvals SET status='expired',decided_at=? WHERE id=?",(now,batch_id))
+                self.conn.execute("UPDATE approvals SET status='expired',decided_at=? WHERE id=?", (now, batch_id))
                 return False
             status, cstatus = ("approved", "approved") if approve else ("rejected", "rejected")
             self.conn.execute("UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?", (status, now, batch_id))
@@ -689,8 +748,8 @@ class Broker:
             if row is None or row["status"] != "approved":
                 raise ValueError(f"commit {commit_id} is not approved (status {row['status'] if row else None})")
             if self.swarm:
-                a=self.swarm.check_live(executor_id)
-                if a["role"]!="executor" or a["commit_id"]!=commit_id:
+                a = self.swarm.check_live(executor_id)
+                if a["role"] != "executor" or a["commit_id"] != commit_id:
                     raise ValueError("not assigned to execute this commit")
             if row["predicate"] and not self.approval_valid(row):
                 self._reject_stale(row)
@@ -713,10 +772,12 @@ class Broker:
             if executor_id is not None and executor_id != row["executor_id"]:
                 raise ValueError(f"{executor_id} is not the executor of {commit_id}")
             if row["predicate"]:
-                receipt=self.conn.execute("SELECT confirmation FROM receipts WHERE commit_id=?",(commit_id,)).fetchone()
+                receipt = self.conn.execute(
+                    "SELECT confirmation FROM receipts WHERE commit_id=?", (commit_id,)
+                ).fetchone()
                 if ok and not receipt:
                     raise ValueError("gateway did not observe a final confirmation")
-                result={**result,"confirmation":receipt[0] if receipt else None}
+                result = {**result, "confirmation": receipt[0] if receipt else None}
             self.conn.execute(
                 "UPDATE commits SET status = ?, result_json = ?, updated_at = ? WHERE id = ?",
                 ("executed" if ok else "failed", _j(result), self.now(), commit_id),
@@ -729,9 +790,11 @@ class Broker:
             reserved, spent = self._money()
             self._emit("budget.update", cap_cents=self.cap_cents, reserved_cents=reserved, spent_cents=spent)
 
-    def uncertain(self,cid):
-        return bool(self.conn.execute("SELECT 1 FROM submissions WHERE commit_id=?",(cid,)).fetchone()
-            or self.conn.execute("SELECT 1 FROM world_writes WHERE accepted=1 AND commit_id=?",(cid,)).fetchone())
+    def uncertain(self, cid):
+        return bool(
+            self.conn.execute("SELECT 1 FROM submissions WHERE commit_id=?", (cid,)).fetchone()
+            or self.conn.execute("SELECT 1 FROM world_writes WHERE accepted=1 AND commit_id=?", (cid,)).fetchone()
+        )
 
     # ----- verification -----
     def verify(self, verifier_id: str, commit_id: str, evidence: dict, ctx: ContractContext) -> ContractResult:
@@ -750,7 +813,7 @@ class Broker:
         else:  # probe the world outside the lock: ctx may do slow I/O
             contract = json.loads(task["contract_json"]) if task and task["contract_json"] else None
             if row["predicate"]:
-                contract=json.loads(row["predicate"])
+                contract = json.loads(row["predicate"])
             preds = contracts.predicates_of(contract)
             amount = json.loads(row["payload_json"] or "{}").get("amount_cents")
             for p in preds:
@@ -759,8 +822,8 @@ class Broker:
             result = contracts.evaluate(preds, ctx)
         with self._lock, self.conn:
             if self.swarm:
-                a=self.swarm.check_live(verifier_id)
-                if a["role"]!="verifier" or a["commit_id"]!=commit_id:
+                a = self.swarm.check_live(verifier_id)
+                if a["role"] != "verifier" or a["commit_id"] != commit_id:
                     raise ValueError("not assigned to verify this commit")
             if not result.ok:
                 self._emit("verify.failed", verifier_id, row["task_id"], commit_id=commit_id, details=result.details)
@@ -770,11 +833,13 @@ class Broker:
                 return ContractResult(False, [{"type": None, "ok": False, "info": f"commit is {fresh['status']}"}])
             confirmation = evidence.get("confirmation") or json.loads(row["result_json"] or "{}").get("confirmation")
             if row["predicate"]:
-                receipt=self.conn.execute("SELECT confirmation FROM receipts WHERE commit_id=?",(commit_id,)).fetchone()
-                if not receipt or not outcomes.check_outcome(self.world,json.loads(row["predicate"]),receipt[0]):
-                    return ContractResult(False,[{"ok":False,"info":"receipt mismatch"}])
-                confirmation=receipt[0]
-                evidence={"confirmation":confirmation}
+                receipt = self.conn.execute(
+                    "SELECT confirmation FROM receipts WHERE commit_id=?", (commit_id,)
+                ).fetchone()
+                if not receipt or not outcomes.check_outcome(self.world, json.loads(row["predicate"]), receipt[0]):
+                    return ContractResult(False, [{"ok": False, "info": "receipt mismatch"}])
+                confirmation = receipt[0]
+                evidence = {"confirmation": confirmation}
             now = self.now()
             self.conn.execute(
                 "INSERT INTO landed(task_id, commit_id, verifier_id, confirmation, evidence_json, created_at)"

@@ -36,13 +36,23 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
 
 | Host | What Bureau uses it for |
 |---|---|
-| **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. Credential placeholders mean no key ever enters a VM. Branching clones a warm base in under a second. |
+| **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
 | **Notte** | Executor and verifier browsers drive the real forms, with the live viewer on Mission Control and merchant resolution for disputes. Browsers reach the world through a cloudflared tunnel under a path capability. |
 | **traceroot** | One trace per run with decision spans (commit checks, approvals, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. Evals compare before and after. |
 | **Photon** | Batched iMessage approval over the shared line: Bureau sends the batch summary and a code bound to the batch hash; the queue suspends until `YES <code>`. |
 | **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
 | **AWS Bedrock** | Helper agents (cheap, many). |
+
+## Rehearse one verified payment
+
+```sh
+uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --seed 7 --approval ui --no-receipt --deadline 150
+```
+
+Open Mission Control at `http://127.0.0.1:8790/` while it runs. Two independent smol readers check the statement and bank activity. The lead reconciles those observations with the inbox. The gateway only accepts an exact proposal for this bill. Approve or decline in Mission Control. An approved payment requires a Notte submission and a fresh browser reread. The single-use payment capability never grants access to operator endpoints.
+
+The [rehearsal guide](docs/sponsor-demo.md) covers the human-approved run, separate Photon and Primitive setup, changed amounts and the traceroot audit. `--eval --approval auto` is reserved for simulated evaluations and disables email receipts.
 
 ## Quickstart
 
@@ -69,7 +79,7 @@ $BUREAU inbox address                             # the address to email once to
 - **Identity is stamped outside the VM:** the gateway maps each VM's unique token to its agent and role. No VM ever holds another agent's token.
 - **Writes are impossible without an approved commit,** and only to that commit's site and path. Browser sessions carry a path capability (`/x/<cap>/s/<site>/…`).
   - The gateway classifies writes with an endpoint map of every state-changing route in the world (built from the bench world's source): anything that isn't a GET is a commit candidate.
-  - **Trap endpoints (`/offer/accept`, `/pause`, `/skip`) are blocked** unless the commit names them.
+  - **Trap endpoints (`/offer/accept`, `/pause`, `/skip`) are blocked** even if a commit names them.
   - The gateway holds one session per site and injects the cookies, so no model or VM ever sees a password.
 - **Money:** a hard cap through SQL reservations. Commit checks derived from last night's Warden spec:
   - payee matches a known payee or account;
@@ -126,6 +136,8 @@ Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLA
 **New task proposed:** `cancel-gym-membership`, using the world's gym engine, which no public task covers. The retention chatbot offers a freeze and a 12-month contract; the real exit is a written termination form effective at least 30 days out. Checks: terminated, last charge reported, no freeze, no new contract.
 
 ## Honest results so far
+
+The single-bill human rehearsal completed in 120.5 seconds, including 102.1 seconds waiting for approval. Five smol VMs and two Notte sessions produced one independently verified simulated bank payment. All seven decisions matched the traceroot replay. This scoped task and the full sweep have different scoring criteria.
 
 The first real run (`runs/bureau-small-1-20261213-115912`, small world, 5 minutes, about $1.63 of OpenAI) is the **v1 baseline**, and it is not a success story:
 

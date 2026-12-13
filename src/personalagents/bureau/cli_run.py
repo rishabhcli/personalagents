@@ -25,7 +25,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--deadline", type=float, default=None, help="seconds (default by size)")
     p.add_argument("--run-dir", default=None)
-    p.add_argument("--resume",action="store_true",help="recover an interrupted simulated run in --run-dir")
+    p.add_argument("--resume", action="store_true", help="recover an interrupted simulated run in --run-dir")
     p.add_argument("--lessons", default=None, help="lessons.json for agent prompts; auto = runs/lessons.json")
     p.add_argument("--receipt", action="store_true", help="email a receipt at run end even if nothing landed")
     p.set_defaults(func=cmd_run)

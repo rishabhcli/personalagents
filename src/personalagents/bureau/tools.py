@@ -53,7 +53,8 @@ _SUBTASK = {
         "title": _S,
         "goal": _S,
         "kind": {"type": "string", "enum": ["area", "item", "check"]},
-        "work_key":_S,"call_budget":_I,
+        "work_key": _S,
+        "call_budget": _I,
         "contract": {"type": "object", "description": "predicates the verifier checks, see org rules"},
     },
     "required": ["title", "goal", "kind"],
@@ -173,22 +174,51 @@ SCHEMAS["report_to_kai"] = _fn("report_to_kai", "Send Kai your final report on B
 
 
 for spec in [
-    _fn("inspect_source","Obtain a checked source summary and evidence ref. entity is the bill id for bill/bank/inbox checks.",
-        {"source":{"type":"string","enum":["subscription","bill","bank","inbox","charge"]},"site":_S,"entity":_S},["source","site"]),
-    _fn("prepare_payment","Check the bill, bank, inbox and live payment form. Returns exact preview and evidence ref.",{"site":_S,"entity":_S},["site","entity"]),
-    _fn("propose_payment","Atomically reserve and propose a prepared payment.",{"ref":_S},["ref"]),
-    _fn("yield_for_children","Save progress and wait for verified check results.",{"checkpoint":_S},["checkpoint"]),
-    _fn("offer_help","Volunteer after finishing this task.",{"reason":_S}),
-    _fn("request_help","Invite an idle worker to this open task.",{"task_id":_S,"reason":_S},["task_id","reason"]),
-    _fn("handoff","Return this investigation to the queue with a checkpoint.",{"checkpoint":_S},["checkpoint"]),
-    _fn("escalate","Report a blocker and return control.",{"reason":_S,"checkpoint":_S},["reason"]),
+    _fn(
+        "inspect_source",
+        "Obtain a checked source summary and evidence ref. entity is the bill id for bill/bank/inbox checks.",
+        {
+            "source": {"type": "string", "enum": ["subscription", "bill", "bank", "inbox", "charge"]},
+            "site": _S,
+            "entity": _S,
+        },
+        ["source", "site"],
+    ),
+    _fn(
+        "prepare_payment",
+        "Check the bill, bank, inbox and live payment form. Returns exact preview and evidence ref.",
+        {"site": _S, "entity": _S},
+        ["site", "entity"],
+    ),
+    _fn("propose_payment", "Atomically reserve and propose a prepared payment.", {"ref": _S}, ["ref"]),
+    _fn("yield_for_children", "Save progress and wait for verified check results.", {"checkpoint": _S}, ["checkpoint"]),
+    _fn("offer_help", "Volunteer after finishing this task.", {"reason": _S}),
+    _fn(
+        "request_help", "Invite an idle worker to this open task.", {"task_id": _S, "reason": _S}, ["task_id", "reason"]
+    ),
+    _fn("handoff", "Return this investigation to the queue with a checkpoint.", {"checkpoint": _S}, ["checkpoint"]),
+    _fn("escalate", "Report a blocker and return control.", {"reason": _S, "checkpoint": _S}, ["reason"]),
 ]:
-    SCHEMAS[spec["function"]["name"]]=spec
-SCHEMAS["finish"]["function"]["parameters"]["properties"].update({"evidence_refs":{"type":"array","items":_S},"outcome":_S})
-ROLE_TOOLS["helper"]+=("inspect_source","prepare_payment","propose_payment")
-ROLE_TOOLS["captain"]=("read_board","note","delegate","request_help","http_get","inbox_search","inspect_source","escalate","finish")
-ROLE_TOOLS["worker"]=tuple(n for n in ROLE_TOOLS["helper"] if n not in ("claim_task","sql","python","read_file"))+("offer_help","handoff","escalate","yield_for_children")
-ROLE_TOOLS["specialist"]=("inspect_source","escalate","finish")
+    SCHEMAS[spec["function"]["name"]] = spec
+SCHEMAS["finish"]["function"]["parameters"]["properties"].update(
+    {"evidence_refs": {"type": "array", "items": _S}, "outcome": _S}
+)
+ROLE_TOOLS["helper"] += ("inspect_source", "prepare_payment", "propose_payment")
+ROLE_TOOLS["captain"] = (
+    "read_board",
+    "note",
+    "delegate",
+    "request_help",
+    "http_get",
+    "inbox_search",
+    "inspect_source",
+    "escalate",
+    "finish",
+)
+ROLE_TOOLS["worker"] = tuple(
+    n for n in ROLE_TOOLS["helper"] if n not in ("claim_task", "sql", "python", "read_file")
+) + ("offer_help", "handoff", "escalate", "yield_for_children")
+ROLE_TOOLS["specialist"] = ("inspect_source", "escalate", "finish")
 
 
 def allowed(role: str, bench: bool = False) -> tuple[str, ...]:
@@ -207,16 +237,22 @@ def run_schemas(state: Any, agent: Any) -> list[dict]:
         return [state.bill_flow.schema(role), SCHEMAS["finish"]]
     available = schemas(agent["tier"] or role, getattr(state, "bench_scenario", None) is not None)
     if state.broker.swarm:
-        hidden={"claim_task","reallocate","request_approval"}
+        if role == "helper" and agent["task_id"] and state.broker.swarm.task(agent["task_id"])["kind"] == "check":
+            return schemas("specialist")
+        hidden = {"claim_task", "reallocate", "request_approval"}
         if not state.broker.swarm.adaptive:
-            hidden.update(("offer_help","request_help","handoff"))
-        if agent["tier"]=="worker" and not state.broker.swarm.glm:
+            hidden.update(("offer_help", "request_help", "handoff"))
+        if agent["tier"] == "worker" and not state.broker.swarm.glm:
             hidden.add("delegate")
-        available=[t for t in available if t["function"]["name"] not in hidden]
+        available = [t for t in available if t["function"]["name"] not in hidden]
     if getattr(state.settings, "executor_mode", "http") == "browser" and role in ("executor", "verifier"):
         row = state.broker.conn.execute("SELECT action FROM commits WHERE id=?", (agent["commit_id"],)).fetchone()
         if row and row[0] == "pay":
-            step = _fn("browser_submit", "Submit only the approved payment once in Notte.") if role == "executor" else SCHEMAS["verify"]
+            step = (
+                _fn("browser_submit", "Submit only the approved payment once in Notte.")
+                if role == "executor"
+                else SCHEMAS["verify"]
+            )
             return [step, SCHEMAS["finish"]]
         return [t for t in available if t["function"]["name"] != "http_post"]
     return available
@@ -382,11 +418,13 @@ class VerifyContext:
                 terms = _terms(p["query"])
                 self.mail[p["query"]] = [t for t in corpus.values() if terms and all(x in t.lower() for x in terms)]
 
-    def outcome(self,predicate):
+    def outcome(self, predicate):
         from .outcomes import check_outcome
-        row=self.state.broker.conn.execute("SELECT confirmation FROM receipts WHERE commit_id=?",
-            (self.commit["id"],)).fetchone()
-        return bool(row and check_outcome(self.state.world,predicate,row[0]))
+
+        row = self.state.broker.conn.execute(
+            "SELECT confirmation FROM receipts WHERE commit_id=?", (self.commit["id"],)
+        ).fetchone()
+        return bool(row and check_outcome(self.state.world, predicate, row[0]))
 
     def fetch(self, site: str, path: str) -> str:
         return self.pages.get((site, path), "")
@@ -576,39 +614,40 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return await state.bill_flow.run_tool(state, agent, args)
     if b.swarm:
         b.swarm.guard(aid)
-        if name in ("request_help","offer_help","handoff","escalate","yield_for_children"):
-            return await th(b.swarm.help,aid,name,args)
-        if name in ("inspect_source","prepare_payment"):
+        if name in ("request_help", "offer_help", "handoff", "escalate", "yield_for_children"):
+            return await th(b.swarm.help, aid, name, args)
+        if name in ("inspect_source", "prepare_payment"):
             from .commit_checks import canonical_site
-            site=canonical_site(args["site"])
-            source="preview" if name=="prepare_payment" else args["source"]
-            if name=="inspect_source" and source=="preview":
+
+            site = canonical_site(args["site"])
+            source = "preview" if name == "prepare_payment" else args["source"]
+            if name == "inspect_source" and source == "preview":
                 raise ValueError("use prepare_payment")
-            entity=args.get("entity","")
-            if agent["tier"]=="specialist":
-                task=b.swarm.task(agent["task_id"])
-                contract=json.loads(task["contract_json"] or "{}")
-                if (source,site,entity)!=(contract.get("source"),contract.get("site"),contract.get("entity","")):
+            entity = args.get("entity", "")
+            if agent["tier"] == "specialist":
+                task = b.swarm.task(agent["task_id"])
+                contract = json.loads(task["contract_json"] or "{}")
+                if (source, site, entity) != (contract.get("source"), contract.get("site"), contract.get("entity", "")):
                     raise ValueError("outside specialist scope")
-            if name=="prepare_payment":
-                if not re.fullmatch(r"[\w-]+",entity):
+            if name == "prepare_payment":
+                if not re.fullmatch(r"[\w-]+", entity):
                     raise ValueError("invalid bill id")
-                r=await _page(state,site,"/pay/"+entity)
-                if r.status!=200 or not {"amount","method"}<=page_fields(r.text).keys():
+                r = await _page(state, site, "/pay/" + entity)
+                if r.status != 200 or not {"amount", "method"} <= page_fields(r.text).keys():
                     raise ValueError("payment form unavailable")
-            return await th(b.swarm.observe,aid,source,site,entity)
-        if name=="propose_payment":
-            return await th(b.swarm.propose_payment,aid,args["ref"])
-        if name=="reallocate":
+            return await th(b.swarm.observe, aid, source, site, entity)
+        if name == "propose_payment":
+            return await th(b.swarm.propose_payment, aid, args["ref"])
+        if name == "reallocate":
             raise ValueError("captains request help and workers volunteer at safe boundaries")
-        if name=="claim_task":
+        if name == "claim_task":
             raise ValueError("finish this assignment first")
-        if name=="depend":
-            b.swarm.guard(aid,args["task_id"])
+        if name == "depend":
+            b.swarm.guard(aid, args["task_id"])
             if not b.swarm.task(args["blocked_by"]):
                 raise ValueError("unknown blocker")
-        if name=="request_approval":
-            return {"requested":b.ready_to_batch(),"managed_by":"scheduler"}
+        if name == "request_approval":
+            return {"requested": b.ready_to_batch(), "managed_by": "scheduler"}
     if name == "read_board":
         return await th(b.board)
     if name == "sql":
@@ -635,8 +674,8 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return {"task_ids": ids}
     if name == "depend":
         _need(args, "task_id", "blocked_by")
-        released=await th(b.depend,args["task_id"],args["blocked_by"],args.get("reason",""),agent_id=aid)
-        return {"ok": True,"released":True} if released else {"ok":True}
+        released = await th(b.depend, args["task_id"], args["blocked_by"], args.get("reason", ""), agent_id=aid)
+        return {"ok": True, "released": True} if released else {"ok": True}
     if name == "reallocate":
         _need(args, "agent_id", "task_id")
         await th(b.reallocate, aid, args["agent_id"], args["task_id"])
@@ -696,8 +735,7 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
 
         cid = agent["commit_id"]
         row = b.conn.execute("SELECT * FROM commits WHERE id=?", (cid,)).fetchone()
-        if (not row or row["executor_id"] != aid or row["status"] != "executing"
-                or cid in state.browser_attempts):
+        if not row or row["executor_id"] != aid or row["status"] != "executing" or cid in state.browser_attempts:
             raise ValueError("payment unavailable or already attempted")
         state.browser_attempts.add(cid)
         try:
@@ -733,7 +771,7 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         return {"ok": True}
     if name == "verify":
         _need(args, "commit_id")
-        if args["commit_id"]!=agent["commit_id"]:
+        if args["commit_id"] != agent["commit_id"]:
             raise ValueError("verifier must be assigned to this commit")
         commit = _row_dict(b.conn.execute("SELECT * FROM commits WHERE id = ?", (args["commit_id"],)).fetchone())
         if commit is None:

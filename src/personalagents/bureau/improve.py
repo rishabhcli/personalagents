@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 FAIL_VERDICTS = {"block", "fail", "rejected", "expired", "blocked"}
-BRIDGE_KINDS = {"swarm","commit_check", "verify", "reserve", "agent_loop", "payment_source", "payment", "notte"}
+BRIDGE_KINDS = {"swarm", "commit_check", "verify", "reserve", "agent_loop", "payment_source", "payment", "notte"}
 LOOP_NOTES = {"max_turns": "max_turns", "no tool call": "no_tool_call", "llm error": "llm_error", "budget": "budget"}
 Key = tuple[str, str, str]  # (kind, rule, verdict)
 
@@ -81,10 +81,10 @@ def decisions_for_event(conn: sqlite3.Connection, ev: dict) -> list[tuple[str, s
         out.append((agent, "payment", "hold", "blocked"))
     elif typ in ("browser.checked", "browser.failed"):
         out.append((agent, "notte", p["step"], "pass" if typ == "browser.checked" else "fail"))
-    elif typ in {"team.moved","team.escalated","task.reused","swarm.recovered","tier.unavailable","lead.review"}:
-        out.append((agent,"swarm",typ,"observed"))
-    elif typ in {"task.unproven","approval.stale","commit.uncertain"}:
-        out.append((agent,"swarm",typ,"fail"))
+    elif typ in {"team.moved", "team.escalated", "task.reused", "swarm.recovered", "tier.unavailable", "lead.review"}:
+        out.append((agent, "swarm", typ, "observed"))
+    elif typ in {"task.unproven", "approval.stale", "commit.uncertain"}:
+        out.append((agent, "swarm", typ, "fail"))
     elif typ == "agent.finished":  # the note comes from the event itself, never from mutable task rows
         rule = _loop_rule(p.get("note"))
         if rule:
@@ -411,11 +411,16 @@ TEMPLATES: dict[tuple[str, str], str] = {
     ): "Spend model budget deliberately: keep tool output small, avoid re-reading pages, and finish "
     "cleanly when the budget is nearly gone.",
 }
-TEMPLATES.update({
-    ("swarm","task.unproven"):"Return checked evidence references for each read-only item before finishing.",
-    ("swarm","approval.stale"):"Recheck the relevant evidence before proposing. A changed preview needs fresh approval.",
-    ("swarm","commit.uncertain"):"Reconcile an uncertain submission against the portal. Never resend it.",
-})
+TEMPLATES.update(
+    {
+        ("swarm", "task.unproven"): "Return checked evidence references for each read-only item before finishing.",
+        (
+            "swarm",
+            "approval.stale",
+        ): "Recheck the relevant evidence before proposing. A changed preview needs fresh approval.",
+        ("swarm", "commit.uncertain"): "Reconcile an uncertain submission against the portal. Never resend it.",
+    }
+)
 _VERIFY_DEFAULT = (
     "Verification failed for predicate '{rule}': after executing, re-read the live page or record and confirm that "
     "predicate before reporting done; if it fails, fix or report it, never claim success."

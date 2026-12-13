@@ -93,14 +93,16 @@ def make_ledger(broker: Any, day: DayLedger | None = None, now: Callable[[], flo
         "tokens_out",
         "cost_usd",
         "latency_ms",
-        "effort", "tier", "team_id",
+        "effort",
+        "tier",
+        "team_id",
     )
 
     def ledger(row: dict) -> None:
         with broker._lock, broker.conn:
-            agent=broker.conn.execute("SELECT role,team_id FROM agents WHERE id=?",(row["agent_id"],)).fetchone()
+            agent = broker.conn.execute("SELECT role,team_id FROM agents WHERE id=?", (row["agent_id"],)).fetchone()
             if agent:
-                row={**row,"role":agent["role"],"team_id":agent["team_id"]}
+                row = {**row, "role": agent["role"], "team_id": agent["team_id"]}
             broker.conn.execute(
                 f"INSERT INTO llm_usage({', '.join(cols)}, created_at) VALUES ({', '.join('?' * len(cols))}, ?)",
                 (*(row.get(c) for c in cols), now()),
@@ -160,13 +162,13 @@ async def run_bureau(
     seed: int = 1,
     deadline_s: float | None = None,
     run_dir: str | Path | None = None,
-    resume: bool=False,
+    resume: bool = False,
     settings: BureauSettings | None = None,
     llm: Any = None,
     spend_dir: str | Path = "runs",
     lessons_path: str | None = None,
     receipt: bool = False,
-    swarm_policy: str|None=None,
+    swarm_policy: str | None = None,
 ) -> dict:
     names = [n.strip() for n in approval.split(",") if n.strip()]
     if "auto" in names and (names != ["auto"] or not eval_mode):
@@ -205,33 +207,43 @@ async def run_bureau(
     if eval_mode and set(names) & {"email", "photon"}:
         raise SystemExit("evaluation runs use ui or auto approval only")
     run_id = f"bureau-{size}-{seed}-{time.strftime('%Y%m%d-%H%M%S')}"
-    if resume and (not run_dir or bill_id or eval_amounts or tunnel or set(names)-{"ui","auto"}):
+    if s.swarm_policy!="flat":
+        import secrets
+        run_id+=f"-{s.swarm_policy}-{secrets.token_hex(3)}"
+    if resume and (not run_dir or bill_id or eval_amounts or tunnel or set(names) - {"ui", "auto"}):
         raise SystemExit("resume requires --run-dir and simulated accounts with UI or eval approval")
     run_dir = Path(run_dir or Path("runs") / run_id).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
 
     import fcntl
-    lock=(run_dir/".writer").open("a")
+
+    lock = (run_dir / ".writer").open("a")
     try:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close()
         raise SystemExit("another scheduler owns this run") from None
     scenario_path = run_dir / "scenario.yaml"
     if resume:
-        if not all((run_dir/f).is_file() for f in ("bureau.db","world.db","scenario.yaml")):
+        if not all((run_dir / f).is_file() for f in ("bureau.db", "world.db", "scenario.yaml")):
             raise SystemExit("missing run files")
-        conn=db.connect(run_dir/"bureau.db")
-        row=conn.execute("SELECT * FROM runs WHERE status='running'").fetchone()
-        prior=json.loads(row["config_json"]) if row else {}
-        if (not prior.get("deadline") or prior.get("approval")!=names or prior.get("bill_id")
-            or row["mode"]!=s.run_mode or (objective and objective!=row["objective"])
-            or swarm_policy and swarm_policy!=prior["swarm_policy"]):
+        conn = db.connect(run_dir / "bureau.db")
+        row = conn.execute("SELECT * FROM runs WHERE status='running'").fetchone()
+        prior = json.loads(row["config_json"]) if row else {}
+        if (
+            not prior.get("deadline")
+            or prior.get("approval") != names
+            or prior.get("bill_id")
+            or row["mode"] != s.run_mode
+            or (objective and objective != row["objective"])
+            or swarm_policy
+            and swarm_policy != prior["swarm_policy"]
+        ):
             raise SystemExit("only interrupted runs with the original scope, policy and approval mode can resume")
-        budget=conn.execute("SELECT * FROM budget").fetchone()
-        key={"cap_cents":budget["cap_cents"],"do_not_touch":json.loads(budget["do_not_touch_json"])}
-        objective,run_id=row["objective"],row["id"]
-        s=replace(s,swarm_policy=prior["swarm_policy"])
+        budget = conn.execute("SELECT * FROM budget").fetchone()
+        key = {"cap_cents": budget["cap_cents"], "do_not_touch": json.loads(budget["do_not_touch_json"])}
+        objective, run_id = row["objective"], row["id"]
+        s = replace(s, swarm_policy=prior["swarm_policy"])
         conn.close()
     else:
         if (run_dir / "bureau.db").exists() or (run_dir / "world.db").exists():
@@ -244,7 +256,7 @@ async def run_bureau(
     if not resume:
         scenario_path.write_text(yaml.safe_dump(scenario))
         (run_dir / "answer_key.json").write_text(json.dumps(key, indent=2))
-    world = serve.WorldClient(scenario_path, run_dir / "world.db",resume=resume)
+    world = serve.WorldClient(scenario_path, run_dir / "world.db", resume=resume)
     from .bill_flow import BillFlow
 
     bill_flow = BillFlow(world, bill_id) if bill_id else None
@@ -259,12 +271,20 @@ async def run_bureau(
     conn = db.connect(run_dir / "bureau.db")
     db.init(conn)
     from .objectives import spending_limit
-    cap=spending_limit(objective,min(s.cap_cents,key.get("cap_cents",s.cap_cents)))
+
+    cap = spending_limit(objective, min(s.cap_cents, key.get("cap_cents", s.cap_cents)))
     broker = Broker(conn, cap_cents=cap, do_not_touch=key.get("do_not_touch", []))
     day = DayLedger(spend_dir, str(run_dir / "bureau.db"))
     ledger, spent = make_ledger(broker, day)
     from .compute import ComputeLedger
-    llm = llm or LLMRouter(s,ledger,spent,compute=ComputeLedger(spend_dir,str(run_dir/"bureau.db"),s,day.others_today()),broker=broker)
+
+    llm = llm or LLMRouter(
+        s,
+        ledger,
+        spent,
+        compute=ComputeLedger(spend_dir, str(run_dir / "bureau.db"), s, day.others_today()),
+        broker=broker,
+    )
     tracer = Tracer.from_settings(s)
 
     photon = None
@@ -301,11 +321,12 @@ async def run_bureau(
         if bill_flow and not tracer.enabled:
             raise RuntimeError("traceroot is unavailable. Cannot start a bill run")
         if sandbox == "smol":
+            import hashlib
+
             from personalagents.bureau.smol_sandbox import SmolSandbox
 
-            import hashlib
-            prefix="sw-"+hashlib.sha256(str(run_dir).encode()).hexdigest()[:12]+"-"
-            sb = SmolSandbox(s,run_dir,prefix=prefix,interceptor_port=0)
+            prefix = "sw-" + hashlib.sha256(str(run_dir).encode()).hexdigest()[:12] + "-"
+            sb = SmolSandbox(s, run_dir, prefix=prefix, interceptor_port=0)
             await sb.start()
             identity = sb.identity_for_port
         else:
@@ -313,7 +334,9 @@ async def run_bureau(
 
             sb = HostSandbox(run_dir)
 
-        state = GatewayState(broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity, bill_flow=bill_flow)
+        state = GatewayState(
+            broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity, bill_flow=bill_flow
+        )
         if tunnel:
             from personalagents.bureau import browser as browser_mod
 
@@ -364,9 +387,15 @@ async def run_bureau(
         tracer.start_run(run_id, objective)
         summary = await sched.run(
             objective,
-            {"cap_cents": broker.cap_cents, "lessons_used": lessons_used, "bill_id": bill_id, "statement_cents": statement_cents, "approval": names},
+            {
+                "cap_cents": broker.cap_cents,
+                "lessons_used": lessons_used,
+                "bill_id": bill_id,
+                "statement_cents": statement_cents,
+                "approval": names,
+            },
             deadline_s or DEADLINES_S.get(size, 300.0),
-            **({"resume":True} if resume else {}),
+            **({"resume": True} if resume else {}),
         )
         summary["lessons_used"] = lessons_used
         if bill_flow:
@@ -412,8 +441,13 @@ async def run_bureau(
                     await asyncio.wait_for(server_task, 10)
             elif not server_task.cancelled():
                 server_task.exception()  # retrieve, so it is never "never retrieved"
-        if (not eval_mode and not suppress_receipt and summary.get("run_id")
-                and (receipt or summary.get("landed")) and (not bill_flow or summary.get("payment"))):
+        if (
+            not eval_mode
+            and not suppress_receipt
+            and summary.get("run_id")
+            and (receipt or summary.get("landed"))
+            and (not bill_flow or summary.get("payment"))
+        ):
             summary["receipt"] = send_run_receipt(s, run_dir, summary, getattr(tracer, "trace_url", None))
         with contextlib.suppress(Exception):
             tracer.flush()

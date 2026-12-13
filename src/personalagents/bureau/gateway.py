@@ -23,11 +23,11 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from personalagents.bureau import tools, outcomes
-from personalagents.bureau.swarm import assignment
+from personalagents.bureau import outcomes, tools
 from personalagents.bureau.commit_checks import canonical_site, steps_of
 from personalagents.bureau.llm import BudgetExceeded
 from personalagents.bureau.settings import TRAP_PATH_SUFFIXES
+from personalagents.bureau.swarm import assignment
 from personalagents.bureau.world.serve import PROXY_PATH_RE, _plain
 
 HERE = Path(__file__).parent
@@ -154,13 +154,16 @@ class GatewayState:
             )
             if commit_id:
                 step = self._posted(commit_id) - int(accepted)
-                b.conn.execute("UPDATE submissions SET status=? WHERE commit_id=? AND step=? AND status='sending'",
-                    ("accepted" if accepted else "uncertain",commit_id,step))
+                b.conn.execute(
+                    "UPDATE submissions SET status=? WHERE commit_id=? AND step=? AND status='sending'",
+                    ("accepted" if accepted else "uncertain", commit_id, step),
+                )
                 if accepted and not self.pending_steps(commit_id):
-                    match=re.search(r"\bBL-[A-Z0-9]{6}\b",body)
+                    match = re.search(r"\bBL-[A-Z0-9]{6}\b", body)
                     if match:
-                        b.conn.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?)",
-                            (commit_id,match[0],step,self.now()))
+                        b.conn.execute(
+                            "INSERT OR IGNORE INTO receipts VALUES (?,?,?,?)", (commit_id, match[0], step, self.now())
+                        )
             if accepted:
                 self.mail_ver += 1  # new mail (confirmations) may now exist: the cached corpus is stale
             etype = "world.blocked" if reason else "world.write"
@@ -179,15 +182,24 @@ class GatewayState:
 
     def begin_step(self, cid):
         # Persist before crossing the I/O boundary. A lost response requires reconciliation.
-        b=self.broker
+        b = self.broker
         with b._lock, b.conn:
             if b.stopped:
                 return False
+            if b.swarm:
+                row=b.conn.execute("SELECT * FROM commits WHERE id=?",(cid,)).fetchone()
+                if not row or row["status"]!="executing" or not b.swarm.live(b.swarm.agent(row["executor_id"])):
+                    return False
+                if not b.approval_valid(row):
+                    return False
             if not b.world:
                 # Legacy external worlds have no simulator receipt store.
                 return True
-            return bool(b.conn.execute("INSERT OR IGNORE INTO submissions VALUES (?,?, 'sending')",
-                (cid,self._posted(cid))).rowcount)
+            return bool(
+                b.conn.execute(
+                    "INSERT OR IGNORE INTO submissions VALUES (?,?, 'sending')", (cid, self._posted(cid))
+                ).rowcount
+            )
 
     def _steps(self, row: Any) -> list[dict]:
         return steps_of(dict(row))
@@ -226,9 +238,9 @@ class GatewayState:
         if row["status"] not in ("approved", "executing"):
             return f"commit {row['id']} is {row['status']}, not approved", row["id"]
         if self.broker.stopped or (row["executor_id"] and row["executor_id"] != agent["id"]):
-            return "execution not authorized",row["id"]
-        if row["predicate"] and (row["status"]!="executing" or not self.broker.approval_valid(row)):
-            return "stale approval",row["id"]
+            return "execution not authorized", row["id"]
+        if row["predicate"] and (row["status"] != "executing" or not self.broker.approval_valid(row)):
+            return "stale approval", row["id"]
         steps = self._steps(row)
         if site != canonical_site(row["site"]) or not any(bare == st["path"].split("?")[0].rstrip("/") for st in steps):
             return f"write is not the approved commit ({row['site']}{row['path']})", row["id"]
@@ -247,8 +259,8 @@ class GatewayState:
         equals the approved amount_cents, and no add-on, protection, fee or insurance field may be ticked."""
         row = self.broker.conn.execute("SELECT action, payload_json FROM commits WHERE id = ?", (commit_id,)).fetchone()
         if row is not None and self.broker.world:
-            pairs=list(form.multi_items()) if hasattr(form,"multi_items") else list(form.items())
-            if len(pairs)!=len(dict(pairs)) or dict(pairs)!=self.approved_form(commit_id):
+            pairs = list(form.multi_items()) if hasattr(form, "multi_items") else list(form.items())
+            if len(pairs) != len(dict(pairs)) or dict(pairs) != self.approved_form(commit_id):
                 return "form_mismatch: form must exactly match the approved step"
         if row is None or row["action"] != "pay":
             return None
@@ -297,11 +309,11 @@ class GatewayState:
             cookies = await self.world.login(site)
             step = self.current_step(cid) or {"path": path, "form": {}}
             if not self.begin_step(cid):
-                return {"ok":False,"error":"submission pending reconciliation"}
+                return {"ok": False, "error": "submission pending reconciliation"}
             r = await self.world.request(site, method, step["path"], form=step["form"], cookies=cookies)
             loc = str(r.headers.get("location", "")) if getattr(r, "headers", None) else ""
             accepted = write_accepted(r.status, loc)
-            await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None,r.text)
+            await asyncio.to_thread(self._log_write, agent, cid, site, method, path, r.status, accepted, None, r.text)
         self.tracer.decision(agent["id"], "world_write", f"{site}{bare}", "accepted" if accepted else "rejected")
         from personalagents.bureau.world.serve import html_to_text
 
@@ -343,7 +355,11 @@ def _assignment(state: GatewayState, agent: Any, system: str, brief: str, turns:
     return {
         "assignment": {
             "agent_id": agent["id"],
-            **({"tier":agent["tier"],"epoch":agent["epoch"],"task_id":agent["task_id"]} if state.broker.swarm else {}),
+            **(
+                {"tier": agent["tier"], "epoch": agent["epoch"], "task_id": agent["task_id"]}
+                if state.broker.swarm
+                else {}
+            ),
             "role": agent["role"],
             "system": system,
             "brief": brief,
@@ -357,7 +373,9 @@ def _lead_brief(state: GatewayState, heartbeat: bool) -> str:
     b = state.broker
     run = state.run_row()
     rules = json.loads(run["config_json"] or "{}") if run is not None else {}
-    sites = getattr(state.world,"inventory_sites",[]) or (state.world.sites() if hasattr(state.world, "sites") else [])
+    sites = getattr(state.world, "inventory_sites", []) or (
+        state.world.sites() if hasattr(state.world, "sites") else []
+    )
     lines = [
         f"OBJECTIVE: {run['objective'] if run is not None else ''}",
         f"RULES: spend cap {b.cap_cents} cents (hard, enforced by the broker); do not touch: {b.do_not_touch}; "
@@ -366,11 +384,13 @@ def _lead_brief(state: GatewayState, heartbeat: bool) -> str:
         f"DIGEST: {json.dumps(b.digest(), default=str)}",
     ]
     if b.swarm:
-        lines.append(f"Root {b.root_id}. Remaining {int(b.deadline-b.now())}s.")
+        lines.append(f"Root {b.root_id}. Remaining {int(b.deadline - b.now())}s.")
         if b.swarm.tree:
-            lines.append(f"Policy {state.settings.swarm_policy}. Independent specialist checks available: {b.swarm.glm}.")
+            lines.append(
+                f"Policy {state.settings.swarm_policy}. Independent specialist checks available: {b.swarm.glm}."
+            )
             if heartbeat:
-                lines.insert(0,f"HEARTBEAT for {b.swarm.wakeup}. Review evidence via SQL. Finish once reviewed.")
+                lines.insert(0, f"HEARTBEAT for {b.swarm.wakeup}. Review evidence via SQL. Finish once reviewed.")
                 return "\n".join(lines)
     if heartbeat:
         lines.insert(
@@ -393,12 +413,12 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         if state.run_over():
             return {"exit": True}
         if b.swarm:
-            if agent["status"] in ("failed","killed"):
+            if agent["status"] in ("failed", "killed"):
                 return {"exit": True}
-            if agent["status"]=="done":
-                return {"wait":0.25}
-            with b._lock,b.conn:
-                b._touch_agent(aid,status="working")
+            if agent["status"] == "done":
+                return {"wait": 0.25}
+            with b._lock, b.conn:
+                b._touch_agent(aid, status="working")
         elif not first and aid not in state.lead_waited:
             state.lead_waited.add(aid)
             return {"wait": 10}
@@ -414,21 +434,26 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         if state.run_over():
             return {"exit": True}
         if b.swarm:
-            if agent["status"] in ("done","failed","killed"):
-                return {"exit":True}
+            if agent["status"] in ("done", "failed", "killed"):
+                return {"exit": True}
             if not b.swarm.live(agent):
-                return {"wait":0.15}
-            task=b.swarm.task(agent["task_id"])
+                return {"wait": 0.15}
+            task = b.swarm.task(agent["task_id"])
             if b.swarm.tree:
-                brief={"task":_task_view(task),**b.swarm.brief(agent)}
-                return _assignment(state,agent,_prompt("team_rules",agent["tier"]),json.dumps(brief),HELPER_TURNS)
+                brief = {"task": _task_view(task), **b.swarm.brief(agent)}
+                prompt = "specialist" if task["kind"] == "check" else agent["tier"]
+                return _assignment(state, agent, _prompt("team_rules", prompt), json.dumps(brief), HELPER_TURNS)
         else:
             task = await asyncio.to_thread(b.claim, aid)
         if task is None:
             return {"wait": 3}
         state.assigned.add(aid)
         parent = b.conn.execute("SELECT title FROM tasks WHERE id = ?", (task["parent_id"],)).fetchone()
-        brief = json.dumps({"task": _task_view(task), "parent_task": parent["title"] if parent else None})
+        details={"task":_task_view(task),"parent_task":parent["title"] if parent else None}
+        if b.swarm and task["kind"]=="area":
+            details["objective"]=b.swarm.task(b.root_id)["goal"]
+            details["sites"]=state.world.inventory_sites
+        brief=json.dumps(details)
         return _assignment(state, agent, _prompt("org_rules", "helper"), "YOUR TASK:\n" + brief, HELPER_TURNS)
     # executor / verifier: exactly one assignment, from agents.commit_id set by the scheduler at spawn
     if not first or not agent["commit_id"] or state.run_over():
@@ -449,10 +474,13 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         mode = state.settings.executor_mode
         if mode == "browser" and commit["action"] == "pay":
             return _assignment(
-                state, agent, "Submit the approved bank payment exactly once with browser_submit. "
+                state,
+                agent,
+                "Submit the approved bank payment exactly once with browser_submit. "
                 "The gateway drives the approved form and records the confirmation. "
                 "Then finish. On ANY error stop and finish, never retry.",
-                json.dumps(view), OTHER_TURNS,
+                json.dumps(view),
+                OTHER_TURNS,
             )
         how = (
             "Open it with browser_open, then drive the page with browser_act."
@@ -464,8 +492,14 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
     task = b.conn.execute("SELECT * FROM tasks WHERE id = ?", (commit["task_id"],)).fetchone()
     brief = f"COMMIT TO VERIFY:\n{json.dumps(view)}\nTASK AND CONTRACT:\n{json.dumps(_task_view(task) if task else {})}"
     if state.settings.executor_mode == "browser" and commit["action"] == "pay":
-        return _assignment(state, agent, "Call verify for your assigned commit. It opens a fresh read-only "
-                           "browser and checks the receipt against the portal. Then finish.", brief, OTHER_TURNS)
+        return _assignment(
+            state,
+            agent,
+            "Call verify for your assigned commit. It opens a fresh read-only "
+            "browser and checks the receipt against the portal. Then finish.",
+            brief,
+            OTHER_TURNS,
+        )
     return _assignment(state, agent, _prompt("org_rules", "verifier"), brief, OTHER_TURNS)
 
 
@@ -477,7 +511,13 @@ def build_state(state: GatewayState) -> dict:
     q = lambda sql, p=(): b.conn.execute(sql, p).fetchall()  # noqa: E731
     now = state.now()
     run = state.run_row()
-    tasks = [dict(r) for r in q("SELECT id,parent_id,depth,title,kind,status,owner_id,team_id,required_tier,phase,attempts FROM tasks ORDER BY rowid")]
+    tasks = [
+        dict(r)
+        for r in q(
+            "SELECT id,parent_id,depth,title,kind,status,owner_id,team_id,required_tier,phase,attempts FROM "
+            "tasks ORDER BY rowid"
+        )
+    ]
     by_id = {t["id"]: t for t in tasks}
 
     def area_of(task_id: str | None) -> str | None:
@@ -487,7 +527,9 @@ def build_state(state: GatewayState) -> dict:
         return t["id"] if t is not None and t["depth"] == 1 else None
 
     delegated = {r["created_by"]: r["n"] for r in q("SELECT created_by, COUNT(*) n FROM tasks GROUP BY created_by")}
-    agents = q("SELECT id,role,status,task_id,vm,parent_id,commit_id,tier,team_id,manager_id,model FROM agents ORDER BY rowid")
+    agents = q(
+        "SELECT id,role,status,task_id,vm,parent_id,commit_id,tier,team_id,manager_id,model FROM agents ORDER BY rowid"
+    )
     alive = [a for a in agents if a["status"] in ("starting", "idle", "working")]
     statuses = ("open", "claimed", "blocked", "done", "verified", "failed")
     tbs = {s: 0 for s in statuses}
@@ -527,8 +569,10 @@ def build_state(state: GatewayState) -> dict:
             proof = json.loads(c["predicate"] or "{}")
             if proof.get("type") == "payment_posted":
                 due, pending = proof["due_cents"], sum(proof["pending"].values())
-                lines.append(f"{c['site']} · ${due / 100:.2f} due less ${pending / 100:.2f} in transit "
-                             f"→ pay{money} by bank · no fees or extras")
+                lines.append(
+                    f"{c['site']} · ${due / 100:.2f} due less ${pending / 100:.2f} in transit "
+                    f"→ pay{money} by bank · no fees or extras"
+                )
             else:
                 lines.append(f"{c['action']} {p.get('label') or c['site']}{money}")
         approval = {"id": a["id"], "status": a["status"], "lines": lines, "automatic": a["channel"] == "auto"}
@@ -571,7 +615,7 @@ def build_state(state: GatewayState) -> dict:
             browsers.append({**v, "label": labels.get(cid, v["label"])} if cid else v)
     last = q("SELECT COALESCE(MAX(seq),0) FROM events")[0][0]
     return {
-        **({"swarm":b.swarm.metrics()} if b.swarm and b.swarm.tree else {}),
+        **({"swarm": b.swarm.metrics()} if b.swarm and b.swarm.tree else {}),
         "run": {
             "id": run["id"] if run else None,
             "objective": run["objective"] if run else "",
@@ -596,8 +640,10 @@ def build_state(state: GatewayState) -> dict:
                 "task_id": a["task_id"],
                 "vm": a["vm"],
                 "parent_id": a["parent_id"],
-                "tier":a["tier"] or a["role"],"team_id":a["team_id"],"manager_id":a["manager_id"],
-                "model":a["model"],
+                "tier": a["tier"] or a["role"],
+                "team_id": a["team_id"],
+                "manager_id": a["manager_id"],
+                "model": a["model"],
                 "area": area_of(a["task_id"]),
                 "delegated": delegated.get(a["id"], 0),
             }
@@ -634,19 +680,22 @@ def build_state(state: GatewayState) -> dict:
 
 def create_app(state: GatewayState) -> FastAPI:
     app = FastAPI(title="Bureau gateway")
-    replies={}  # only the latest LLM response per agent is kept, never persisted
-    
+    replies = {}  # only the latest LLM response per agent is kept, never persisted
+
     b = state.broker
 
     def auth(request: Request) -> Any:
         h = request.headers.get("authorization", "")
         token = h[7:].strip() if h.lower().startswith("bearer ") else ""
         row = b.agent_for_token(token) if token else None
-        if row is None or b.stopped or row["status"]=="killed":
+        if row is None or b.stopped or row["status"] == "killed":
             raise HTTPException(401, "bad token")
         if state.identity_for_port is not None and request.client is not None:
             mapped = state.identity_for_port(request.client.port)
             if mapped is not None and mapped != row["id"]:
+                if b.swarm:
+                    b.stopped=True
+                    b.emit("identity.violation",mapped)
                 raise HTTPException(403, "token does not belong to this VM")
         return row
 
@@ -664,44 +713,50 @@ def create_app(state: GatewayState) -> FastAPI:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def admit(agent,data,path):
+    def admit(agent, data, path):
         """Reserve one logical request before dispatch. Fail closed on an interrupted operation."""
         if not b.swarm:
-            return None,None
-        aid=agent["id"]
-        key=(aid,data.get("epoch"),data.get("request_id"))
-        if not isinstance(key[1],int) or not isinstance(key[2],str) or not 0<len(key[2])<=100:
-            raise HTTPException(409,"assignment and request ID required")
-        fingerprint=outcomes.digest([path,data])
-        with b._lock,b.conn:
-            old=b.conn.execute("SELECT fingerprint,result FROM requests WHERE agent_id=? AND epoch=? AND request_id=?",key).fetchone()
+            return None, None
+        aid = agent["id"]
+        key = (aid, data.get("epoch"), data.get("request_id"))
+        if not isinstance(key[1], int) or not isinstance(key[2], str) or not 0 < len(key[2]) <= 100:
+            raise HTTPException(409, "assignment and request ID required")
+        fingerprint = outcomes.digest([path, data])
+        with b._lock, b.conn:
+            old = b.conn.execute(
+                "SELECT fingerprint,result FROM requests WHERE agent_id=? AND epoch=? AND request_id=?", key
+            ).fetchone()
             if old:
-                if old[0]!=fingerprint:
-                    raise HTTPException(409,"different operation with same ID")
+                if old[0] != fingerprint:
+                    raise HTTPException(409, "different operation with same ID")
                 if old[1]:
-                    return key,json.loads(old[1])
-                if replies.get(aid,(None,))[0]==key:
-                    return key,replies[aid][1]
-                raise HTTPException(409,"request already admitted")
-            assignment.set((aid,data.get("task_id"),key[1]))
+                    return key, json.loads(old[1])
+                if replies.get(aid, (None,))[0] == key:
+                    return key, replies[aid][1]
+                raise HTTPException(409, "request already admitted")
+            assignment.set((aid, data.get("task_id"), key[1]))
             try:
-                a=b.swarm.check_live(aid)
+                a = b.swarm.check_live(aid)
             except ValueError as exc:
-                raise HTTPException(409,str(exc)) from None
-            if path=="llm" and a["team_id"]:
-                if not b.conn.execute("UPDATE teams SET used=used+1 WHERE id=? AND used<allowance",(a["team_id"],)).rowcount:
-                    raise HTTPException(402,"team budget exhausted")
-            b.conn.execute("INSERT INTO requests VALUES(?,?,?,?,NULL)",(*key,fingerprint))
-        return key,None
+                raise HTTPException(409, str(exc)) from None
+            if path == "llm" and a["team_id"]:
+                if not b.conn.execute(
+                    "UPDATE teams SET used=used+1 WHERE id=? AND used<allowance", (a["team_id"],)
+                ).rowcount:
+                    raise HTTPException(402, "team budget exhausted")
+            b.conn.execute("INSERT INTO requests VALUES(?,?,?,?,NULL)", (*key, fingerprint))
+        return key, None
 
-    def remember(key,result,*,persist=False):
+    def remember(key, result, *, persist=False):
         if key:
             if persist:
-                with b._lock,b.conn:
-                    b.conn.execute("UPDATE requests SET result=? WHERE agent_id=? AND epoch=? AND request_id=?",
-                        (json.dumps(result),*key))
+                with b._lock, b.conn:
+                    b.conn.execute(
+                        "UPDATE requests SET result=? WHERE agent_id=? AND epoch=? AND request_id=?",
+                        (json.dumps(result), *key),
+                    )
             else:
-                replies[key[0]]=(key,result)
+                replies[key[0]] = (key, result)
         return result
 
     @app.post("/v1/agent/next")
@@ -716,7 +771,7 @@ def create_app(state: GatewayState) -> FastAPI:
         messages = data.get("messages")
         if not isinstance(messages, list):
             raise HTTPException(400, "messages required")
-        key,previous=admit(agent,data,"llm")
+        key, previous = admit(agent, data, "llm")
         if previous is not None:
             return previous
         aid, role = agent["id"], agent["tier"] or agent["role"]
@@ -729,38 +784,68 @@ def create_app(state: GatewayState) -> FastAPI:
         await asyncio.to_thread(b.renew, aid)
         t0 = time.perf_counter()
         try:
-            msg = await state.llm.chat(
-                aid, role, messages + injected, tools.run_schemas(state, agent)
-            )
+            msg = await state.llm.chat(aid, role, messages + injected, tools.run_schemas(state, agent))
         except BudgetExceeded:
             return JSONResponse({"error": "budget"}, status_code=402)
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": f"llm: {type(e).__name__}"}, status_code=502)
         dt = time.perf_counter() - t0
-        model,effort=getattr(state.llm,"last_route",{}).get(aid,(state.settings.model_for(role),state.settings.profile(role)[0]))
-        usage=b.conn.execute("SELECT tokens_in,tokens_out,cost_usd FROM llm_usage WHERE agent_id=? ORDER BY id DESC LIMIT 1",(aid,)).fetchone()
-        state.tracer.llm(aid, model, {**(dict(usage) if usage else {}),"effort":effort,"tier":role,"team":agent["team_id"]}, dt)
-        await asyncio.to_thread(b.emit,"llm.call",aid,model=model,effort=effort,tier=role,team=agent["team_id"],latency_ms=int(dt*1000))
-        return remember(key,{"message":msg,"injected":injected})
+        model, effort = getattr(state.llm, "last_route", {}).get(
+            aid, (state.settings.model_for(role), state.settings.profile(role)[0])
+        )
+        usage = b.conn.execute(
+            "SELECT tokens_in,tokens_out,cost_usd FROM llm_usage WHERE agent_id=? ORDER BY id DESC LIMIT 1", (aid,)
+        ).fetchone()
+        state.tracer.llm(
+            aid, model, {**(dict(usage) if usage else {}), "effort": effort, "tier": role, "team": agent["team_id"]}, dt
+        )
+        await asyncio.to_thread(
+            b.emit,
+            "llm.call",
+            aid,
+            model=model,
+            effort=effort,
+            tier=role,
+            team=agent["team_id"],
+            latency_ms=int(dt * 1000),
+        )
+        return remember(key, {"message": msg, "injected": injected})
 
     @app.post("/v1/tool")
     async def tool(request: Request) -> dict:
         agent = auth(request)
         data = await body(request)
-        key,previous=admit(agent,data,"tool")
+        key, previous = admit(agent, data, "tool")
         if previous is not None:
             return previous
         args = data.get("args")
-        name=str(data.get("name",""))
-        result=await tools.dispatch(state,agent,name,args if isinstance(args,dict) else {})
-        return remember(key,result,persist=name in {"delegate","reserve","propose_payment","propose_commit",
-            "offer_help","request_help","yield_for_children","handoff","escalate","depend","report_executed","verify"})
+        name = str(data.get("name", ""))
+        result = await tools.dispatch(state, agent, name, args if isinstance(args, dict) else {})
+        return remember(
+            key,
+            result,
+            persist=name
+            in {
+                "delegate",
+                "reserve",
+                "propose_payment",
+                "propose_commit",
+                "offer_help",
+                "request_help",
+                "yield_for_children",
+                "handoff",
+                "escalate",
+                "depend",
+                "report_executed",
+                "verify",
+            },
+        )
 
     @app.post("/v1/finish")
     async def finish(request: Request) -> dict:
         agent = auth(request)
         data = await body(request)
-        key,previous=admit(agent,data,"finish")
+        key, previous = admit(agent, data, "finish")
         if previous is not None:
             return previous
         result = data.get("result")
@@ -769,9 +854,9 @@ def create_app(state: GatewayState) -> FastAPI:
         b.emit("agent.finished", agent["id"], note=res.get("note"))
         if state.browser is not None:
             await state.browser.close(agent["id"])
-        if not b.swarm or b.swarm.agent(agent["id"])["status"]!="idle":
+        if not b.swarm or b.swarm.agent(agent["id"])["status"] != "idle":
             state.tracer.end_agent(agent["id"])
-        return remember(key,{"ok": True},persist=True)
+        return remember(key, {"ok": True}, persist=True)
 
     # ------------------------------------------------------------------ UI and control
 
@@ -897,9 +982,13 @@ class ProxyGate:
         st = self.state
         site, sub = m.group(2), m.group(3) or "/"
         agent = st.broker.conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
-        if (agent is None or st.broker.stopped or st.run_over()
-                or agent["status"] in ("done", "killed", "failed")
-                or (hasattr(pool, "permits") and not pool.permits(agent_id, site, sub, method))):
+        if (
+            agent is None
+            or st.broker.stopped
+            or st.run_over()
+            or agent["status"] in ("done", "killed", "failed")
+            or (hasattr(pool, "permits") and not pool.permits(agent_id, site, sub, method))
+        ):
             return await _plain(send, 404, "not found")
         if method not in ("GET", "HEAD", "POST") or (method == "POST" and scope.get("query_string")):
             return await _plain(send, 403, "unapproved request")
@@ -948,8 +1037,8 @@ class ProxyGate:
                 st.tracer.decision(agent_id, "world_write", reason[:80], "blocked")
                 return await _plain(send, 403, f"blocked: {reason}")
             if not st.begin_step(cid):
-                return await _plain(send,409,"submission pending reconciliation")
-            body=bytearray()
+                return await _plain(send, 409, "submission pending reconciliation")
+            body = bytearray()
             seen: dict[str, Any] = {"status": 0, "location": ""}
 
             response_messages = []
@@ -960,12 +1049,23 @@ class ProxyGate:
                     for k, v in msg.get("headers", []):
                         if k.lower() == b"location":
                             seen["location"] = v.decode("latin1")
-                if msg["type"]=="http.response.body":
-                    body.extend(msg.get("body", b"")[:max(0,262144-len(body))])
+                if msg["type"] == "http.response.body":
+                    body.extend(msg.get("body", b"")[: max(0, 262144 - len(body))])
                 response_messages.append(msg)
 
             await self._proxy(fwd, receive, spy)
             accepted = write_accepted(seen["status"], seen["location"])
-            await asyncio.to_thread(st._log_write, agent, cid, site, method, sub, seen["status"], accepted, None, body.decode(errors="replace"))
+            await asyncio.to_thread(
+                st._log_write,
+                agent,
+                cid,
+                site,
+                method,
+                sub,
+                seen["status"],
+                accepted,
+                None,
+                body.decode(errors="replace"),
+            )
             for msg in response_messages:
                 await send(msg)

@@ -130,17 +130,17 @@ def _run_tool_call(gw, tc, ws, state):
         return _err("tool arguments must be a JSON object"), None
     if name == "finish":
         return json.dumps({"ok": True}), args
-    if name in ("python","read_file") and "allowed" in state and name not in state["allowed"]:
+    if name in ("python", "read_file") and "allowed" in state and name not in state["allowed"]:
         return _err("tool unavailable"), None
     if name == "python":
         return _tool_python(args, ws), None
     if name == "read_file":
         return _tool_read_file(args, ws), None
-    content=_tool_remote(gw, name, args, ws, state)
-    if name in ("handoff","escalate","yield_for_children","depend"):
-        reply=json.loads(content)
-        if reply.get("ok") and reply.get("result",{}).get("released"):
-            state["released"]=True
+    content = _tool_remote(gw, name, args, ws, state)
+    if name in ("handoff", "escalate", "yield_for_children", "depend"):
+        reply = json.loads(content)
+        if reply.get("ok") and reply.get("result", {}).get("released"):
+            state["released"] = True
     return content, None
 
 
@@ -198,12 +198,12 @@ def main(gateway_url, token, workspace="/workspace"):
             if not a:
                 return 0
             idle = 0.0
-            ws=workspace
+            ws = workspace
             if "epoch" in a:
-                gw.stamp={"task_id":a["task_id"],"epoch":a["epoch"]}
-                ws=Path(workspace)/f"{a['task_id']}-{a['epoch']}"
-                ws.mkdir(parents=True,exist_ok=True)
-                state={"pages":0,"allowed":{tool["function"]["name"] for tool in a["tools"]}}
+                gw.stamp = {"task_id": a["task_id"], "epoch": a["epoch"]}
+                ws = Path(workspace) / f"{a['task_id']}-{a['epoch']}"
+                ws.mkdir(parents=True, exist_ok=True)
+                state = {"pages": 0, "allowed": {tool["function"]["name"] for tool in a["tools"]}}
             result = _run_assignment(gw, a, ws, state)
             if result is not None:
                 gw.post("/v1/finish", {"result": result})

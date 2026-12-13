@@ -48,6 +48,13 @@ CREATE TABLE IF NOT EXISTS requests (
   replies INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS requests_external ON requests(channel, external_id) WHERE external_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS replies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  sent_at REAL NOT NULL
+);
 """
 
 
@@ -181,6 +188,19 @@ class RequestStore:
         with self._lock:
             rows = self._c.execute("SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [self._row(r) for r in rows]
+
+    def add_reply(self, rid: int, kind: str, text: str, now: float) -> dict[str, Any]:
+        with self._lock:
+            cur = self._c.execute(
+                "INSERT INTO replies(request_id, kind, text, sent_at) VALUES (?,?,?,?)", (rid, kind, text, now)
+            )
+            self._c.commit()
+            return {"id": cur.lastrowid, "request_id": rid, "kind": kind, "text": text, "sent_at": now}
+
+    def replies(self, limit: int = 600) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._c.execute("SELECT * FROM replies ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def next_queued(self) -> dict[str, Any] | None:
         with self._lock:
@@ -337,6 +357,8 @@ class Service:
         self.stopping = False
         self.loop_retry_s = 1.0
         self._reply_tasks: set[asyncio.Task] = set()
+        self._browsers: list[dict[str, Any]] = []
+        self._browsers_at = 0.0
         self.replies_sent: list[tuple[int, str, str]] = []  # (request id, kind, text) — for tests and the audit
 
     def host_allowed(self, host: str | None, origin: str | None) -> bool:
@@ -365,7 +387,36 @@ class Service:
             "last": self.last,
             "queued": self.store.count("queued"),
             "gateway_url": self.cfg.gateway_url,
+            "channels": {
+                "imessage": self.photon is not None,
+                "email": self.email_client is not None,
+                "traceroot": bool(getattr(self.settings, "traceroot_api_key", None)),
+                "notte": bool(getattr(self.settings, "notte_api_key", None)),
+                "sandbox": self.cfg.sandbox,
+                "approval": self.cfg.approval,
+            },
         }
+
+    async def live_browsers(self) -> list[dict[str, Any]]:
+        """Notte live-viewer URLs of the active run, from its gateway (they only live in that process). Best effort."""
+        now = self.now()
+        if now - self._browsers_at < 3.0:
+            return self._browsers
+        self._browsers_at = now
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=2.0) as c:
+                r = await c.get(self.cfg.gateway_url.rstrip("/") + "/v1/state")
+            got = r.json().get("browsers") or [] if r.status_code == 200 else []
+            self._browsers = [
+                {"label": str(b.get("label") or b.get("agent_id") or ""), "viewer_url": str(b["viewer_url"])}
+                for b in got
+                if isinstance(b, dict) and str(b.get("viewer_url") or "").startswith("https://")
+            ][:4]
+        except Exception:
+            self._browsers = []
+        return self._browsers
 
     # -- events (SSE)
     def _emit(self, event: dict[str, Any]) -> None:
@@ -382,7 +433,7 @@ class Service:
         q: asyncio.Queue = asyncio.Queue()
         self._subs.add(q)
         try:
-            snap = {"type": "snapshot", "requests": self.store.list(), **self.status()}
+            snap = {"type": "snapshot", "requests": self.store.list(), "replies": self.store.replies(), **self.status()}
             yield f"data: {json.dumps(snap)}\n\n"
             while True:
                 try:
@@ -510,6 +561,7 @@ class Service:
             log.warning("reply %s for #%s failed: %s", kind, req["id"], type(e).__name__)
             return False
         self.replies_sent.append((req["id"], kind, text))
+        self._emit({"type": "reply", "reply": self.store.add_reply(req["id"], kind, text, self.now())})
         return True
 
     # -- the run queue
@@ -696,6 +748,24 @@ def create_app(service: Service):
             raise HTTPException(400, "text required (max 2000 chars)")
         req = await service.submit("ui", None, text)
         return JSONResponse({"request": req}, status_code=202)
+
+    @app.get("/api/runs/{run_id}")
+    async def run_detail(run_id: str, after: int = 0) -> JSONResponse:
+        """One run's live view (feed, agents, gates, proof), read from the run's own database."""
+        if not RUN_ID_RE.fullmatch(run_id):
+            raise HTTPException(404, "no such run")
+        db = Path(service.cfg.runs_dir) / run_id / "bureau.db"
+        if not db.exists():
+            raise HTTPException(404, "run has no database yet")
+        from personalagents.bureau.observe import run_view
+
+        try:
+            view = await asyncio.to_thread(run_view, db, max(0, after))
+        except sqlite3.Error as e:  # the run may be creating its schema this very second
+            raise HTTPException(503, f"run database busy: {type(e).__name__}") from None
+        active = service.active or {}
+        view["browsers"] = await service.live_browsers() if active.get("run_id") == run_id else []
+        return JSONResponse(view)
 
     @app.get("/api/status")
     async def status() -> JSONResponse:
