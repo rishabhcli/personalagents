@@ -279,3 +279,33 @@ async def test_portal_opens_a_quick_tunnel_by_default(state, monkeypatch):
         assert (proc, url, seen) == ("proc", "https://fresh.trycloudflare.com", [portal.port])
     finally:
         await portal.close()
+
+
+@pytest.mark.anyio
+async def test_a_late_duplicate_finish_cannot_fail_the_fresh_readers_check(state):
+    """Review #5a: the VM retries /v1/finish on 5xx. The old reader's duplicate failed the fresh reader's claim."""
+    b = state.broker
+    aid, token = b.register_agent("helper")
+    await _next_assignment(state, current(state, aid))
+    tid = current(state, aid)["task_id"]
+    await _finish(state, token)
+    fresh, _ = b.register_agent("helper")
+    await _next_assignment(state, current(state, fresh))
+    assert current(state, fresh)["task_id"] == tid
+    await _finish(state, token)
+    row = b.conn.execute("SELECT status, owner_id, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert (row["status"], row["owner_id"], row["attempts"]) == ("claimed", fresh, 1)
+
+
+@pytest.mark.anyio
+async def test_a_payment_the_cap_refuses_leaves_no_verified_pay_task(state):
+    """Review (declined item, ruled a finding): after the cap refused the reservation, the lead's finish
+    marked the Pay task verified, so the dashboard showed a verified payment that never happened."""
+    lead, args = await reports(state)
+    state.broker.cap_cents = 10000
+    out = await tools.dispatch(state, lead, "decide_payment", args)
+    assert not out["ok"] and "cap" in out["error"], out
+    state.broker.finish(lead["id"], {})
+    items = state.broker.conn.execute("SELECT title, status FROM tasks WHERE kind='item'").fetchall()
+    assert items and all(r["status"] == "failed" for r in items), [tuple(r) for r in items]
+    assert state.broker._money() == (0, 0)

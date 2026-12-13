@@ -7,6 +7,7 @@ taken from its bearer token. Failures are returned as `{"ok": False, "error": ..
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from functools import partial
@@ -398,8 +399,8 @@ async def merchant_resolve(state: Any, agent_id: str, descriptor: str) -> dict:
 
 
 class VerifyContext:
-    """ContractContext for the broker's `verify`. It runs in a worker thread while holding the broker lock, so the
-    pages and emails the contract needs are fetched BEFORE it starts (`prefetch`); the rest is plain SQL."""
+    """ContractContext for the broker's `verify`. It runs on the event loop while holding the broker lock, so the
+    pages and emails the contract needs are fetched BEFORE it starts (`prefetch`); the rest is broker-compiled SQL."""
 
     def __init__(self, state: Any, commit: dict):
         self.state, self.commit = state, commit
@@ -652,11 +653,15 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
     if name == "read_board":
         return await th(b.board)
     if name == "sql":
-        from personalagents.bureau.db import readonly_rows
+        from personalagents.bureau.db import database_file, readonly_rows
 
         _need(args, "query")
         s = state.settings
-        rows = await th(readonly_rows, b.conn, args["query"], (), s.sql_max_rows, s.sql_timeout_s)
+        # Resolve the file on the loop (the shared connection), then run the agent's query on its own read-only
+        # connection in a thread, so a runaway query cannot stall every other request for sql_timeout_s.
+        rows = await asyncio.to_thread(
+            readonly_rows, database_file(b.conn), args["query"], (), s.sql_max_rows, s.sql_timeout_s
+        )
         return {"rows": rows, "count": len(rows)}
     if name == "announce":
         _need(args, "body")

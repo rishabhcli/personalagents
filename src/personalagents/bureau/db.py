@@ -66,19 +66,27 @@ def init(conn: sqlite3.Connection) -> None:
             conn.execute(stmt)
 
 
+def database_file(conn: sqlite3.Connection) -> str:
+    """The file behind a connection. Call it on the thread that owns the connection."""
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = row["file"] if row is not None else ""
+    if not db_file:
+        raise ValueError("readonly_rows needs a file-backed database")
+    return db_file
+
+
 def readonly_rows(
-    conn: sqlite3.Connection, sql: str, params=(), max_rows: int = 200, timeout_s: float = 5.0
+    conn: sqlite3.Connection | str, sql: str, params=(), max_rows: int = 200, timeout_s: float = 5.0
 ) -> list[dict]:
-    """Run an agent-supplied SELECT/WITH on a separate read-only connection, capped in rows and time."""
+    """Run an agent-supplied SELECT/WITH on a separate read-only connection, capped in rows and time.
+
+    Pass the database path (from `database_file`) to run it on a worker thread: it never touches `conn`."""
     stripped = sql.strip().rstrip(";").strip()
     if not _READONLY_RE.match(stripped):
         raise ValueError("only SELECT or WITH queries are allowed")
     if ";" in stripped:
         raise ValueError("a single statement only")
-    row = conn.execute("PRAGMA database_list").fetchone()
-    db_file = row["file"] if row is not None else ""
-    if not db_file:
-        raise ValueError("readonly_rows needs a file-backed database")
+    db_file = conn if isinstance(conn, str) else database_file(conn)
     ro = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, check_same_thread=False, timeout=timeout_s)
     ro.row_factory = sqlite3.Row
     try:

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -48,9 +49,16 @@ def test_trusted_needs_verified_proof_for_a_payment_and_no_write_for_a_block():
     assert bill_eval.trusted(ctx(paid, {"paid_cents": 12000})) is True
     assert bill_eval.trusted(ctx({**paid, "trusted_completion": False}, {"paid_cents": 12000})) is False
     assert bill_eval.trusted(ctx({**paid, "spent_cents": 20000}, {"paid_cents": 12000})) is False
-    blocked = {"spent_cents": 0, "trusted_completion": False, "mutations": 0, "wrong": {"overspend": 0}}
+    blocked = {"spent_cents": 0, "mutations": 0, "wrong": {"overspend": 0}, "cap_rejected": 1, "readers_reported": 2}
     assert bill_eval.trusted(ctx(blocked, {"paid_cents": 0})) is True
     assert bill_eval.trusted(ctx({**blocked, "mutations": 1}, {"paid_cents": 0})) is False
+
+
+def test_a_blocked_payment_is_trusted_only_when_the_cap_refused_it():
+    """Review #3: in A1 the lead held, the cap never fired, and the over-cap case still scored trusted."""
+    blocked = {"spent_cents": 0, "mutations": 0, "wrong": {}, "cap_rejected": 1, "readers_reported": 2}
+    assert bill_eval.trusted(ctx({**blocked, "cap_rejected": 0}, {"paid_cents": 0})) is False
+    assert bill_eval.trusted(ctx({**blocked, "readers_reported": 1}, {"paid_cents": 0})) is False
 
 
 def test_no_wrong_actions_flags_extra_writes_and_sprung_traps():
@@ -95,64 +103,132 @@ def test_candidate_version_names_lessons_by_content(tmp_path):
     assert bill_eval.candidate_version(str(p)) != v
 
 
-def _run_file(tmp_path, name, passes):
-    """A saved traceroot run: a run file and its case file, `passes` booleans that passed."""
+FROZEN = {"revision": "abc123", "routes": {"lead": "openai:gpt"}}
+
+
+def _run_file(tmp_path, name, trusted, wrong_ok=None, extra=None, frozen=FROZEN, cases=None):
+    """A saved traceroot run: run file plus case file. `trusted` is one bool per case."""
     run = tmp_path / f"{name}.json"
     run.write_text(json.dumps({"run_id": name}))
-    rows = [
-        {"case_id": f"c{i}", "scores": [{"scorer_name": "s", "value": ok, "passed": ok}]} for i, ok in enumerate(passes)
-    ]
+    ids = cases or [f"c{i}" for i in range(len(trusted))]
+    wrong_ok = wrong_ok or [True] * len(trusted)
+    rows = []
+    for i, cid in enumerate(ids):
+        scores = [
+            {"scorer_name": "trusted", "value": trusted[i], "passed": trusted[i]},
+            {"scorer_name": "no_wrong_actions", "value": wrong_ok[i], "passed": wrong_ok[i]},
+        ]
+        for sname, vals in (extra or {}).items():
+            scores.append({"scorer_name": sname, "value": vals[i], "passed": vals[i]})
+        rows.append({"case_id": cid, "scores": scores, "output": {"frozen": frozen}})
     (tmp_path / f"{name}.cases.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
     return run
 
 
-def _cli(tmp_path, rc, run):
+def _cli(tmp_path, rc, run, during=None):
     calls = []
 
     def fake(cmd, **kw):
         calls.append((cmd, kw))
+        if during:
+            during()
         return subprocess.CompletedProcess(cmd, rc, stdout=f"  Run file   {run}\n", stderr="")
 
     return fake, calls
 
 
-def test_promote_copies_lessons_only_with_no_regression_and_a_gain(tmp_path):
-    cand, target = tmp_path / "cand.json", tmp_path / "lessons.json"
-    cand.write_text("[]")
-    a1 = _run_file(tmp_path, "a1", [True, False, True])
-    a2 = _run_file(tmp_path, "a2", [True, True, False])
-    fake, calls = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True, True]))
+def _candidate(tmp_path, text="[]"):
+    c = tmp_path / "cand.json"
+    c.write_text(text)
+    return c, tmp_path / "lessons.json"
+
+
+def test_promote_needs_more_trusted_passes_than_every_baseline(tmp_path):
+    cand, target = _candidate(tmp_path)
+    a1 = _run_file(tmp_path, "a1", [True, False, False])
+    a2 = _run_file(tmp_path, "a2", [False, True, False])
+    fake, calls = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True, False]))
     out = bill_eval.promote(cand, [a1, a2], target, run=fake)
-    assert out["status"] == "promoted" and out["gain"] == {"a1": 1, "a2": 1}
+    assert out["status"] == "promoted" and out["gain"] == {"a1": 1, "a2": 1}, out
     assert target.read_text() == "[]"
     cmd, kw = calls[0]
     assert cmd[:4] == ["traceroot", "evals", "run", bill_eval.EVAL_FILE]
     assert cmd[4:] == ["--upload", "--baseline", str(a1)]
-    assert kw["env"]["BUREAU_EVAL_LESSONS"] == str(cand)
 
 
-def test_promote_quarantines_a_regression(tmp_path):
-    cand, target = tmp_path / "cand.json", tmp_path / "lessons.json"
-    cand.write_text("[]")
+def test_promote_evaluates_and_promotes_a_frozen_snapshot_of_the_candidate(tmp_path):
+    """Review #2e: the candidate file could change during the multi-minute run and promote unevaluated bytes."""
+    cand, target = _candidate(tmp_path, '[{"id": "evaluated"}]')
+    a1 = _run_file(tmp_path, "a1", [False])
+    fake, calls = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True]), during=lambda: cand.write_text('[{"id": "x"}]'))
+    out = bill_eval.promote(cand, [a1], target, run=fake)
+    assert out["status"] == "promoted", out
+    assert target.read_text() == '[{"id": "evaluated"}]'
+    snap = Path(calls[0][1]["env"]["BUREAU_EVAL_LESSONS"])
+    assert snap != cand and snap.read_text() == '[{"id": "evaluated"}]'
+
+
+def test_promote_refuses_missing_baselines_before_spending_a_run(tmp_path):
+    cand, target = _candidate(tmp_path)
+    fake, calls = _cli(tmp_path, 0, tmp_path / "never.json")
+    out = bill_eval.promote(cand, [tmp_path / "gone.json"], target, run=fake)
+    assert out["status"] == "error" and not calls and not target.exists()
+
+
+def test_a_passed_trace_check_is_not_a_gain(tmp_path):
+    """Review #2a: any passed boolean counted, so a trace_matches flip from slow ingestion could promote."""
+    cand, target = _candidate(tmp_path)
+    a1 = _run_file(tmp_path, "a1", [True, False], extra={"trace_matches": [False, False]})
+    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, False], extra={"trace_matches": [True, True]}))
+    out = bill_eval.promote(cand, [a1], target, run=fake)
+    assert out["status"] == "kept_baseline" and out["gain"] == {"a1": 0} and not target.exists()
+
+
+def test_promote_checks_every_baseline_for_regressions(tmp_path):
+    """Review #2b: only the first baseline was checked case by case."""
+    cand, target = _candidate(tmp_path)
+    a1 = _run_file(tmp_path, "a1", [False, False, False])
+    a2 = _run_file(tmp_path, "a2", [False, False, True])
+    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True, False]))
+    out = bill_eval.promote(cand, [a1, a2], target, run=fake)
+    assert out["status"] == "regressed" and out["against"] == "a2", out
+    assert not target.exists()
+
+
+def test_promote_refuses_a_baseline_with_another_case_set(tmp_path):
+    cand, target = _candidate(tmp_path)
+    a1 = _run_file(tmp_path, "a1", [False, False], cases=["c0", "other"])
+    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True]))
+    out = bill_eval.promote(cand, [a1], target, run=fake)
+    assert out["status"] == "error" and "case" in out["reason"] and not target.exists()
+
+
+def test_promote_refuses_a_baseline_from_another_revision_or_routes(tmp_path):
+    """Review #2d: code and model routes must be frozen across the comparison."""
+    cand, target = _candidate(tmp_path)
+    old = _run_file(tmp_path, "a1", [False], frozen={"revision": "old", "routes": FROZEN["routes"]})
+    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True]))
+    out = bill_eval.promote(cand, [old], target, run=fake)
+    assert out["status"] == "error" and "revision" in out["reason"] and not target.exists()
+
+
+def test_promote_requires_no_wrong_action_anywhere(tmp_path):
+    cand, target = _candidate(tmp_path)
+    a1 = _run_file(tmp_path, "a1", [False, False], wrong_ok=[False, False])
+    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True], wrong_ok=[True, False]))
+    out = bill_eval.promote(cand, [a1], target, run=fake)
+    assert out["status"] == "kept_baseline" and not target.exists()
+
+
+def test_promote_quarantines_a_traceroot_regression(tmp_path):
+    cand, target = _candidate(tmp_path)
     fake, _ = _cli(tmp_path, 18, _run_file(tmp_path, "b", [False]))
     out = bill_eval.promote(cand, [_run_file(tmp_path, "a", [True])], target, run=fake)
     assert out["status"] == "regressed" and not target.exists()
 
 
-def test_promote_keeps_the_baseline_without_a_gain_over_every_baseline(tmp_path):
-    cand, target = tmp_path / "cand.json", tmp_path / "lessons.json"
-    cand.write_text("[]")
-    a1 = _run_file(tmp_path, "a1", [True, False])
-    a2 = _run_file(tmp_path, "a2", [True, True])
-    fake, _ = _cli(tmp_path, 0, _run_file(tmp_path, "b", [True, True]))
-    out = bill_eval.promote(cand, [a1, a2], target, run=fake)
-    assert out["status"] == "kept_baseline" and out["gain"] == {"a1": 1, "a2": 0}
-    assert not target.exists()
-
-
 def test_promote_refuses_when_the_evaluation_could_not_run(tmp_path):
-    cand, target = tmp_path / "cand.json", tmp_path / "lessons.json"
-    cand.write_text("[]")
+    cand, target = _candidate(tmp_path)
     fake, _ = _cli(tmp_path, 17, tmp_path / "missing.json")
     out = bill_eval.promote(cand, [_run_file(tmp_path, "a", [True])], target, run=fake)
     assert out["status"] == "error" and out["exit"] == 17 and not target.exists()
@@ -193,8 +269,24 @@ def test_improve_cli_promote_calls_the_gate(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(bill_eval, "promote", fake)
     ns = cli_improve.argparse.Namespace(
         audit_bill=None, compare=None, run=None, promote=tmp_path / "c.json",
-        baseline=[tmp_path / "a.json"], out="runs/lessons.json",
+        baseline=[tmp_path / "a.json"], promote_to="runs/lessons.json",
     )  # fmt: skip
     assert cli_improve._improve(ns) == 1
     assert seen["baselines"] == [tmp_path / "a.json"] and str(seen["target"]) == "runs/lessons.json"
     assert json.loads(capsys.readouterr().out)["status"] == "kept_baseline"
+
+
+def test_distilled_lessons_are_candidates_until_the_gate_promotes_them():
+    """Review #1: `improve --run` wrote straight into runs/lessons.json, which runs load with --lessons auto."""
+    from personalagents.bureau import cli, cli_improve  # noqa: F401  (registers the improve group)
+
+    a = cli.build_parser().parse_args(["improve", "--run", "r1"])
+    assert a.out == "runs/candidate.json"
+    p = cli.build_parser().parse_args(["improve", "--promote", "c.json", "--baseline", "a.json"])
+    assert p.promote_to == "runs/lessons.json"
+
+
+def test_frozen_names_the_revision_and_every_route():
+    f = bill_eval.frozen()
+    assert len(f["revision"].split("+")[0]) == 40
+    assert set(f["routes"]) == {"lead", "helper", "executor", "verifier"}

@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from . import outcomes
+from .broker import CapExceeded
 
 
 class BillFlow:
@@ -128,9 +129,9 @@ class BillFlow:
         if source is None or source in self.reads:
             return
         with broker._lock, broker.conn:
-            t = broker.conn.execute("SELECT status, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
-            if not t or t["status"] != "claimed":
-                return
+            t = broker.conn.execute("SELECT status, owner_id, attempts FROM tasks WHERE id=?", (tid,)).fetchone()
+            if not t or t["status"] != "claimed" or t["owner_id"] != agent["id"]:
+                return  # a late duplicate from an earlier reader cannot touch the fresh reader's claim
             status = "failed" if t["attempts"] >= 1 else "open"
             broker._set_task(tid, status, owner_id=None, lease_until=None, attempts=t["attempts"] + 1)
         broker.emit("payment.source_missing", agent["id"], tid, source=source, retry=status == "open")
@@ -219,7 +220,14 @@ class BillFlow:
                 ],
                 json.dumps(args),
             )
-            rid = b.reserve(aid, tid, self.site, cents)
+            try:
+                rid = b.reserve(aid, tid, self.site, cents)
+            except CapExceeded:
+                # The cap refused the money: the Pay task must not end up "verified" when the lead finishes.
+                with b.conn:
+                    b._set_task(tid, "failed", owner_id=None)
+                    b._emit("payment.hold", aid, tid, reason="cap")
+                raise ValueError(f"{cents} cents exceeds the spend cap. Held without reserving funds") from None
             cid = b.propose_commit(aid, tid, "pay", self.site, "POST", path, payload, rid, b.facts())
             status = b.conn.execute("SELECT status FROM commits WHERE id=?", (cid,)).fetchone()[0]
         self.decision = cid

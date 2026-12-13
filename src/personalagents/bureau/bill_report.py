@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
 from . import improve
 from .world.truth import grade
+
+
+def stack_roles_ok(vms: dict) -> bool:
+    """One lead, two independent readers, an executor and a verifier, each in its own smol VM. A silent reader
+    is replaced by a fresh one, so a correct run may use more than five VMs."""
+    roles = Counter(vms.values())
+    return roles["lead"] >= 1 and roles["helper"] >= 2 and roles["executor"] >= 1 and roles["verifier"] >= 1
 
 
 def bill_report(root: Path, *, remote=None) -> dict:
@@ -75,6 +83,8 @@ def bill_report(root: Path, *, remote=None) -> dict:
         "lessons": cfg["lessons_used"],
         "vms": {a["vm"]: a["role"] for a in agents if a["vm"]},
         "checks_present": all(counts[k] == 1 for k in required),
+        "cap_rejected": counts[("reserve", "cap", "rejected")],
+        "readers_reported": sum(counts[("payment_source", s, "pass")] for s in ("bank", "statement")),
     }
     if remote is not None:
         trace = improve.fetch_failures(run["id"], remote, timeout_s=20, expected=counts)
@@ -82,6 +92,6 @@ def bill_report(root: Path, *, remote=None) -> dict:
         report["traces"] = trace.trace_urls
         report["mismatches"] = trace.mismatches
         report["stack_verified"] = bool(
-            proof and report["checks_present"] and report["trace_match"] and len(report["vms"]) == 5
+            proof and report["checks_present"] and report["trace_match"] and stack_roles_ok(report["vms"])
         )
     return report

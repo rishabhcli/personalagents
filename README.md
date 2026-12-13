@@ -38,7 +38,7 @@ Test accounts and simulated payments only. Built for the YC Personal Agents Hack
 |---|---|
 | **smol machines** | One microVM per agent with its whole loop inside. Egress is interceptor-only: the VM can reach the gateway and nothing else, and refusals are logged. The gateway keeps service keys on the host. Each VM branches from a warm base and receives its own gateway token. |
 | **Notte** | Executor and verifier browsers drive the real forms, with the live viewer on Mission Control and merchant resolution for disputes. Browsers reach the world through a cloudflared tunnel under a path capability. |
-| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** audits Bureau's own traces daily and records findings as Signals. |
+| **traceroot** | One trace per run with decision spans (commit checks, approvals, browser submits, verifications). The self-improvement loop reads failures back from traceroot and turns them into lessons for the next run's prompts. **traceroot evals** run five frozen bill cases as real runs and gate lesson promotion on `evals run --baseline` (no newly failing case). A **traceroot Loop** (`bureau improve --loop run` after `traceroot login`) audits Bureau's own traces daily and records findings as Signals. |
 | **Photon** | Batched iMessage approval over the shared line: Bureau sends the batch summary and a code bound to the batch hash; the queue suspends until `YES <code>`. |
 | **Primitive** | Bureau's own inbox (`agent@blue-goat.primitive.email`): objective intake by email, an email approval channel, and verified receipts at run end. |
 | **OpenAI** | `gpt-6.3-astra` for the lead and the verifiers. |
@@ -107,8 +107,8 @@ Guardrails implemented in code on top of that list:
 
 1. The `TraceBridge` records each run as one traceroot trace, with decision spans and an `agent.finished` event per agent.
 2. `bureau improve --run ID` reads the failures **back from traceroot** (`fetch_failures`) and checks them against the run's local event log, so a lesson is never built on a trace that disagrees with what happened.
-3. Failures become **generic lessons with provenance** (which trace, which rule, how many times). A filter drops anything specific to one scenario's names or amounts.
-4. `bureau run --lessons auto` injects `runs/lessons.json` into the next run's agent prompts.
+3. Failures become **generic lessons with provenance** (which trace, which rule, how many times), written to `runs/candidate.json`. A filter drops anything specific to one scenario's names or amounts.
+4. `bureau improve --promote runs/candidate.json --baseline …` replays the frozen bill cases in traceroot and copies the evaluated snapshot to `runs/lessons.json` only if nothing newly fails against any baseline, code and model routes match, there are no wrong actions and trusted completions rise over every baseline. `bureau run --lessons auto` injects `runs/lessons.json` into the next run's prompts.
 
 Before and after on our own eval: the traceroot evaluation **Bureau bill payments** runs five frozen bill cases live (smol VMs, Notte browsers, one trace per run, eval-mode automatic approval) and scores them with the world grader.
 
@@ -117,7 +117,7 @@ Before and after on our own eval: the traceroot evaluation **Bureau bill payment
 | [A1](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmbw4s606cptay12urrh0zg) | baseline | 4/5 | 4/5 | 0 | 5/5 |
 | [A2](https://app.traceroot.ai/projects/13129456-c5cd-4584-8bab-f5c96efb7768/evaluations/cmxmcv56908nytay10zbmnmsl) | reader reports made mandatory | 5/5 | 5/5 | 0 | 5/5 |
 
-A1's water case failed safely: the bank reader saw no pending transfer and finished without reporting, so the lead held and nothing was paid. A reader's check now completes only with its report. A silent finish gets one fresh reader, and a second miss fails closed. `traceroot evals run --baseline A1` found nothing newly failing. In A2 the water reader reported on its first try, so that run does not exercise the retry; an offline test does. One trial per case is a case study, not a performance claim, and no learned lesson was involved. The over-cap case ($400 against the $300 cap) was blocked with no write in both runs.
+A1's water case failed safely: the bank reader saw no pending transfer and finished without reporting, so the lead held and nothing was paid. A reader's check now completes only with its report. A silent finish gets one fresh reader, and a second miss fails closed. `traceroot evals run --baseline A1` found nothing newly failing. In A2 the water reader reported on its first try, so that run does not exercise the retry; an offline test does. One trial per case is a case study, not a performance claim, and no learned lesson was involved. The over-cap case ($400 against the $300 cap) moved no money in either run, but in A1 the lead held before proposing, so the cap never fired; in A2 the cap refused the $400 reservation. The `trusted` scorer (v2) now requires the cap's refusal and both readers' reports, so a model that merely holds no longer passes.
 
 Scaling comparison (single agent vs Bureau 10 vs Bureau 50, stage world): `__PLACEHOLDER__`.
 

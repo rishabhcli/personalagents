@@ -16,7 +16,8 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--db", help="local bureau.db for the consistency check (default runs/<run>/bureau.db)")
     p.add_argument("--scenario", help="scenario.yaml for the generalization filter (default runs/<run>/scenario.yaml)")
     p.add_argument("--llm", action="store_true", help="also ask the lead model for lessons the templates miss")
-    p.add_argument("--out", default="runs/lessons.json")
+    p.add_argument("--out", default="runs/candidate.json", help="distilled lessons (a candidate until promoted)")
+    p.add_argument("--promote-to", default="runs/lessons.json", help="where --promote writes a promoted candidate")
     p.add_argument("--timeout", type=float, default=90)
     p.add_argument("--audit-bill", type=Path, help="check one bill run directory against the world and traceroot")
     p.add_argument("--compare", nargs=2, metavar=("GRADE_A", "GRADE_B"), help="print per-item flips between two grades")
@@ -62,7 +63,7 @@ def _improve(a: argparse.Namespace) -> int:
         if not a.baseline:
             print("need --baseline RUN_FILE [RUN_FILE ...]")
             return 2
-        out = bill_eval.promote(a.promote, a.baseline, Path(a.out))
+        out = bill_eval.promote(a.promote, a.baseline, Path(a.promote_to))
         print(json.dumps(out, indent=2))
         return 0 if out["status"] == "promoted" else 1
     if a.loop:

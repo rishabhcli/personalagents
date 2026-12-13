@@ -9,7 +9,9 @@ verification.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -22,17 +24,24 @@ SCHEDULE = {"kind": "daily", "hour": 16, "timezone": "America/Los_Angeles"}
 LOOKBACK_HOURS = 6
 
 
-def _cli(run: Callable, *args: str, group: str = "loops") -> dict:
-    cmd = ["traceroot", "--json", group, *args]
-    proc = run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+def _cli(run: Callable, *args: str, group: str = "loops", project: str | None = None) -> dict:
+    if group == "loops":
+        # Loops refuse the project API key and need `traceroot login`. Keep the key out of reach: the CLI reads
+        # it from the environment and from ./.env.
+        env = {k: v for k, v in os.environ.items() if k != "TRACEROOT_API_KEY"}
+        cmd, cwd = ["traceroot", "--json", "--project", str(project), group, *args], Path(tempfile.gettempdir())
+    else:
+        env, cmd, cwd = dict(os.environ), ["traceroot", "--json", group, *args], REPO_ROOT
+    proc = run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         # stderr carries the CLI's error code and message, never the key.
-        raise RuntimeError(f"traceroot {group} {args[0]} failed (exit {proc.returncode}): {proc.stderr[-300:]}")
+        hint = " Creating a Loop needs `traceroot login` first." if group == "loops" and proc.returncode == 3 else ""
+        raise RuntimeError(f"traceroot {group} {args[0]} failed (exit {proc.returncode}): {proc.stderr[-300:]}{hint}")
     return json.loads(proc.stdout or "{}")
 
 
 def project_id(run: Callable) -> str:
-    """An API key carries no project, so read it from the newest trace that key can see."""
+    """Read the project from the newest trace, with the project API key (a Loop command cannot)."""
     rows = _cli(run, "list", "--since", "24h", "--limit", "1", group="traces").get("data") or []
     if not rows or not rows[0].get("project_id"):
         raise RuntimeError("no recent trace to read the traceroot project from. Run Bureau once first")
@@ -40,21 +49,23 @@ def project_id(run: Callable) -> str:
 
 
 def _id(body: dict) -> str:
-    inner = body.get("data", body)
-    return inner["id"] if isinstance(inner, dict) else body["id"]
+    inner = body.get("loop") or body.get("data") or body
+    return inner["id"]
 
 
 def ensure_loop(*, run: Callable = subprocess.run, queue: bool = True) -> dict:
     """Create the Loop once, keep its instructions in step with the repo, and optionally queue a run."""
-    pid = ["--project-id", project_id(run)]
+    project = project_id(run)
+    pid = ["--project-id", project]
     settings = ["--instructions", PROMPT.read_text(), "--schedule", json.dumps(SCHEDULE)]
     settings += ["--lookback-hours", str(LOOKBACK_HOURS), *pid]
-    found = next((lp for lp in _cli(run, "list").get("data", []) if lp.get("name") == LOOP_NAME), None)
+    listed = _cli(run, "list", "--search", LOOP_NAME, "--limit", "200", project=project).get("data", [])
+    found = next((lp for lp in listed if lp.get("name") == LOOP_NAME), None)
     if found:
         loop_id = found["id"]
-        _cli(run, "update", loop_id, *settings)
+        _cli(run, "update", loop_id, *settings, project=project)
     else:
-        loop_id = _id(_cli(run, "create", "--name", LOOP_NAME, *settings))
+        loop_id = _id(_cli(run, "create", "--name", LOOP_NAME, *settings, project=project))
     if queue:
-        _cli(run, "run", loop_id, *pid)
+        _cli(run, "run", loop_id, *pid, project=project)
     return {"loop_id": loop_id, "created": found is None, "queued": queue}

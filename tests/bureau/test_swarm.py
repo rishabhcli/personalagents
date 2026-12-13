@@ -333,3 +333,32 @@ def test_a_failed_llm_call_can_be_retried_with_the_same_request_id(sw):
 
     asyncio.run(run())
     assert sw.row("SELECT used FROM teams WHERE id=?", team)[0] == used + 1, "a failed call must not use the allowance"
+
+
+def test_a_runaway_agent_query_does_not_stall_the_gateway(sw):
+    """Review #4: with broker work on the loop, the agent `sql` tool stalled every request for its whole timeout."""
+    import dataclasses
+
+    from personalagents.bureau import tools
+
+    s = dataclasses.replace(sw.s, sql_timeout_s=1.0)
+    state = GatewayState(sw.b, None, sw.b.world, None, s, None, Tracer.from_settings(s))
+    runaway = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c"
+
+    async def run():
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.05)
+                ticks += 1
+
+        t = asyncio.create_task(ticker())
+        out = await tools.dispatch(state, sw.agent(sw.lead), "sql", {"query": runaway})
+        t.cancel()
+        return out, ticks
+
+    out, ticks = asyncio.run(run())
+    assert not out["ok"], out
+    assert ticks >= 10, f"the event loop stalled while the query ran ({ticks} ticks in about 1 s)"

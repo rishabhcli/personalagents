@@ -14,6 +14,9 @@ def fake_cli(responses):
 
     def run(cmd, **kw):
         calls.append(cmd)
+        if "loops" in cmd:  # Loops need a user login: the project API key must be out of reach
+            assert "TRACEROOT_API_KEY" not in kw["env"] and kw["cwd"] != trace_loop.REPO_ROOT, kw.get("cwd")
+            assert cmd[cmd.index("--project") + 1] == "proj_1"
         if "traces" in cmd:
             body = responses.get("traces", {"data": [{"project_id": "proj_1"}]})
         else:
@@ -26,7 +29,7 @@ def fake_cli(responses):
 
 
 def test_creates_the_loop_once_from_the_versioned_prompt_and_queues_a_run():
-    run, calls = fake_cli({"list": {"data": []}, "create": {"data": {"id": "loop_1"}}})
+    run, calls = fake_cli({"list": {"data": []}, "create": {"loop": {"id": "loop_1", "name": "x"}}})
     out = trace_loop.ensure_loop(run=run, queue=True)
     assert out == {"loop_id": "loop_1", "created": True, "queued": True}
     create = next(c for c in calls if "create" in c)
@@ -42,7 +45,8 @@ def test_updates_an_existing_loop_instead_of_creating_another():
     run, calls = fake_cli({"list": {"data": [{"id": "loop_9", "name": trace_loop.LOOP_NAME}]}})
     out = trace_loop.ensure_loop(run=run, queue=False)
     assert out == {"loop_id": "loop_9", "created": False, "queued": False}
-    assert not any("create" in c for c in calls) and not any("run" in c[-2:] for c in calls)
+    subs = [c[c.index("loops") + 1] for c in calls if "loops" in c]
+    assert "create" not in subs and "run" not in subs, subs
     update = next(c for c in calls if "update" in c)
     assert "loop_9" in update and update[update.index("--instructions") + 1] == trace_loop.PROMPT.read_text()
     assert update[update.index("--project-id") + 1] == "proj_1"
