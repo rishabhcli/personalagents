@@ -1,0 +1,221 @@
+"""Notte browser pool for executor agents, plus the cloudflared quick-tunnel helpers.
+
+Each browser gets an unguessable capability string; the gateway's `/x/{cap}/s/{site}/...` proxy checks it
+via `agent_for_cap`. Viewer URLs carry a session-scoped JWT (not the API key), so they are safe to project.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import secrets
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+SESSION_OPTS: dict[str, Any] = {
+    "proxies": False,
+    "solve_captchas": False,
+    "idle_timeout_minutes": 10,
+    "max_duration_minutes": 15,
+}
+GOTO_RETRY_S = 30.0  # a fresh trycloudflare hostname may take a few seconds to resolve on Notte's side
+
+
+class BrowserCapExceeded(RuntimeError):
+    pass
+
+
+class NoBrowser(KeyError):
+    pass
+
+
+@dataclass
+class _Entry:
+    session: Any
+    session_id: str
+    viewer_url: str
+    cap: str
+    site: str
+
+
+def _default_client(settings: Any) -> Any:
+    from notte_sdk import NotteClient
+
+    return NotteClient(api_key=settings.notte_api_key, max_retries=0)  # surface cap errors, never retry POSTs
+
+
+class BrowserPool:
+    def __init__(self, settings: Any, public_base_url: str, *, client: Any = None, goto_retry_s: float = GOTO_RETRY_S):
+        self.settings = settings
+        self.public_base_url = public_base_url.rstrip("/")
+        self._client = client
+        self._goto_retry_s = goto_retry_s
+        self._entries: dict[str, _Entry] = {}
+        self._reserved: set[str] = set()  # agent ids whose session is starting (counts against the cap)
+        self._lock = threading.Lock()
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            self._client = _default_client(self.settings)
+        return self._client
+
+    # ------------------------------------------------------------------ capability mapping
+
+    def cap_for(self, agent_id: str) -> str | None:
+        e = self._entries.get(agent_id)
+        return e.cap if e else None
+
+    def agent_for_cap(self, cap: str) -> str | None:
+        for agent_id, e in list(self._entries.items()):
+            if secrets.compare_digest(e.cap, cap):
+                return agent_id
+        return None
+
+    def url_for(self, cap: str, site: str, path: str) -> str:
+        path = path if path.startswith("/") else "/" + path
+        return f"{self.public_base_url}/x/{cap}/s/{site}{path}"
+
+    def viewers(self) -> list[dict[str, str]]:
+        return [
+            {"agent_id": a, "viewer_url": e.viewer_url, "label": f"{a} @ {e.site}"}
+            for a, e in list(self._entries.items())
+        ]
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def open(self, agent_id: str, site: str, path: str = "/") -> dict[str, str]:
+        with self._lock:
+            if agent_id in self._entries or agent_id in self._reserved:
+                raise RuntimeError(f"agent {agent_id} already has a browser open")
+            if len(self._entries) + len(self._reserved) >= self.settings.max_browsers:
+                raise BrowserCapExceeded(f"browser cap reached ({self.settings.max_browsers} concurrent sessions)")
+            self._reserved.add(agent_id)
+        try:
+            entry = await asyncio.to_thread(self._start, site)
+            self._entries[agent_id] = entry
+        finally:
+            self._reserved.discard(agent_id)
+        try:
+            await asyncio.to_thread(self._goto, entry.session, self.url_for(entry.cap, site, path))
+        except Exception:
+            await self.close(agent_id)
+            raise
+        return {"session_id": entry.session_id, "viewer_url": entry.viewer_url}
+
+    def _start(self, site: str) -> _Entry:
+        session = self._get_client().Session(**SESSION_OPTS)
+        session.start()
+        try:
+            return _Entry(
+                session=session,
+                session_id=session.session_id,
+                viewer_url=session.status().viewer_url,
+                cap=secrets.token_urlsafe(24),
+                site=site,
+            )
+        except Exception:
+            self._stop_quietly(session)
+            raise
+
+    def _goto(self, session: Any, url: str) -> None:
+        """Navigate, retrying while the fresh tunnel hostname propagates (never resolve it locally)."""
+        from notte_sdk.actions import Goto
+
+        deadline = time.monotonic() + self._goto_retry_s
+        last = "goto failed"
+        while True:
+            try:
+                r = session.execute(Goto(url=url), raise_on_failure=False)
+                if getattr(r, "success", True):
+                    return
+                last = str(getattr(r, "message", "") or last)[:200]
+            except Exception as e:  # noqa: BLE001
+                last = f"{type(e).__name__}: {str(e)[:200]}"
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"could not load page: {last}")
+            time.sleep(1.0)
+
+    @staticmethod
+    def _stop_quietly(session: Any) -> None:
+        try:
+            session.stop()
+        except Exception:  # noqa: BLE001 - closing must never raise past the caller
+            pass
+
+    def _entry(self, agent_id: str) -> _Entry:
+        e = self._entries.get(agent_id)
+        if e is None:
+            raise NoBrowser(f"agent {agent_id} has no open browser")
+        return e
+
+    # ------------------------------------------------------------------ actions
+
+    async def act(self, agent_id: str, instruction: str) -> dict[str, Any]:
+        s = self._entry(agent_id).session
+        r = await asyncio.to_thread(s.act, instruction, raise_on_failure=False)
+        return {"success": bool(getattr(r, "success", False)), "message": str(getattr(r, "message", "") or "")[:2000]}
+
+    async def observe(self, agent_id: str) -> str:
+        s = self._entry(agent_id).session
+        obs = await asyncio.to_thread(s.observe)
+        space = getattr(obs, "space", None)
+        actions = space.description if space is not None and hasattr(space, "description") else ""
+        return f"url: {getattr(getattr(obs, 'metadata', None), 'url', '')}\n{actions}"[:6000]
+
+    async def scrape(self, agent_id: str) -> str:
+        s = self._entry(agent_id).session
+        out = await asyncio.to_thread(s.scrape)
+        return (out if isinstance(out, str) else getattr(out, "markdown", None) or str(out))[:6000]
+
+    async def close(self, agent_id: str) -> None:
+        e = self._entries.pop(agent_id, None)
+        if e is not None:
+            await asyncio.to_thread(self._stop_quietly, e.session)
+
+    async def close_all(self) -> None:
+        await asyncio.gather(*(self.close(a) for a in list(self._entries)))
+
+
+# ---------------------------------------------------------------------- cloudflared quick tunnel
+
+_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+
+def start_tunnel(port: int, timeout: float = 30.0) -> tuple[subprocess.Popen, str]:
+    """Start `cloudflared tunnel --url http://127.0.0.1:<port>` and return (process, public https URL)."""
+    proc = subprocess.Popen(
+        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    found: list[str] = []
+    ready = threading.Event()
+
+    def drain() -> None:  # keep reading so cloudflared never blocks on a full pipe
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            m = _TUNNEL_RE.search(line)
+            if m and not found:
+                found.append(m.group(0))
+                ready.set()
+        ready.set()  # EOF: process exited
+
+    threading.Thread(target=drain, daemon=True).start()
+    if not ready.wait(timeout) or not found:
+        stop_tunnel(proc)
+        raise RuntimeError("cloudflared did not print a trycloudflare URL (is it installed and online?)")
+    return proc, found[0]
+
+
+def stop_tunnel(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
