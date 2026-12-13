@@ -293,7 +293,7 @@ class EmailChannel:
         if e.sender != self._approver:
             self.rejected_senders += 1
             return False
-        if e.verified is False:
+        if e.verified is not True:  # fail closed: the live API always sends from_verified
             self.rejected_senders += 1
             return False
         return True
@@ -312,7 +312,12 @@ class EmailChannel:
                     self._seen.add(e.id)
                     if not self.accept(e):
                         continue
-                    full = await asyncio.to_thread(self._client.get_email, e.id)
+                    try:
+                        full = await asyncio.to_thread(self._client.get_email, e.id)
+                    except Exception as exc:  # transient: retry this reply on the next poll
+                        log.warning("email get failed: %s", type(exc).__name__)
+                        self._seen.discard(e.id)
+                        continue
                     text = _first_line(reply_top(full.body))
                     if text:
                         yield e.sender, text

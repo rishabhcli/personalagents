@@ -1,6 +1,5 @@
 import asyncio
 import json
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +65,37 @@ def test_reply_only_from_approver_and_after_send():
         assert await first_reply(ch) is None
         c.emails.append(mk("ok", APPROVER, body="YES 1234\n\nOn Sun, Kai wrote:\n> Reply YES 1234", t=112))
         assert await first_reply(ch) == (APPROVER, "YES 1234")
+
+    asyncio.run(run())
+
+
+def test_get_email_failure_is_retried_not_lost():
+    async def run():
+        c, clock = FakeClient(), [100.0]
+        ch = chan(c, clock)
+        await ch.send("Reply YES 7 to approve all.")
+        c.emails.append(mk("r", APPROVER, body="YES 7", t=120))
+        real, calls = c.get_email, [0]
+
+        def flaky(id):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise ConnectionError("boom")
+            return real(id)
+
+        c.get_email = flaky
+        assert await first_reply(ch, 1.0) == (APPROVER, "YES 7") and calls[0] == 2
+
+    asyncio.run(run())
+
+
+def test_unverified_sender_rejected_when_flag_missing():
+    async def run():
+        c, clock = FakeClient(), [100.0]
+        ch = chan(c, clock)
+        await ch.send("Reply YES 7 to approve all.")
+        c.emails.append(mk("n", APPROVER, body="YES 7", t=120, verified=None))
+        assert await first_reply(ch) is None
 
     asyncio.run(run())
 
@@ -196,7 +226,6 @@ def test_run_receipt_data(tmp_path):
     c.close()
     s, landed = ec.run_receipt_data(p)
     assert s["savings_cents"] == 1599 and landed[0]["confirmation"] == "CX-1" and landed[0]["label"] == "Streamly"
-    assert sqlite3  # noqa: B018
 
 
 @pytest.mark.slow
