@@ -155,7 +155,7 @@ def test_runs_are_sequential_and_outcome_stored():
         assert [e[1] for e in order if e[0] == "start"] == [1, 2, 3]
         assert order == [("start", 1, 0), ("end", 1), ("start", 2, 0), ("end", 2), ("start", 3, 0), ("end", 3)]
         argv = log[0][1]
-        assert argv[argv.index("--objective") + 1] == "one"
+        assert "--objective=one" in argv
         assert argv[argv.index("--size") + 1] == "stage" and "smol" in argv and "--lessons" in argv
         r = s.store.get(1)
         assert r["run_id"] == "bureau-small-1-20261213-115912"
@@ -304,7 +304,7 @@ def test_http_api_and_page(tmp_path):
         await blocked.wait()
 
     s = svc.Service(svc.ServiceConfig(db_path=str(tmp_path / "service.db")), runner=hang)
-    with TestClient(svc.create_app(s)) as c:
+    with TestClient(svc.create_app(s), base_url="http://localhost:8800") as c:
         page = c.get("/")
         assert page.status_code == 200 and "BUREAU LIVE" in page.text and "/api/events" in page.text
         assert "http://" not in page.text.replace("http://127.0.0.1:8790/", "").replace("http://www.w3.org", "")
@@ -345,3 +345,80 @@ def test_no_full_sender_stored(tmp_path):
 )
 def test_is_approval_shaped(text, expected):
     assert svc.is_approval_shaped(text) is expected
+
+
+def test_post_csrf_guards(tmp_path):
+    async def hang(req, argv, cb):
+        await asyncio.Event().wait()
+
+    s = svc.Service(
+        svc.ServiceConfig(db_path=str(tmp_path / "c.db"), public_url="https://bureau.example.org/"), runner=hang
+    )
+    with TestClient(svc.create_app(s), base_url="http://localhost:8800") as c:
+        body = json.dumps({"text": "x"})
+        # a CORS-"simple" text/plain POST is refused
+        assert c.post("/api/requests", content=body, headers={"Content-Type": "text/plain"}).status_code == 415
+        assert c.post("/api/requests", content=body).status_code == 415
+        evil = {"Origin": "https://evil.example"}
+        assert c.post("/api/requests", json={"text": "x"}, headers=evil).status_code == 403
+        assert c.post("/api/requests", json={"text": "x"}, headers={"Host": "evil.example"}).status_code == 403
+        assert s.store.list() == []
+        assert (
+            c.post("/api/requests", json={"text": "ok"}, headers={"Origin": "http://localhost:8800"}).status_code == 202
+        )
+        assert (
+            c.post("/api/requests", json={"text": "ok2"}, headers={"Origin": "https://bureau.example.org"}).status_code
+            == 202
+        )
+
+
+def test_loops_survive_exceptions():
+    async def go():
+        ph = FakePhoton()
+        s = make(ok_runner(), photon=ph, email=FakeEmailClient())
+        s.loop_retry_s = 0.01
+        n = {"c": 0}
+        real_submit = s.submit
+
+        async def flaky(channel, sender, text, external_id=None):
+            n["c"] += 1
+            if n["c"] == 1:
+                raise RuntimeError("boom")
+            return await real_submit(channel, sender, text, external_id)
+
+        s.submit = flaky
+        await s.start()
+        ph.handle_event(photon_event("first (lost to the error)"))
+        await asyncio.sleep(0.1)
+        ph.handle_event(photon_event("second"))
+        await asyncio.sleep(0.3)
+        assert [r["text"] for r in s.store.list()] == ["second"]
+        assert not any(t.done() for t in s._tasks)
+        await s.stop()
+
+    asyncio.run(go())
+
+
+def test_dash_objective_is_one_argv_token():
+    s = make()
+    argv = s.build_argv({"id": 1, "text": "--help me cancel"})
+    assert "--objective=--help me cancel" in argv and "--help me cancel" not in argv
+
+
+def test_crash_keeps_announced_run_id():
+    async def go():
+        async def runner(req, argv, cb):
+            cb("bureau-small-1-20261213-115912")
+            raise RuntimeError("boom")
+
+        s = make(runner)
+        await s.start()
+        await s.submit("ui", None, "a")
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if s.active is None and s.store.count("failed"):
+                break
+        await s.stop()
+        assert s.store.get(1)["run_id"] == "bureau-small-1-20261213-115912"
+
+    asyncio.run(go())

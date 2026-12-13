@@ -299,6 +299,7 @@ class ServiceConfig:
     db_path: str = "runs/service.db"
     runs_dir: str = "runs"
     extra_run_args: list[str] = field(default_factory=list)
+    allowed_hosts: list[str] = field(default_factory=list)
 
 
 class Service:
@@ -328,7 +329,24 @@ class Service:
         self._tasks: list[asyncio.Task] = []
         self._email_since = now()
         self.stopping = False
+        self.loop_retry_s = 1.0
+        self._reply_tasks: set[asyncio.Task] = set()
         self.replies_sent: list[tuple[int, str, str]] = []  # (request id, kind, text) — for tests and the audit
+
+    def host_allowed(self, host: str | None, origin: str | None) -> bool:
+        """CSRF guard: Host and (when sent) Origin must be localhost, 127.0.0.1, [::1] or the public URL's host."""
+        from urllib.parse import urlsplit
+
+        ok = {"localhost", "127.0.0.1", "::1", *self.cfg.allowed_hosts}
+        if self.cfg.public_url:
+            ok.add(urlsplit(self.cfg.public_url).hostname or "")
+
+        def name(v: str, scheme: bool) -> str | None:
+            return urlsplit(v if scheme else f"//{v}").hostname
+
+        if not host or name(host, False) not in ok:
+            return False
+        return origin is None or (name(origin, True) in ok)
 
     # -- URLs and status
     @property
@@ -394,8 +412,14 @@ class Service:
         assert self.photon is not None
         phone = getattr(self.settings, "approver_phone", None)
         while not self.stopping:
-            text = await self.photon.next_objective()
-            await self.submit("imessage", phone, text)
+            try:
+                text = await self.photon.next_objective()
+                await self.submit("imessage", phone, text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # one bad message must not end iMessage intake for the rest of the demo
+                log.warning("photon loop error: %s", type(e).__name__)
+                await asyncio.sleep(self.loop_retry_s)
 
     async def poll_email_once(self) -> int:
         """One Primitive poll; returns how many new requests were queued."""
@@ -421,7 +445,12 @@ class Service:
 
     async def _email_loop(self) -> None:
         while not self.stopping:
-            await self.poll_email_once()
+            try:
+                await self.poll_email_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("email loop error: %s", type(e).__name__)
             await asyncio.sleep(EMAIL_POLL_S)
 
     # -- replies (at most MAX_REPLIES per request, enforced in the store)
@@ -454,8 +483,7 @@ class Service:
             "-m",
             "personalagents.bureau.cli",
             "run",
-            "--objective",
-            req["text"],
+            f"--objective={req['text']}",  # one token: text starting with '-' must not be parsed as a flag
             "--size",
             c.size,
             "--sandbox",
@@ -481,7 +509,9 @@ class Service:
             announced.append(run_id)
             self.active["run_id"] = run_id
             self._emit_request(self.store.update(rid, run_id=run_id))
-            loop.create_task(self._reply(req, "start", f"Working on it: {run_id}"))
+            t = loop.create_task(self._reply(req, "start", f"Working on it: {run_id}"))
+            self._reply_tasks.add(t)  # keep a reference so it is not garbage collected mid-send
+            t.add_done_callback(self._reply_tasks.discard)
 
         result: RunResult | None = None
         outcome: dict[str, Any]
@@ -497,13 +527,14 @@ class Service:
             raise
         except Exception as e:  # a broken runner must not stop the queue
             log.exception("run for #%s crashed", rid)
-            outcome, run_id, ok = {"status": f"crashed: {type(e).__name__}", "landed": 0}, None, False
+            outcome = {"status": f"crashed: {type(e).__name__}", "landed": 0}
+            run_id, ok = (announced[0] if announced else None), False
         updated = self.store.update(rid, status="done" if ok else "failed", run_id=run_id, outcome=outcome)
         self.last = {"request_id": rid, "run_id": run_id, "outcome": outcome, "finished_at": self.now()}
         self.active = None
         self._emit_request(updated)
-        # the "Working on it" reply is spawned as a task; let it settle so the finish line is third, not racing
-        await asyncio.sleep(0)
+        if self._reply_tasks:  # the start reply must be out before the finish reply
+            await asyncio.gather(*list(self._reply_tasks), return_exceptions=True)
         await self._reply(req, "finish", outcome_line(outcome))
 
     async def _receipt_figures(self, parsed: dict[str, Any]) -> dict[str, Any]:
@@ -585,6 +616,10 @@ def create_app(service: Service):
 
     @app.post("/api/requests")
     async def new_request(request: Request) -> JSONResponse:
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(415, "Content-Type must be application/json")  # forces a CORS preflight we never answer
+        if not service.host_allowed(request.headers.get("host"), request.headers.get("origin")):
+            raise HTTPException(403, "origin not allowed")
         try:
             body = await request.json()
         except ValueError:
