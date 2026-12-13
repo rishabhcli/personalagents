@@ -5,7 +5,7 @@ MODEL ?= openai/gpt-6.3-astra
 TASK ?= pay-rent
 LOAD_ENV := set -a; [ -f .env ] && . ./.env; set +a;
 
-.PHONY: help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
+.PHONY: swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -54,3 +54,20 @@ signals: ## open traceroot signals (recurring failures found by Loops)
 clean-vms: ## stop and delete all local smol machines
 	smolvm machine ls 2>/dev/null || true
 	@echo "delete one with: smolvm machine delete --name <name> --force"
+
+BUREAU = uv run python -m personalagents.bureau.cli
+
+swarm: ## Bureau swarm run (make swarm SIZE=small SANDBOX=host APPROVAL=ui)
+	$(BUREAU) run --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval $${APPROVAL:-ui}
+
+world: ## generate + serve the Bureau world (make world SIZE=small)
+	$(BUREAU) world gen --size $${SIZE:-small}
+
+ui: ## static Mission Control; open http://localhost:8799/index.html?demo=1
+	python3 -m http.server 8799 --directory src/personalagents/bureau/ui
+
+bench: ## Bureau bench run
+	@echo "coming in Task 12"
+
+eval: ## Bureau eval run
+	@echo "coming in Task 13"

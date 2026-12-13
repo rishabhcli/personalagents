@@ -1,0 +1,199 @@
+"""Wires one Bureau run: world + broker + gateway (uvicorn) + sandbox + scheduler. Used by `bureau run`."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from personalagents.bureau.scheduler import Scheduler
+from personalagents.bureau.settings import BureauSettings
+
+log = logging.getLogger("bureau.runner")
+
+DEADLINES_S = {"small": 300.0, "stage": 150.0, "full": 900.0}
+
+
+class AutoChannel:
+    """Eval-mode approver: answers `YES <code>` for the pending batch. Every use is labelled in the events."""
+
+    name = "auto"
+
+    def __init__(self, broker: Any):
+        self.broker = broker
+        self._sent = asyncio.Event()
+
+    def drain(self) -> None:
+        self._sent.clear()
+
+    async def send(self, text: str) -> None:
+        self.broker.emit("note", body="AUTO-APPROVE (eval mode): no human in the loop", channel="auto")
+        self._sent.set()
+
+    async def replies(self) -> AsyncIterator[tuple[str, str]]:
+        await self._sent.wait()
+        row = self.broker.conn.execute(
+            "SELECT code FROM approvals WHERE status = 'pending' ORDER BY id DESC"
+        ).fetchone()
+        if row is not None:
+            yield ("auto", f"YES {row[0]}")
+        await asyncio.Event().wait()
+
+
+def make_ledger(broker: Any):
+    cols = (
+        "agent_id",
+        "role",
+        "provider",
+        "model",
+        "tokens_in",
+        "tokens_cached",
+        "tokens_out",
+        "cost_usd",
+        "latency_ms",
+    )
+
+    def ledger(row: dict) -> None:
+        with broker._lock, broker.conn:
+            broker.conn.execute(
+                f"INSERT INTO llm_usage({', '.join(cols)}, created_at) VALUES ({', '.join('?' * len(cols))}, ?)",
+                (*(row.get(c) for c in cols), time.time()),
+            )
+
+    def spent_usd(scope: str) -> float:
+        r = broker.conn.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM llm_usage WHERE provider LIKE 'openai%'")
+        return float(r.fetchone()[0])
+
+    return ledger, spent_usd
+
+
+async def run_bureau(
+    objective: str | None,
+    *,
+    size: str = "small",
+    sandbox: str = "host",
+    approval: str = "ui",
+    eval_mode: bool = False,
+    tunnel: bool = False,
+    seed: int = 1,
+    deadline_s: float | None = None,
+    run_dir: str | Path | None = None,
+    settings: BureauSettings | None = None,
+    llm: Any = None,
+) -> dict:
+    import uvicorn
+    import yaml
+
+    from personalagents.bureau import db
+    from personalagents.bureau.approval import ApprovalService, PhotonChannel, UIChannel
+    from personalagents.bureau.broker import Broker
+    from personalagents.bureau.gateway import GatewayState, create_app
+    from personalagents.bureau.llm import LLMRouter
+    from personalagents.bureau.tracing import Tracer
+    from personalagents.bureau.world import generate, serve
+
+    s = settings or BureauSettings.from_env()
+    s = replace(s, sandbox=sandbox, run_mode="eval" if eval_mode else size)
+    run_dir = Path(run_dir or Path("runs") / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    scenario, key = generate.generate(seed, size)
+    scenario_path = run_dir / "scenario.yaml"
+    scenario_path.write_text(yaml.safe_dump(scenario))
+    (run_dir / "answer_key.json").write_text(json.dumps(key, indent=2))
+    objective = objective or key["objective"]
+    world = serve.WorldClient(scenario_path, run_dir / "world.db")
+
+    conn = db.connect(run_dir / "bureau.db")
+    db.init(conn)
+    broker = Broker(conn, cap_cents=key.get("cap_cents", s.cap_cents), do_not_touch=key.get("do_not_touch", []))
+    ledger, spent = make_ledger(broker)
+    llm = llm or LLMRouter(s, ledger, spent)
+    tracer = Tracer.from_settings(s)
+
+    channels: list[Any] = [UIChannel()]
+    photon = None
+    if approval == "photon":
+        photon = PhotonChannel(s)
+        channels = [photon, *channels]
+    elif approval == "auto":
+        if not eval_mode:
+            raise SystemExit("--approval auto is only allowed with --eval")
+        channels = [AutoChannel(broker)]
+    approvals = ApprovalService(broker, channels)
+
+    sb: Any
+    identity = None
+    if sandbox == "smol":
+        from personalagents.bureau.smol_sandbox import SmolSandbox
+
+        sb = SmolSandbox(s, run_dir)
+        await sb.start()
+        identity = sb.identity_for_port
+    else:
+        from personalagents.bureau.sandbox import HostSandbox
+
+        sb = HostSandbox(run_dir)
+
+    tunnel_proc = None
+    browser = None
+    if tunnel:
+        from personalagents.bureau import browser as browser_mod
+
+        tunnel_proc, url = browser_mod.start_tunnel(s.gateway_port)
+        s = replace(s, public_base_url=url)
+        browser = browser_mod.BrowserPool(s, url)
+        if hasattr(llm, "settings"):
+            llm.settings = s
+
+    state = GatewayState(broker, llm, world, approvals, s, browser, tracer, identity_for_port=identity)
+    app = create_app(state)
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=s.gateway_host, port=s.gateway_port, log_level="warning", lifespan="on")
+    )
+    server_task = asyncio.create_task(server.serve())
+    while not server.started:
+        if server_task.done():
+            server_task.result()
+        await asyncio.sleep(0.05)
+    gateway_url = f"http://{s.gateway_host}:{s.gateway_port}"
+
+    deadline = deadline_s or DEADLINES_S.get(size, 300.0)
+    sched = Scheduler(
+        broker,
+        sb,
+        s,
+        approvals,
+        gateway_url,
+        budget_exceeded=lambda: spent("openai_run") >= s.run_ceiling_usd,
+    )
+    if hasattr(state, "on_stop"):
+        state.on_stop = lambda: sched.stop("user")
+    if photon is not None:
+        await photon.start()
+        photon.run_active = True
+    tracer.start_run("run", objective)
+    try:
+        summary = await sched.run(objective, {"cap_cents": key.get("cap_cents", s.cap_cents)}, deadline)
+    finally:
+        if photon is not None:
+            photon.run_active = False
+            with contextlib.suppress(Exception):
+                await photon.stop()
+        await sb.shutdown()
+        if browser is not None:
+            await browser.close_all()
+        if tunnel_proc is not None:
+            browser_mod.stop_tunnel(tunnel_proc)
+        server.should_exit = True
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(server_task, 10)
+        tracer.flush()
+    summary["run_dir"] = str(run_dir)
+    return summary

@@ -1,0 +1,125 @@
+"""End to end with no model: real gateway (uvicorn), real world, HostSandbox subprocesses, scripted LLM."""
+
+import asyncio
+import json
+import re
+import socket
+
+import httpx
+import pytest
+
+from personalagents.bureau.runner import run_bureau
+from personalagents.bureau.settings import BureauSettings
+from personalagents.bureau.world import truth
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+def call(name: str, **args) -> dict:
+    return {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+    ]}  # fmt: skip
+
+
+class ScriptedLLM:
+    """Plays every role from a fixed script. Position in a conversation = number of tool results so far."""
+
+    def __init__(self):
+        self.lead_turns = 0
+
+    async def chat(self, agent_id: str, role: str, messages: list[dict], tools: list[dict]) -> dict:
+        n = sum(1 for m in messages if m.get("role") == "tool")
+        brief = messages[1]["content"]
+        if role == "lead":
+            self.lead_turns += 1
+            if "HEARTBEAT" in brief or n > 0:
+                return call("finish", result="delegated")
+            root = re.search(r"\bt1\b", brief) and "t1"
+            items = [
+                {
+                    "title": "streamly",
+                    "goal": "decide streamly",
+                    "kind": "item",
+                    "contract": {"type": "page_matches", "site": "streamly", "path": "/", "regex": "Cancelled"},
+                },
+                {"title": "tunewave", "goal": "decide tunewave", "kind": "item"},
+            ]
+            return call("delegate", parent_id=root or "t1", subtasks=items)
+        if role == "helper":
+            if "streamly" in brief and n == 0:
+                payload = {"form": {}, "amount_cents": 0, "monthly_cents": 1599, "label": "Streamly"}
+                return call(
+                    "propose_commit", action="cancel", site="streamly", method="POST", path="/cancel/confirm",
+                    payload=payload,
+                )  # fmt: skip
+            return call("finish", result="keep" if "tunewave" in brief else "proposed cancel")
+        if role == "executor":
+            if n == 0:
+                return call("http_post", site="streamly", path="/cancel/confirm", form={})
+            if n == 1:
+                conf = re.search(r"BL-[A-Z0-9]{6}", messages[-1]["content"])
+                return call(
+                    "report_executed", ok=True, confirmation=conf.group(0) if conf else "", path="/cancel/confirm"
+                )
+            return call("finish", result="executed")
+        if role == "verifier":
+            if n == 0:
+                cid = re.search(r'"id": "(c\d+)"', brief).group(1)
+                return call("verify", commit_id=cid, evidence={})
+            return call("finish", result="verified")
+        return call("finish", result="?")
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def approver(port: int, stop: asyncio.Event) -> None:
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5) as c:
+        while not stop.is_set():
+            try:
+                st = (await c.get("/v1/state")).json()
+                ap = st.get("approval")
+                if ap and ap["status"] == "pending" and ap.get("code"):
+                    code = str(ap["code"]).split()[0]
+                    await c.post("/v1/approve", json={"batch_id": ap["id"], "code": code})
+                    return
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(0.3)
+
+
+@pytest.mark.anyio
+async def test_scripted_swarm_lands_one_cancel(tmp_path):
+    port = free_port()
+    settings = BureauSettings(gateway_port=port, max_agents_alive=8, max_vms=8)
+    stop = asyncio.Event()
+    task = asyncio.create_task(approver(port, stop))
+    try:
+        summary = await run_bureau(
+            None,
+            size="small",
+            sandbox="host",
+            approval="ui",
+            run_dir=tmp_path,
+            deadline_s=90,
+            settings=settings,
+            llm=ScriptedLLM(),
+        )
+    finally:
+        stop.set()
+        await task
+    assert summary["status"] == "done", summary
+    assert summary["landed"] == 1
+    assert summary["batches"] == {"approved": 1}
+    key = json.loads((tmp_path / "answer_key.json").read_text())
+    g = truth.grade(tmp_path / "world.db", tmp_path / "bureau.db", key)
+    by = {i["id"]: i for i in g["items"]}
+    assert by["sub_streamly"]["correct"] and by["sub_streamly"]["actual"] == "cancel"
+    assert g["mutations"] == 1
+    assert g["verifier_accuracy"] == 1.0

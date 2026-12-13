@@ -1,0 +1,301 @@
+"""The heartbeat of a run. Every 0.5 s it reaps leases, spawns agents to match open work, triggers the one
+batched human approval, and ends the run.
+
+Agents are never told what to do here: the scheduler only makes sure enough of them exist. Helpers claim
+open tasks themselves; executors and verifiers get their single commit through `agents.commit_id`, which
+the gateway's `/v1/agent/next` reads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+from personalagents.bureau.sandbox import Sandbox
+from personalagents.bureau.settings import BureauSettings
+
+log = logging.getLogger("bureau.scheduler")
+
+TICK_S = 0.5
+APPROVAL_LEAD_S = 60.0  # ask for approval at the latest this long before the deadline
+APPROVAL_RETRY_S = 10.0  # after a failed send, wait this long before asking again
+CLOSE_HOLD_S = 3.0  # all work final for this long before the objective is marked verified
+TERMINAL = ("done", "failed", "killed")
+
+
+class Scheduler:
+    def __init__(
+        self,
+        broker: Any,
+        sandbox: Sandbox,
+        settings: BureauSettings,
+        approvals: Any,
+        gateway_url: str,
+        now: Callable[[], float] = time.time,
+        budget_exceeded: Callable[[], bool] | None = None,
+    ):
+        self.broker = broker
+        self.sandbox = sandbox
+        self.settings = settings
+        self.approvals = approvals
+        self.gateway_url = gateway_url
+        self.now = now
+        self.budget_exceeded = budget_exceeded
+        self.run_id: str | None = None
+        self.root_id: str | None = None
+        self.lead_id: str | None = None
+        self.started_at = 0.0
+        self.deadline = 0.0
+        self._stop_reason: str | None = None
+        self._quiet_since: float | None = None
+        self._approval: asyncio.Task | None = None
+        self._approval_retry_at = 0.0
+        self._executor_for: set[str] = set()  # commit ids that already got an executor
+        self._verifier_for: set[str] = set()  # commit ids that already got a verifier
+
+    # ------------------------------------------------------------------ control
+
+    def stop(self, reason: str) -> None:
+        """End the run at the next tick ("budget" when an LLM ceiling is hit, "user" for a global stop)."""
+        if self._stop_reason is None:
+            self._stop_reason = reason
+
+    # ------------------------------------------------------------------ db helpers
+
+    def _rows(self, sql: str, params: tuple = ()) -> list[Any]:
+        return self.broker.conn.execute(sql, params).fetchall()
+
+    def _count(self, sql: str, params: tuple = ()) -> int:
+        return int(self.broker.conn.execute(sql, params).fetchone()[0] or 0)
+
+    # ------------------------------------------------------------------ run
+
+    async def run(self, objective: str, rules: dict, deadline_s: float) -> dict:
+        self.started_at = self.now()
+        self.deadline = self.started_at + deadline_s
+        self.run_id = self._start_run(objective, rules)
+        self.root_id = self.broker.create_task(objective[:120], objective, "objective", contract=rules.get("contract"))
+        self.lead_id = await self._spawn("lead")
+        status: str | None = None
+        try:
+            while True:
+                try:
+                    await self.tick()
+                except Exception:  # one bad tick must not end the run
+                    log.exception("scheduler tick failed")
+                status = self._end_status()
+                if status is not None:
+                    break
+                await asyncio.sleep(TICK_S)
+        finally:
+            await self._cancel_approval()
+        return self._finish_run(status or "stopped: error")
+
+    async def tick(self) -> None:
+        if self.budget_exceeded is not None and self.budget_exceeded():
+            self.stop("budget")
+        self.broker.reap_expired()
+        await self._spawn_helpers()
+        await self._spawn_for_commits("approved", "executor", self._executor_for)
+        await self._spawn_for_commits("executed", "verifier", self._verifier_for)
+        self._maybe_request_approval()
+        self._maybe_close_root()
+
+    def _end_status(self) -> str | None:
+        if self.root_id is not None:
+            row = self._rows("SELECT status FROM tasks WHERE id = ?", (self.root_id,))
+            if row and row[0][0] == "verified":
+                return "done"
+        if self._stop_reason is not None:
+            return f"stopped: {self._stop_reason}"
+        if self.now() >= self.deadline:
+            return "stopped: deadline"
+        return None
+
+    # ------------------------------------------------------------------ spawning
+
+    def _room(self) -> int:
+        alive = self.sandbox.alive()
+        return max(0, min(self.settings.max_agents_alive - alive, self.settings.max_vms - alive))
+
+    def claimable_open(self) -> int:
+        """Open non-objective tasks whose blockers have all verified (what `Broker.claim` can hand out)."""
+        return self._count(
+            "SELECT COUNT(*) FROM tasks t WHERE t.status = 'open' AND t.kind != 'objective' AND NOT EXISTS ("
+            " SELECT 1 FROM deps d JOIN tasks b ON b.id = d.blocked_by WHERE d.task_id = t.id"
+            " AND b.status != 'verified')"
+        )
+
+    def waiting_helpers(self) -> int:
+        """Helpers alive but holding no task. Agents whose process died without reporting are subtracted."""
+        waiting = self._count("SELECT COUNT(*) FROM agents WHERE role = 'helper' AND status IN ('starting', 'idle')")
+        live_rows = self._count(f"SELECT COUNT(*) FROM agents WHERE status NOT IN {TERMINAL}")
+        ghosts = max(0, live_rows - self.sandbox.alive())
+        return max(0, waiting - ghosts)
+
+    async def _spawn_helpers(self) -> None:
+        n = min(self.claimable_open() - self.waiting_helpers(), self._room())
+        if n > 0:
+            await asyncio.gather(*(self._spawn("helper", parent_id=self.lead_id) for _ in range(n)))
+
+    def _browser_room(self) -> int:
+        if self.settings.executor_mode != "browser":
+            return 1 << 30
+        busy = self._count(
+            f"SELECT COUNT(*) FROM agents WHERE role IN ('executor', 'verifier') AND status NOT IN {TERMINAL}"
+        )
+        return max(0, self.settings.max_browsers - busy)
+
+    async def _spawn_for_commits(self, status: str, role: str, done: set[str]) -> None:
+        """One executor per approved commit, one verifier per executed commit; never a second one."""
+        rows = self._rows("SELECT id, proposer_id FROM commits WHERE status = ? ORDER BY created_at, id", (status,))
+        todo = [r for r in rows if r[0] not in done][: min(self._room(), self._browser_room())]
+        for commit_id, _ in todo:
+            done.add(commit_id)
+        await asyncio.gather(*(self._spawn(role, parent_id=proposer, commit_id=cid) for cid, proposer in todo))
+
+    async def _spawn(self, role: str, parent_id: str | None = None, commit_id: str | None = None) -> str:
+        b = self.broker
+        agent_id, token = b.register_agent(role, parent_id, self.settings.model_for(role))
+        if commit_id is not None:
+            self._set_agent(agent_id, commit_id=commit_id)  # before the process asks for its assignment
+        try:
+            vm = await self.sandbox.spawn(agent_id, token, self.gateway_url)
+        except Exception as e:
+            log.warning("spawn %s %s failed: %s", role, agent_id, type(e).__name__)
+            self._set_agent(agent_id, status="failed")
+            return agent_id
+        self._set_agent(agent_id, vm=vm)
+        b.emit("agent.spawned", agent_id=agent_id, role=role, vm=vm, commit_id=commit_id, parent_id=parent_id)
+        return agent_id
+
+    def _set_agent(self, agent_id: str, **cols: Any) -> None:
+        cols["updated_at"] = self.now()
+        sets = ", ".join(f"{k} = ?" for k in cols)
+        with self.broker._lock, self.broker.conn:
+            self.broker.conn.execute(f"UPDATE agents SET {sets} WHERE id = ?", (*cols.values(), agent_id))
+
+    # ------------------------------------------------------------------ completion
+
+    def _all_work_finished(self) -> bool:
+        return bool(
+            self._count("SELECT COUNT(*) FROM tasks WHERE kind != 'objective'")
+            and not self._count(
+                "SELECT COUNT(*) FROM tasks WHERE kind != 'objective' AND status IN ('open','claimed','blocked')"
+            )
+            and not self._count(
+                "SELECT COUNT(*) FROM commits"
+                " WHERE status IN ('proposed','awaiting_approval','approved','executing','executed')"
+            )
+            and not self._count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'")
+        )
+
+    def _maybe_close_root(self) -> None:
+        """Nothing else marks the objective verified: do it once every task and commit has reached a final state
+        and stayed there for CLOSE_HOLD_S (the lead may still be about to delegate a second wave)."""
+        if self.root_id is None:
+            return
+        if not self._all_work_finished():
+            self._quiet_since = None
+            return
+        if self._quiet_since is None:
+            self._quiet_since = self.now()
+            return
+        if self.now() - self._quiet_since < CLOSE_HOLD_S:
+            return
+        with self.broker._lock, self.broker.conn:
+            self.broker._set_task(self.root_id, "verified")
+
+    # ------------------------------------------------------------------ approval
+
+    def settled(self) -> bool:
+        """Investigation has settled: no open or claimed area or item task is left."""
+        return not self._count(
+            "SELECT COUNT(*) FROM tasks WHERE kind IN ('item', 'area') AND status IN ('open', 'claimed')"
+        )
+
+    def _maybe_request_approval(self) -> None:
+        if self.approvals is None or (self._approval is not None and not self._approval.done()):
+            return
+        if self.now() < self._approval_retry_at:
+            return
+        if not self._count("SELECT COUNT(*) FROM commits WHERE status = 'awaiting_approval'"):
+            return
+        if self._count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'"):
+            return  # one batch at a time (the lead may have asked already)
+        if not self.settled() and self.now() < self.deadline - APPROVAL_LEAD_S:
+            return
+        timeout_s = max(self.deadline - self.now(), 5.0)
+        self._approval = asyncio.create_task(self.approvals.request_and_wait(timeout_s))
+        self._approval.add_done_callback(self._approval_done)
+
+    def _approval_done(self, task: asyncio.Task) -> None:
+        if task.cancelled() or task.exception() is None:
+            return
+        log.warning("approval failed: %s", task.exception())
+        self._approval_retry_at = self.now() + APPROVAL_RETRY_S
+        self._expire_pending()
+
+    def _expire_pending(self) -> None:
+        for (batch_id,) in self._rows("SELECT id FROM approvals WHERE status = 'pending'"):
+            self.broker.expire_batch(batch_id)
+
+    async def _cancel_approval(self) -> None:
+        if self._approval is not None and not self._approval.done():
+            self._approval.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._approval
+        self._expire_pending()
+
+    # ------------------------------------------------------------------ run rows and summary
+
+    def _start_run(self, objective: str, rules: dict) -> str:
+        b = self.broker
+        n = self._count("SELECT COUNT(*) FROM runs") + 1
+        run_id = f"run{n}"
+        with b._lock, b.conn:
+            b.conn.execute(
+                "INSERT INTO runs(id, objective, mode, started_at, status, config_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, objective, self.settings.run_mode, self.started_at, "running", json.dumps(rules, default=str)),
+            )
+        b.emit("run.started", run_id=run_id, objective=objective, mode=self.settings.run_mode)
+        return run_id
+
+    def _finish_run(self, status: str) -> dict:
+        b = self.broker
+        ended = self.now()
+        with b._lock, b.conn:
+            b.conn.execute(
+                "UPDATE runs SET status = ?, ended_at = ? WHERE id = ?",
+                ("done" if status == "done" else "stopped", ended, self.run_id),
+            )
+        summary = self.summary(status, ended)
+        b.emit("run.finished", **summary)
+        return summary
+
+    def summary(self, status: str, ended: float | None = None) -> dict:
+        def by(sql: str) -> dict[str, int]:
+            return {k: int(v) for k, v in self._rows(sql)}
+
+        spend = self._rows(
+            "SELECT COALESCE(SUM(CASE WHEN provider LIKE 'openai%' THEN cost_usd END), 0),"
+            " COALESCE(SUM(CASE WHEN provider NOT LIKE 'openai%' THEN cost_usd END), 0) FROM llm_usage"
+        )[0]
+        return {
+            "run_id": self.run_id,
+            "status": status,
+            "elapsed_s": round((ended if ended is not None else self.now()) - self.started_at, 1),
+            "agents_total": self._count("SELECT COUNT(*) FROM agents"),
+            "agents_by_role": by("SELECT role, COUNT(*) FROM agents GROUP BY role"),
+            "tasks_by_status": by("SELECT status, COUNT(*) FROM tasks GROUP BY status"),
+            "commits_by_status": by("SELECT status, COUNT(*) FROM commits GROUP BY status"),
+            "batches": by("SELECT status, COUNT(*) FROM approvals GROUP BY status"),
+            "landed": self._count("SELECT COUNT(*) FROM landed"),
+            "openai_usd": round(float(spend[0]), 4),
+            "bedrock_usd": round(float(spend[1]), 4),
+        }
