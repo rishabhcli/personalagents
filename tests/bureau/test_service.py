@@ -311,7 +311,8 @@ def test_http_api_and_page(tmp_path):
     s = svc.Service(svc.ServiceConfig(db_path=str(tmp_path / "service.db")), runner=hang)
     with TestClient(svc.create_app(s), base_url="http://localhost:8800") as c:
         page = c.get("/")
-        assert page.status_code == 200 and "BUREAU LIVE" in page.text and "/api/events" in page.text
+        assert page.status_code == 200
+        assert "<title>Beehive Bureau Live</title>" in page.text and "/api/events" in page.text
         assert "http://" not in page.text.replace("http://127.0.0.1:8790/", "").replace("http://www.w3.org", "")
         assert c.post("/api/requests", json={"text": "cancel unused subscriptions"}).status_code == 405
         assert not s.store.list()

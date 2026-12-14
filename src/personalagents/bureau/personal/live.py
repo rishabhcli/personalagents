@@ -35,7 +35,7 @@ def _bill_candidates(notes: list[memory.Note]) -> list[memory.Note]:
 
 
 class Job:
-    def __init__(self, goal: str, run_id: str | None = None):
+    def __init__(self, goal: str, run_id: str | None = None, *, browser_limit: int | None = None):
         self.run_id = run_id
         self.kind = classify(goal)
         self.goal = goal
@@ -48,8 +48,9 @@ class Job:
         self.steps = []
         self.frame_no = 0
         self.frames: dict[int, bytes] = {}
+        self.browser_limit = browser_limit
         self.captures: dict[int, int] = {}
-        self.page = self.pages = 0
+        self.browsers: dict[int, dict] = {}
         self.browsing = False
         self.phone_reply = ""
         self.team = None
@@ -71,17 +72,10 @@ class Job:
             "review": self.team.digest if self.team else "",
             "review_problem": self.team.problem if self.team else "",
             "browsers": [
-                {
-                    "agent_id": "browser",
-                    "frame": self.frame_no,
-                    "page": self.page,
-                    "total": self.pages,
-                    "live": self.browsing,
-                    "captures": self.captures.copy(),
-                }
-            ]
-            if self.browsing or self.frames
-            else [],
+                {**browser, "captures": browser["captures"].copy()}
+                for browser in self.browsers.values()
+                if browser["live"] or browser["captures"]
+            ],
             "has_result": self.result is not None,
         }
 
@@ -235,34 +229,61 @@ class Job:
                 step("Evidence", "Using the latest verified issue and pull request summaries.", "failed")
         checked = []
         expected = 0
-        from .public_check import check, targets
+        from .public_check import capacity, check, targets
 
         pages = items if not notice and not plan.follow and plan.scope == "all" and not plan.number else picks
-        if not plan.api_only and (expected := len(targets(pages))):
-            self.browsing, self.pages = True, expected
-            step("Browser", "Opening the public pull requests in Notte.", machine="Notte cloud")
+        if not plan.api_only and (limit := capacity(self.browser_limit)) and (expected := len(targets(pages))):
+            self.browsing = True
+            step("Browser", "Checking public pull requests in Notte.", machine="Notte cloud")
+            recent: dict[int, list[int]] = {}
+            last_notification = 0.0
 
-            def progress(n, total):
-                self.page = n + 1
-                step(
-                    "Browser",
-                    f"Checking public pull request {n + 1} of {total} in Notte.",
-                    machine="Notte cloud",
+            def refresh():
+                # Coalesce simultaneous frames into one progress event for the dashboard.
+                nonlocal last_notification
+                now = time.monotonic()
+                if now - last_notification >= 0.15:
+                    notify()
+                    last_notification = now
+
+            def progress(slot, number, state):
+                browser = self.browsers.setdefault(
+                    slot,
+                    {"agent_id": f"browser-{slot}", "total": expected, "captures": {}, "frame": 0, "page": 0},
                 )
+                if state in {"connecting", "live"}:
+                    browser.update(page=number, frame=0)
+                if state == "closed":
+                    # Once the session closes only its independently verified pages remain.
+                    if browser["captures"]:
+                        page = next(reversed(browser["captures"]))
+                        browser.update(page=page, frame=browser["captures"][page])
+                    else:
+                        browser["frame"] = 0
+                browser.update(live=state in {"connecting", "live"}, status=state)
+                refresh()
 
-            def frame(data, *, verified=False):
+            def frame(slot, number, data, *, verified=False):
+                browser = self.browsers[slot]
+                if browser["page"] != number or not browser["live"]:
+                    return
                 self.frame_no += 1
                 self.frames[self.frame_no] = data
+                browser["frame"] = self.frame_no
                 if verified:
-                    self.captures[self.page] = self.frame_no
-                # Keep one still per verified page and two frames to cover in-flight image requests.
-                for number in list(self.frames):
-                    if number < self.frame_no - 1 and number not in self.captures.values():
-                        del self.frames[number]
-                notify()
+                    self.captures[number] = self.frame_no
+                    browser["captures"][number] = self.frame_no
+                # A busy browser must never evict another worker's current image.
+                versions = recent.setdefault(slot, [])
+                versions.append(self.frame_no)
+                if len(versions) > 2:
+                    old = versions.pop(0)
+                    if old not in browser["captures"].values():
+                        self.frames.pop(old, None)
+                refresh()
 
             try:
-                checked = await check(pages, progress, frame)
+                checked = await check(pages, progress, frame, limit=limit)
                 step(
                     "Browser",
                     f"Confirmed {len(checked)} of {expected} public pull requests in Notte.",
@@ -321,7 +342,10 @@ class Job:
                 "",
                 "## Independently checked in Notte",
                 "",
-                *(f"- {reports._plain(i.ref)} · title and open status confirmed" for i in checked),
+                *(
+                    f"- {reports._plain(i.ref)} · title and {'draft' if i.draft else 'open'} status confirmed"
+                    for i in checked
+                ),
             ]
         step("Writer", "Ranked the checklist by ownership, activity and project context.", "done")
         step("Verifier", "Checking that each open item appears exactly once.")

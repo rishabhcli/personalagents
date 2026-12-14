@@ -462,21 +462,20 @@ def test_stream_only_keeps_verified_frames_and_serves_versions_locally(monkeypat
     job = service.personal_jobs[run] = live.Job("Review GitHub", run)
     versions = []
 
-    async def stream(items, progress, frame):
-        progress(0, 1)
-        frame(b"loading")
-        frame(b"ready", verified=True)
-        frame(b"extra")
-        return [pr]
-
-    def snapshot():
-        if job.browsing:
+    async def stream(items, progress, frame, *, limit):
+        progress(1, 1, "connecting")
+        progress(1, 1, "live")
+        for image in (b"loading", b"ready", b"extra"):
+            frame(1, 1, image, verified=image == b"ready")
             versions.append(job.view(run)["browsers"][0]["frame"])
+        progress(1, 1, "verified")
+        progress(1, 0, "closed")
+        return [pr]
 
     monkeypatch.setattr(public_check, "check", stream)
     with TestClient(create_app(service), base_url="http://127.0.0.1:8800", client=("127.0.0.1", 55555)) as client:
-        assert asyncio.run(job.execute(snapshot))["status"] == "done"
-        assert versions[:5] == [0, 0, 1, 2, 3]
+        assert asyncio.run(job.execute(lambda: None))["status"] == "done"
+        assert versions == [1, 2, 3]
         assert job.frames == {2: b"ready"} and job.captures == {1: 2}
         assert not job.view(run)["browsers"][0]["live"]
         url = f"/api/personal/{run}/browser?frame="

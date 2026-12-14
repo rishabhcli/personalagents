@@ -26,9 +26,15 @@ Selections stay in memory for an hour after the last successful request and clea
 | --- | --- |
 | “Prepare a checklist for my current project” | Aside searches across its Markdown collection. The on-device model uses passages from up to five matching notes to produce a private draft with a source list. |
 | “Look through my email for bills” | Beehive Bureau looks for historical billing terms near amounts or due signals in up to 24 matching notes. It quotes clues in a private checklist. Every match requires live inbox verification. Compare the latest provider statement with recent receipts to confirm the balance. |
-| “What on GitHub is worth tackling tomorrow?” | Beehive Bureau checks the pinned login and numeric account ID, reads open assignments, requested reviews and authored work, and checks pagination totals. It compares assignments with the pull requests that close them, their descriptions, latest comments and retest results. The paired iMessage conversation receives the recommendation and direct GitHub links. The activity log stores only a count. It also checks up to three recently updated public pull requests in a signed-out Notte cloud browser. The activity panel streams read-only frames during the public check, then offers a still of each verified page while the run remains in memory. The session closes after the check. Add “API only” to skip the browser. |
+| “What on GitHub is worth tackling tomorrow?” | Beehive Bureau checks the pinned login and numeric account ID, reads open assignments, requested reviews and authored work, and checks pagination totals. It compares assignments with the pull requests that close them, their descriptions, latest comments and retest results. The paired iMessage conversation receives the recommendation and direct GitHub links. The activity log stores only a count. Independent Notte workers check the public pull requests in parallel. Add “API only” to skip the browsers. |
 | “STATUS” or “WHY” by iMessage | Get progress or a summary of recent checks. Private report contents stay on the Mac. |
 | “DEMO Pay my power bill” | Explicitly enter the existing simulator. Demo requests use its regular cloud model, approval, logging and tracing paths. Keep personal details out of these requests. |
+
+## Watch browser checks
+
+The right panel shows a [grid of Notte browsers](../artifacts/parallel-browsers.png). Select any page to follow it, then choose **All pages** to return. Each worker opens one signed-out cloud session. A broad review checks public pull requests in order of recent activity. A focused follow-up checks the selected work. The default limit is 20 simultaneous sessions. Set `BUREAU_MAX_BROWSERS` to lower the limit or use zero to disable browsing.
+
+Workers reuse their own sessions for overflow and close them when finished. The dashboard keeps stills of pages whose title, number and open or draft status match the GitHub response. Each run allows up to 90 seconds for the public checks. If a page is unavailable, the other checks continue and the authenticated GitHub results remain available. Private pull requests, login sessions and browser controls stay out of the grid.
 
 ## How the team reviews a result
 

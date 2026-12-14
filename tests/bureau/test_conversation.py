@@ -105,12 +105,16 @@ def test_member_cannot_read_owner_followups_or_operate_accounts():
         sent.append((to, text))
 
     async def run():
-        s = Service(ServiceConfig(personal=True, db_path=":memory:"), photon=SimpleNamespace(send=send))
+        s = Service(
+            ServiceConfig(personal=True, db_path=":memory:"), photon=SimpleNamespace(send=send, connected=True)
+        )
         s.last = {"outcome": {"summary": "private owner report"}}
-        for prompt in ("why?", "status", "login enrolled", "my bills", "review my github"):
+        prompts = ("why?", "status", "login enrolled", "my bills", "review my github", "DEMO\nreview my github")
+        for prompt in prompts:
             assert await s.submit("imessage", "other", prompt, reply_to="other") is None
         assert not s.store.list() and not s.personal_jobs
-        assert len(sent) == 5 and all(to == "other" and "private owner report" not in msg for to, msg in sent)
+        assert len(sent) == len(prompts)
+        assert all(to == "other" and "private owner report" not in msg for to, msg in sent)
         req = await s.submit("imessage", "other", "DEMO Cancel streaming", reply_to="other")
         assert req["run_id"] is None
         s.store.close()

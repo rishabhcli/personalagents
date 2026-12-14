@@ -12,11 +12,25 @@ The hackathon demo uses test accounts and simulated payments. [Personal mode](do
 
 ## Use your own context
 
-Run `make personal` to start [Beehive Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Any bills coming up?” to search your notes or “What on GitHub is worth tackling tomorrow?” for a prioritized checklist. Beehive Bureau checks up to three public pull requests in Notte unless you ask for “API only”.
+Run `make personal` to start [Beehive Bureau Live](http://127.0.0.1:8800/). Send requests and approvals from the configured iMessage account. Text “Any bills coming up?” to search your notes or “What on GitHub is worth tackling tomorrow?” for a prioritized checklist. Beehive Bureau checks public pull requests in parallel using up to 20 signed-out Notte browsers by default. Add “API only” to skip the browser checks.
 
 Beehive Bureau Live is read-only. The hive shows Astra coordinating three Sol branches, six Luna workers and twelve GLM-5 checks when capacity permits. Select a bee for its assignment and findings or open **Computers** for an overview. **Full report** loads the private report inside the local site on demand. The right panel shows the current Notte page alongside the findings. GitHub recommendations and direct links go to the paired iMessage conversation.
 
 Personal mode accepts simulations only when you begin the request with `DEMO `. The other commands below run the simulated challenge.
+
+## Dashboard screenshots
+
+“What should I tackle tomorrow?” starts a review of open GitHub work. The hive shows who is checking each item. The right panel shows [parallel Notte browsers](artifacts/parallel-browsers.png) alongside the team's findings. Select a page for a closer look.
+
+[![The full hive prioritizing GitHub work with a pull request open in Notte](artifacts/bureau/01-priorities.png)](artifacts/bureau/01-priorities.png)
+
+| “Turn the first one into a test plan.” | “Which builds are failing?” |
+| --- | --- |
+| [![Expanded browser view of the selected pull request](artifacts/bureau/02-test-plan.png)](artifacts/bureau/02-test-plan.png) | [![Readiness agent comparing failed checks across pull requests](artifacts/bureau/03-failing-builds.png)](artifacts/bureau/03-failing-builds.png) |
+| **“Make a review checklist and draft a comment.”** | **“Which bills might be due?”** |
+| [![Computers view showing each agent's review assignment](artifacts/bureau/04-review.png)](artifacts/bureau/04-review.png) | [![Billing team checking saved notes for due dates, receipts and autopay](artifacts/bureau/05-bill-checks.png)](artifacts/bureau/05-bill-checks.png) |
+
+These screenshots replay five recorded runs. Click an image to open it at full size or [download all five PNGs](artifacts/bureau-ui.zip).
 
 ## Architecture
 

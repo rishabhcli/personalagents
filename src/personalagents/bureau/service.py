@@ -537,7 +537,7 @@ class Service:
         if self.cfg.personal and to:
             # A member can exercise the simulator, but has no grant for the owner's
             # account, memory or previous task (including STATUS and WHY).
-            if command.startswith("demo "):
+            if text.casefold().startswith("demo "):
                 return False
             if command in {"thanks", "thank you"}:
                 return True
@@ -621,7 +621,7 @@ class Service:
                     return None
             else:
                 run_id = "personal-" + secrets.token_hex(12)
-                job = Job(text, run_id)
+                job = Job(text, run_id, browser_limit=getattr(self.settings, "max_browsers", None))
                 job.sender_key = hashlib.sha256((raw_sender or "").encode()).digest()
                 req = self.store.add(
                     channel, mask_sender(channel, raw_sender), job.kind, self.now(), external_id, run_id=run_id

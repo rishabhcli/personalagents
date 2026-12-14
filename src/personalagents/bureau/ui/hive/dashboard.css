@@ -140,12 +140,30 @@ header {grid-area:1/1;padding:4px clamp(10px,1.5vw,28px) 0;min-width:0}
 .browser-view {width:100%;aspect-ratio:29/19;display:grid;place-items:center;overflow:hidden;background:#f5f5ef;border:1px solid #d7e1da;border-radius:12px;color:#496056;font-size:13px}
 .browser-view :is(iframe,img) {width:100%;height:100%;min-width:0;min-height:0;object-fit:contain;pointer-events:none;border:0}
 .browser-pages {margin-top:7px}
+.browser-head>div {display:flex;gap:5px;margin-left:auto}
+.browser-wall {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;
+  padding:2px;max-height:clamp(220px,38vh,520px);overflow-y:auto;scrollbar-width:thin;align-content:start}
+#browser.wide .browser-wall {grid-template-columns:repeat(3,minmax(0,1fr));max-height:58vh}
+#browser .browser-wall button {overflow:hidden;border:1px solid #d3ded7;border-radius:11px;
+  padding:0;background:#fff;color:#274535;cursor:zoom-in;min-width:0}
+#browser .browser-wall button:hover {border-color:#326a55;box-shadow:0 2px 6px #22402d18}
+.browser-wall .window {display:grid;place-items:center;aspect-ratio:29/19;overflow:hidden;
+  background:#f4f6f1;color:#637167;font-size:11px}
+.browser-wall img {width:100%;height:100%;object-fit:contain;min-width:0;min-height:0}
+.browser-wall .caption {display:flex;align-items:center;justify-content:space-between;gap:3px;
+  padding:5px 8px;border-top:1px solid #e5ebe6;line-height:1.4;font-variant-numeric:tabular-nums}
+.browser-wall .caption b {font-size:11px}
+.browser-wall small {color:#50675b;font-size:10px}
+.browser-wall [data-state=live] small {color:#05714e}
+.browser-wall [data-state=live] small:before {content:'';display:inline-block;border-radius:50%;
+  width:6px;height:6px;margin-right:4px;background:#169767}
+.browser-wall [data-state=verified] small:before {content:'✓ ';color:#05714e}
 #report a {color:#14624b;text-underline-offset:3px}
 @media(min-width:801px) {
   #app:has(#notes:not([hidden]) #browser:not([hidden])):not(:has(#report[open])) {grid-template-columns:minmax(0,1fr) clamp(330px,31vw,510px)}
   #app:has(#notes:not([hidden]) #browser.wide:not([hidden])):not(:has(#report[open])) {grid-template-columns:minmax(0,1fr) min(56vw,950px)}
 }
 @media(max-width:800px){
-  #browser .browser-head button {display:none}
+  #browser .browser-head .expand {display:none}
   #notes:has(#browser:not([hidden])) {max-height:none}
 }

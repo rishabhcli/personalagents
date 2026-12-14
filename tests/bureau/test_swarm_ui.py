@@ -382,5 +382,31 @@ def test_cloud_browser_stays_beside_the_hive_and_verified_links_open_in_report()
         expect(page.locator("#browser img")).to_have_attribute("src", src + "1")
         expect(page.locator("#report article a")).to_have_count(1)
         expect(page.locator("#report article a")).to_have_attribute("href", url)
+        view["browsers"] = [
+            {
+                "agent_id": f"browser-{i}", "status": "live", "live": True, "page": i, "frame": i, "total": 20,
+                "viewer_url": "https://invalid.test/private",
+            }
+            for i in range(1, 21)
+        ]
+        wall = page.locator("#browser .browser-wall")
+        # Page 1 was pinned above, and stays selected across updates.
+        page.get_by_role("button", name="All pages").click(timeout=5000)
+        expect(wall.locator("button")).to_have_count(20)
+        expect(page.locator("#browser strong")).to_contain_text("20 live")
+        expect(wall.locator("img")).to_have_count(20)
+        wall.get_by_role("button", name="Page 19 Live").click()
+        selected = page.locator("#browser .browser-view img")
+        expect(selected).to_have_attribute("src", src + "19")
+        view["browsers"][18].update(frame=40)
+        view["browsers"][0].update(live=False, status="closed", captures={"1": 21})
+        expect(selected).to_have_attribute("src", src + "40")
+        view["browsers"][18].update(live=False, status="closed", captures={"19": 41})
+        expect(selected).to_have_attribute("src", src + "41")
+        page.get_by_role("button", name="All pages").click()
+        expect(page.locator("#browser strong")).to_contain_text("18 live · 2 verified")
+        expect(wall.locator("button[data-state=verified]")).to_have_count(2)
+        assert not page.locator("#browser iframe").count()
+        assert "invalid.test" not in page.locator("#browser").inner_html()
         assert not errors
         browser.close()
