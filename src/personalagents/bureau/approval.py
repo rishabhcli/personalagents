@@ -14,13 +14,7 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Protocol
-
-import httpx
-
-from . import imessage
 
 log = logging.getLogger("bureau.approval")
 
@@ -84,43 +78,30 @@ def _usd(cents: int) -> str:
     return f"${cents / 100:,.2f}"
 
 
-def format_batch(batch: Any, commits: Sequence[Any], *, phone: bool = False) -> str:
+def format_batch(batch: Any, commits: Sequence[Any]) -> str:
     """At most 12 lines: header, one line per action, totals, and the reply instruction."""
-    lines: list[str] = ["Beehive Bureau needs your OK (simulated accounts):"]
+    lines: list[str] = ["Bureau needs your OK:"]
     spend = savings = 0
     shown = 0
-    note = ""
     for c in commits:
         p = _payload(c)
         action = str(_get(c, "action", "other"))
-        proof = json.loads(_get(c, "predicate") or "{}")
-        cents = int(proof.get("amount_cents") or p.get("amount_cents") or 0)
+        cents = int(p.get("amount_cents") or 0)
         label = str(p.get("label") or _get(c, "site", ""))
-        if phone:
-            label = imessage.label(proof.get("display_name") or label)
         if action == "cancel":
             monthly = int(p.get("monthly_cents") or 0)
             savings += monthly
             line = f"cancel {label} ({_usd(monthly)}/mo)"
         elif action == "pay":
             spend += cents
-            line = f"pay {_usd(cents)} to {label}" if phone else f"pay {label} {_usd(cents)}"
-            if proof.get("type") == "payment_posted":
-                due = proof["due_cents"]
-                if phone:
-                    pending = sum(proof.get("pending", {}).values())
-                    if len(commits) == 1:
-                        line += " from your test bank account"
-                        note = f"{_usd(pending)} of {_usd(due)} is already pending. " if pending else ""
-                        note += "No fees or add-ons."
-                    else:
-                        line += " by bank transfer, no extras"
-                        if pending:
-                            line += f" ({_usd(pending)} pending)"
-                else:
+            line = f"pay {label} {_usd(cents)}"
+            if _get(c, "predicate"):
+                proof = json.loads(_get(c, "predicate"))
+                if proof.get("type") == "payment_posted":
+                    due = proof["due_cents"]
                     line += f" by bank, no extras ({_usd(due)} due less {_usd(due - cents)} in transit)"
         elif action == "dispute":
-            line = f"dispute the {_usd(cents)} charge from {label}" if phone else f"dispute {_usd(cents)} {label}"
+            line = f"dispute {_usd(cents)} {label}"
         else:
             line = f"{action} {label}" + (f" {_usd(cents)}" if cents else "")
         if shown < MAX_ACTION_LINES:
@@ -133,25 +114,9 @@ def format_batch(batch: Any, commits: Sequence[Any], *, phone: bool = False) -> 
         totals.append(f"Spend {_usd(spend)}")
     if savings:
         totals.append(f"Saves {_usd(savings)}/mo")
-    if phone:
-        code = _get(batch, "code", "")
-        if len(commits) == 1:
-            lines = [f"Should I {lines[1]}?" if note else f"Should I {lines[1]} on your test account?"]
-            if note:
-                lines.append(note)
-        else:
-            lines[0] = f"Approve all {len(commits)} changes to your test accounts?"
-            if totals:
-                lines.append(" · ".join(totals))
-        lines.append(f"Reply YES {code} or NO {code}.")
-        return "\n".join(lines)
     lines.append(" | ".join(totals) if totals else "No money leaves your accounts.")
-    # Always offer both choices, including when a long batch fills the line budget.
-    decline = f"Reply NO {_get(batch, 'code', '')} to decline."
-    if len(lines) + 2 > MAX_BATCH_LINES:
-        lines[-1] += " " + decline
-    else:
-        lines.append(decline)
+    if len(commits) == 1 and _get(commits[0], "predicate") and _get(commits[0], "action") == "pay":
+        lines.append(f"Reply NO {_get(batch, 'code', '')} to decline.")
     lines.append(f"Reply YES {_get(batch, 'code', '')} to approve all.")
     return "\n".join(lines[:MAX_BATCH_LINES])
 
@@ -174,29 +139,15 @@ def _drain(q: asyncio.Queue) -> None:
         q.get_nowait()
 
 
-def _phone(value: str | None) -> str:
-    """Allow display punctuation and a US local number, never compare international suffixes."""
-    digits = re.sub(r"[ ().-]", "", value or "")
-    if re.fullmatch(r"[0-9]{10}", digits):
-        return "+1" + digits
-    if re.fullmatch(r"1[0-9]{10}", digits):
-        return "+" + digits
-    return digits if re.fullmatch(r"\+[1-9][0-9]{7,14}", digits) else ""
+def _digits(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
 
 
 def _same_phone(a: str, b: str) -> bool:
-    normalized = _phone(a)
-    return bool(normalized) and normalized == _phone(b)
-
-
-def _phone_set(value: str | None) -> frozenset[str]:
-    """Comma-separated phones (PHOTON_SHARED_LINE, MEMBER_PHONES), normalized; invalid entries are dropped."""
-    return frozenset(p for p in (_phone(part) for part in (value or "").split(",")) if p)
-
-
-def _on_our_line(receiver: Any, shared_line: str | None) -> bool:
-    lines = _phone_set(shared_line)
-    return not lines or _phone(_sender_phone(receiver)) in lines
+    da, db = _digits(a), _digits(b)
+    if not da or not db:
+        return False
+    return da == db or (len(da) >= 10 and len(db) >= 10 and da[-10:] == db[-10:])
 
 
 def _sender_phone(sent_by: Any) -> str:
@@ -209,9 +160,7 @@ def _sender_phone(sent_by: Any) -> str:
     return str(sent_by or "")
 
 
-def pick_thread(
-    items: Sequence[Mapping[str, Any]], approver_phone: str, shared_line: str | None = None
-) -> tuple[str, str] | None:
+def pick_thread(items: Sequence[Mapping[str, Any]], approver_phone: str) -> tuple[str, str] | None:
     """(space_id, our_sender_id) from the approver's newest inbound message in a DIRECT space, or None.
 
     Fail-closed: an approver phone is required, only `space.kind == "direct"` counts, and our own
@@ -224,12 +173,7 @@ def pick_thread(
         sent_by = m.get("sentBy") or {}
         space_obj = m.get("space") or {}
         space = space_obj.get("id")
-        receiver = m.get("receivedBy") or {}
-        ours = receiver.get("id")
-        if m.get("platform", "imessage") != "imessage" or receiver.get("kind", "agent") != "agent":
-            continue
-        if not _on_our_line(receiver, shared_line):
-            continue
+        ours = (m.get("receivedBy") or {}).get("id")
         if not (space and ours) or sent_by.get("kind") == "agent":
             continue
         if space_obj.get("kind") != "direct":
@@ -242,20 +186,12 @@ def pick_thread(
     return best[1] if best else None
 
 
-@dataclass(frozen=True)
-class PhotonMessage:
-    text: str
-    message_id: str | None
-    created_at: float | None
-    seq: int = 0
-    member: str | None = None  # a MEMBER_PHONES sender; None means the approver
-
-
 class PhotonChannel:
-    """One subscribed iMessage stream. Live service owns intake, standalone runs only take replies.
+    """iMessage over Photon's shared line. Only APPROVER_PHONE is accepted.
 
-    APPROVER_PHONE is the only phone that can approve. MEMBER_PHONES can also message the hive, each
-    in its own direct thread, but their texts never reach the approval queue.
+    The line cannot message first: the approver's first text opens the thread (we learn the space and
+    our sender id from it). While no run is active that first text is the **objective**
+    (`next_objective()`); while `run_active` is True, texts are approval replies (`replies()`).
     """
 
     name = "photon"
@@ -269,167 +205,85 @@ class PhotonChannel:
         self._version = version
         self.space_id: str | None = None
         self.sender_id: str | None = None
-        self.threads: dict[str, tuple[str, str]] = {}  # member phone -> (space_id, sender_id)
         self.run_active = False
         self.rejected_senders = 0
         self._replies: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
-        self._objectives: asyncio.Queue[PhotonMessage] = asyncio.Queue()
-        self.cursor = 0
-        self.save_cursor: Callable[[int], None] | None = None
-        self.connected = False
-        self._listener: asyncio.Task | None = None
+        self._objectives: asyncio.Queue[str] = asyncio.Queue()
+        self._sio: Any = None
         self._seen: dict[str, None] = {}
 
     def __repr__(self) -> str:
         return f"PhotonChannel(thread={'open' if self.space_id else 'closed'})"
 
     # -- pure, testable ingest
-    def acknowledge(self, seq: int) -> None:
-        if seq > self.cursor:
-            if self.save_cursor:
-                self.save_cursor(seq)
-            self.cursor = seq
-
-    def handle_event(self, event: Mapping[str, Any], seq: int = 0) -> None:
-        if seq and seq <= self.cursor:
-            return
-        try:
-            message = self._parse_event(event, seq)
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            log.warning("photon: malformed delivery ignored")
-            message = None
-        if self.run_active:
-            if message and message[1].member is None:  # members can never answer an approval
-                self._replies.put_nowait((message[0], message[1].text))
-            self.acknowledge(seq)
-        elif message:
-            self._objectives.put_nowait(message[1])
-        elif seq:
-            # Even ignored deliveries must advance in order, behind any uncommitted objective.
-            self._objectives.put_nowait(PhotonMessage("", None, None, seq))
-
-    def _parse_event(self, event: Mapping[str, Any], seq: int) -> tuple[str, PhotonMessage] | None:
+    def handle_event(self, event: Mapping[str, Any]) -> None:
         if event.get("type") != "message.received":
-            return None
-        obj = event["data"]["object"]
-        sent_by = obj.get("sentBy")
-        sender = _sender_phone(sent_by)
-        member = None
+            return
+        obj = (event.get("data") or {}).get("object") or {}
+        sender = _sender_phone(obj.get("sentBy"))
         if not _same_phone(sender, self._s.approver_phone or ""):
-            member = _phone(sender)
-            if not member or member not in _phone_set(getattr(self._s, "member_phones", None)):
-                self.rejected_senders += 1
-                return None
-        space, receiver = obj.get("space") or {}, obj.get("receivedBy") or {}
-        line = receiver.get("id")
+            self.rejected_senders += 1
+            log.info("photon: ignored message from non-approver")
+            return
+        space = obj.get("space") or {}
+        line = (obj.get("receivedBy") or {}).get("id")
+        if space.get("kind") not in (None, "direct") or not space.get("id") or not line:
+            return
+        if self.space_id and (space["id"], line) != (self.space_id, self.sender_id):
+            return
         mid = obj.get("id")
-        content = obj.get("content") or {}
-        text = (content.get("text") or "").strip()
-        if not text or content.get("type", "text") != "text" or not space.get("id") or not line:
-            return None
-        if isinstance(sent_by, Mapping) and sent_by.get("kind", "human") != "human":
-            return None
-        if receiver.get("kind", "agent") != "agent" or obj.get("platform", "imessage") != "imessage":
-            return None
-        if space.get("kind") != "direct":
-            return None
-        if not _on_our_line(receiver, getattr(self._s, "photon_shared_line", None)):
-            return None
-        thread = self.threads.get(member) if member else (self.space_id, self.sender_id) if self.space_id else None
-        if thread and (space["id"], line) != thread:
-            return None
-        if seq and (not isinstance(mid, str) or not mid or obj.get("projectId") != self._s.photon_project_id):
-            return None
-        stamp = obj.get("createdAt")
-        created_at = datetime.fromisoformat(stamp).timestamp() if stamp else None
+        if mid and mid in self._seen:
+            return
         if mid:
-            if mid in self._seen:
-                return None
             self._seen[mid] = None
             if len(self._seen) > 2048:
                 del self._seen[next(iter(self._seen))]
-        if member:
-            self.threads[member] = (space["id"], line)
+        self.space_id, self.sender_id = space["id"], line
+        text = ((obj.get("content") or {}).get("text") or "").strip()
+        if not text:
+            return
+        if self.run_active:
+            self._replies.put_nowait((sender, text))
         else:
-            self.space_id, self.sender_id = space["id"], line
-        return sender, PhotonMessage(text, mid, created_at, seq, member)
+            self._objectives.put_nowait(text)
 
     def drain(self) -> None:
         """Drop stale approval replies left over from an earlier batch."""
         _drain(self._replies)
 
-    async def next_message(self) -> PhotonMessage:
-        return await self._objectives.get()
-
     async def next_objective(self) -> str:
-        while True:
-            message = await self.next_message()
-            self.acknowledge(message.seq)
-            if message.text:
-                return message.text
+        return await self._objectives.get()
 
     async def replies(self) -> AsyncIterator[tuple[str, str]]:
         while True:
             yield await self._replies.get()
 
     # -- network
-    async def send(self, text: str, to: str | None = None) -> None:
-        """Text the approver, or `to`, a MEMBER_PHONES number, in that member's own thread."""
-        member = _phone(to)
-        if to and not member:
-            raise RuntimeError("Photon recipient is not a phone number")
-        if member and not _same_phone(member, self._s.approver_phone or ""):
-            if member not in _phone_set(getattr(self._s, "member_phones", None)):
-                raise RuntimeError("Photon recipient is not in MEMBER_PHONES")
-            if member not in self.threads:
-                found = await self._history_thread(member)
-                if found:
-                    self.threads[member] = found
-            if member not in self.threads:
-                raise RuntimeError("Photon thread not open: text the line from that phone first")
-            space_id, sender_id = self.threads[member]
-        else:
-            if not (self.space_id and self.sender_id):
-                await self.resolve_thread()
-            if not (self.space_id and self.sender_id):
-                raise RuntimeError("Photon thread not open: text the line from the approver's phone first")
-            space_id, sender_id = self.space_id, self.sender_id
+    async def send(self, text: str) -> None:
+        if not (self.space_id and self.sender_id):
+            await self.resolve_thread()
+        if not (self.space_id and self.sender_id):
+            raise RuntimeError("Photon thread not open: text the line from the approver's phone first")
         headers = {
             "Authorization": f"Bearer {self._s.photon_api_key}",
             "Photon-Version": self._version,
             "Idempotency-Key": str(uuid.uuid4()),
         }
         body = {
-            "spaceId": space_id,
-            "senderId": sender_id,
+            "spaceId": self.space_id,
+            "senderId": self.sender_id,
             "content": {"type": "text", "format": "plain", "text": text},
         }
-        # A timeout may follow a successful send. Reuse the same key for every retry.
-        async with self._client() as http:
-            for attempt in range(3):
-                try:
-                    resp = await http.post(
-                        f"{self._base}/v1/projects/{self._s.photon_project_id}/messages", json=body, headers=headers
-                    )
-                    resp.raise_for_status()
-                    return
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                    if attempt == 2 or (
-                        isinstance(exc, httpx.HTTPStatusError)
-                        and exc.response.status_code not in (429, 500, 502, 503, 504)
-                    ):
-                        raise
-                    await asyncio.sleep(0.25 * 2**attempt)
-
-    def _client(self):
-        if self._http is not None:
-            return contextlib.nullcontext(self._http)
-        return httpx.AsyncClient(timeout=8)
+        http = self._http or _new_http()
+        resp = await http.post(
+            f"{self._base}/v1/projects/{self._s.photon_project_id}/messages", json=body, headers=headers
+        )
+        resp.raise_for_status()
 
     async def resolve_thread(self) -> bool:
         """Learn (space_id, sender_id) from the newest inbound message in Photon's history.
 
-        A standalone run or a newly restarted service may have seen no live event, but the
+        A fresh process (e.g. `bureau run` spawned by the service) has seen no live event, but the
         approver's earlier text is still in `GET /messages`. Inbound items carry `space.id`,
         `receivedBy.id` (our line) and `sentBy.handle`. APPROVER_PHONE is required (unset => unresolved,
         fail-closed) and only the approver's newest message in a direct space is used.
@@ -438,89 +292,61 @@ class PhotonChannel:
         if not approver:
             log.warning("photon: APPROVER_PHONE unset; refusing to guess the approval recipient")
             return False
-        found = await self._history_thread(approver)
+        headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
+        http = self._http or _new_http()
+        try:
+            resp = await http.get(
+                f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
+                params={"limit": 50},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items") or []
+        except Exception as e:  # network/shape trouble => caller raises the friendly error
+            log.warning("photon: thread lookup failed: %s", type(e).__name__)
+            return False
+        found = pick_thread(items, approver)
         if not found:
             return False
         self.space_id, self.sender_id = found
         return True
 
-    async def _history_thread(self, phone: str) -> tuple[str, str] | None:
-        headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
-        try:
-            async with self._client() as http:
-                resp = await http.get(
-                    f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
-                    params={"direction": "received", "pageSize": 50},
-                    headers=headers,
-                )
-            resp.raise_for_status()
-            items = resp.json().get("items") or []
-        except Exception as e:  # network/shape trouble => caller raises the friendly error
-            log.warning("photon: thread lookup failed: %s", type(e).__name__)
-            return None
-        return pick_thread(items, phone, getattr(self._s, "photon_shared_line", None))
-
     async def start(self) -> None:
-        if not self._listener:
-            self._listener = asyncio.create_task(self._listen())
-
-    async def _listen(self) -> None:
+        """Connect Socket.IO and feed `handle_event` (needs real credentials; not used in tests)."""
         import socketio
 
-        failures = 0
-        while True:
-            sio = socketio.AsyncClient(reconnection=False)
-            try:
-                await self._session(sio)
-                failures = 0
-            except Exception as exc:
-                failures += 1
-                log.warning("photon: %s, reconnecting", type(exc).__name__)
-            finally:
-                self.connected = False
-                with contextlib.suppress(Exception):
-                    await sio.disconnect()
-            await asyncio.sleep(min(2 ** min(failures, 5), 30))
-
-    async def _session(self, sio: Any) -> None:
+        sio = socketio.AsyncClient(reconnection=True)
         pid = self._s.photon_project_id
-        deliveries = asyncio.Queue()
-
-        @sio.on("delivery")
-        def delivery(event, metadata=None):
-            deliveries.put_nowait((event, metadata))
 
         @sio.event
-        def disconnect(*args):
-            deliveries.put_nowait(None)
+        async def connect():
+            await sio.emit("subscribe", {"startSeq": 0, "apiVersion": self._version})
+
+        @sio.on("delivery")
+        async def delivery(event, metadata=None):
+            try:
+                self.handle_event(event)
+            except Exception:  # never kill the socket on a malformed event
+                log.exception("photon: bad event")
 
         await sio.connect(
             self._base,
             socketio_path=f"/v1/projects/{pid}/events/ws",
             headers={"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version},
             transports=["websocket"],
-            wait_timeout=10,
         )
-        result = await sio.call("subscribe", {"startSeq": self.cursor, "apiVersion": self._version}, timeout=10)
-        if not result.get("ok") or result.get("projectId") != pid or result.get("apiVersion") != self._version:
-            raise RuntimeError("Photon subscription rejected")
-        if not self.cursor:
-            self.acknowledge(int(result["startSeq"]))
-        self.connected = True
-        log.info("photon: subscribed to iMessage")
-        while (item := await deliveries.get()) is not None:
-            event, metadata = item
-            seq = metadata["seq"]
-            if type(seq) is not int or seq <= 0:
-                raise ValueError("invalid Photon sequence")
-            self.handle_event(event, seq)
+        self._sio = sio
 
     async def stop(self) -> None:
-        if self._listener:
-            self._listener.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._listener
-            self._listener = None
+        if self._sio:
+            await self._sio.disconnect()
+            self._sio = None
+
+
+def _new_http() -> Any:
+    import httpx
+
+    return httpx.AsyncClient(timeout=15)
 
 
 class UIChannel:
@@ -607,18 +433,19 @@ class ApprovalService:
         self.broker = broker
         self.channels = list(channels)
 
+    def _text(self, row: Any) -> str:
+        return format_batch(row, self.broker.commits_for(row))
+
     async def request_and_wait(self, timeout_s: float) -> bool:
         row = self.broker.request_approval("+".join(c.name for c in self.channels))
         if row is None:
             return False
         batch_id, code = _get(row, "id"), str(_get(row, "code"))
-        commits = self.broker.commits_for(row)
+        text = self._text(row)
+
         for c in self.channels:
             c.drain()
-        results = await asyncio.gather(
-            *(c.send(format_batch(row, commits, phone=c.name == "photon")) for c in self.channels),
-            return_exceptions=True,
-        )
+        results = await asyncio.gather(*(c.send(text) for c in self.channels), return_exceptions=True)
         failed = [r for r in results if isinstance(r, BaseException)]
         for r in failed:
             log.warning("approval send failed: %s", type(r).__name__)

@@ -37,7 +37,7 @@ def _improve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--loop",
         choices=["sync", "run"],
-        help="create or update the traceroot Loop that audits Beehive Bureau traces; run also queues a run now",
+        help="create or update the traceroot Loop that audits Bureau traces; run also queues a run now",
     )
     p.set_defaults(func=_improve)
 

@@ -6,7 +6,7 @@ import json
 from contextvars import ContextVar
 
 from . import outcomes
-from .broker import CycleError, DepthExceeded, FanoutExceeded, _j
+from .broker import CycleError, FanoutExceeded, _j
 
 # Set per request by the gateway. Broker work runs inline in that context. The agent cannot choose the identity.
 assignment = ContextVar("assignment", default=None)
@@ -21,7 +21,7 @@ class Swarm:
         self.deadline = deadline
         self.tree = settings.swarm_policy != "flat"
         self.adaptive = settings.swarm_policy == "adaptive"
-        self.glm = bool((settings.bedrock_api_key or settings.glm_high_verified) and settings.max_specialists)
+        self.glm = bool(settings.glm_high_verified and settings.max_specialists)
         self.lead = None
         self.reviewed = set()
         self.wakeup = None
@@ -70,8 +70,7 @@ class Swarm:
             team_calls_left=self.row("SELECT allowance-used FROM teams WHERE id=?", t["team_id"])[0],
         )
         if a["tier"] == "captain" and self.b.world:
-            from .objectives import names, requested
-
+            from .objectives import names,requested
             w = self.b.world
             goal=data["goal"].lower()
             sites=set()
@@ -162,7 +161,7 @@ class Swarm:
         ):
             raise ValueError("required evidence is pending")
 
-    def delegate(self, aid, parent, parts, *, paired=False):
+    def delegate(self, aid, parent, parts):
         a = self.guard(aid)
         parent = parent or a["task_id"]
         t = self.task(parent)
@@ -210,9 +209,6 @@ class Swarm:
             key = p.get("work_key")
             if contract.get("source") and contract.get("site") and contract.get("entity"):
                 key = [contract[k] for k in ("source", "site", "entity")]
-            # Only the broker can split the same evidence scope into two distinct questions.
-            if paired:
-                key = [parent, key, p["goal"]]
             # Always include evidence scope. An item and a read-only check cannot share an intent.
             work = outcomes.digest([tier, key or [parent, p["title"].casefold(), p.get("goal")], kind, contract])
             existing = self.row("SELECT * FROM tasks WHERE work_key=?", work)
@@ -238,42 +234,6 @@ class Swarm:
             self.b._set_task(parent, "done", phase="join")
             self.b._emit("team.split", aid, parent, parts=ids)
         return ids
-
-    def start_check(self, a, task):
-        """Queue both independent checks atomically before Luna synthesizes an item."""
-        if not (self.tree and self.glm and a["tier"] == "worker" and task["kind"] == "item"
-                and task["phase"] == "investigate" and task["attempts"] == 0):
-            return False
-        # A reused VM can have a high epoch even for a new item. Count this item's assignments.
-        if self.row("SELECT count(*) FROM assignments WHERE task_id=?", task["id"])[0] != 1:
-            return False
-        contract = json.loads(task["contract_json"] or "{}")
-        if not all(isinstance(contract.get(k), str) and contract[k] for k in ("source", "site", "entity")):
-            return False
-        source = contract["source"]
-        if source not in {"bill", "charge", "subscription", "bank", "inbox"}:
-            return False
-        scope = {k: contract[k] for k in ("source", "site", "entity")}
-        questions = (
-            ("Identity", "Match the entity, provider and dates against the assigned source."),
-            ("Status", "Check the amount and current state, flagging any discrepancy or missing value."),
-        )
-        parts = [
-            dict(title=f"{name} of {source} at {scope['site']}", kind="check", contract=scope,
-                 goal=question + " Return the source evidence reference.")
-            for name, question in questions
-        ]
-        try:
-            with self.b._lock, self.db:
-                self.delegate(a["id"], task["id"], parts, paired=True)
-                self.help(a["id"], "yield_for_children", {
-                    "checkpoint": "Compare both findings. Inspect the item yourself before deciding or proposing."
-                })
-        except (ValueError, CycleError, FanoutExceeded, DepthExceeded):
-            with self.b._lock, self.db:
-                self.b._emit("tier.unavailable", a["id"], task["id"], tier="specialist", reason="checks unavailable")
-            return False
-        return True
 
     def membership(self, aid, team, manager, reason):
         now = self.b.now()

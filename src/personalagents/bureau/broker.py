@@ -21,14 +21,6 @@ PUBLISH_KINDS = {"transactions": "id", "subscriptions": "id", "bills": "id", "me
 _PREFIX_TABLE = {"a": "agents", "t": "tasks", "c": "commits", "r": "reservations", "b": "approvals"}
 
 
-def is_leaf(agent):
-    """A GLM-5 route cannot delegate, even on an older flat-policy run."""
-    if agent is None:
-        return False
-    model = agent["model"] if "model" in agent.keys() else ""
-    return agent["tier"] == "specialist" or bool(re.search(r"glm[. -]?5\b", model or "", re.I))
-
-
 async def on_loop(fn, /, *args, **kwargs):
     """Run broker work on the event loop thread, the only thread that may use the shared SQLite connection.
 
@@ -149,10 +141,6 @@ class Broker:
     def register_agent(self, role: str, parent_id: str | None = None, model: str = "") -> tuple[str, str]:
         token = secrets.token_urlsafe(24)
         with self._lock, self.conn:
-            if parent_id and is_leaf(
-                self.conn.execute("SELECT tier,model FROM agents WHERE id=?", (parent_id,)).fetchone()
-            ):
-                raise ValueError("GLM-5 cannot supervise another agent")
             agent_id = self._next("a")
             now = self.now()
             self.conn.execute(
@@ -195,8 +183,6 @@ class Broker:
         if len(subtasks) > self.max_fanout:
             raise FanoutExceeded(f"{len(subtasks)} subtasks > {self.max_fanout}")
         with self._lock, self.conn:  # all or nothing
-            if is_leaf(self.conn.execute("SELECT tier,model FROM agents WHERE id=?", (agent_id,)).fetchone()):
-                raise ValueError("GLM-5 cannot delegate")
             if self.swarm:
                 return self.swarm.delegate(agent_id, parent_id, subtasks)
             if parent_id is None:

@@ -22,7 +22,7 @@ def photon_event(text, sender=PHONE):
         "data": {
             "object": {
                 "sentBy": {"address": sender},
-                "space": {"id": "sp1", "kind": "direct"},
+                "space": {"id": "sp1"},
                 "receivedBy": {"id": "me"},
                 "content": {"text": text},
             }
@@ -146,7 +146,7 @@ def test_runs_are_sequential_and_outcome_stored():
         s.run_one = traced
         await s.start()
         for t in ["one", "two", "three"]:
-            await s.submit("imessage", PHONE, t)
+            await s.submit("ui", None, t)
         for _ in range(100):
             await asyncio.sleep(0.05)
             if s.store.count("done") + s.store.count("failed") == 3:
@@ -179,8 +179,8 @@ def test_done_run_status_and_crashing_runner_does_not_stop_queue():
 
         s = make(runner)
         await s.start()
-        await s.submit("imessage", PHONE, "a")
-        await s.submit("imessage", PHONE, "b")
+        await s.submit("ui", None, "a")
+        await s.submit("ui", None, "b")
         for _ in range(60):
             await asyncio.sleep(0.05)
             if s.store.count("queued") == 0 and s.active is None:
@@ -193,29 +193,28 @@ def test_done_run_status_and_crashing_runner_does_not_stop_queue():
     asyncio.run(go())
 
 
-def test_phone_only_sends_the_result_and_keeps_run_details_internal():
+def test_replies_limited_to_three_and_ordered():
     async def go():
         ph = FakePhoton()
-        s = make(ok_runner(), photon=ph, public_url="https://bureau.example.org/")
+        s = make(ok_runner(), photon=ph)
         await s.start()
         ph.handle_event(photon_event("cancel streaming"))
         await asyncio.sleep(0.4)
         await s.stop()
-        assert ph.sent == ["I ran out of time before I could confirm the result."]
+        assert len(ph.sent) == 3
+        assert ph.sent[0].startswith("On it") and "http://localhost:8800/" in ph.sent[0]
+        assert ph.sent[1] == "Working on it: bureau-small-1-20261213-115912"
+        assert ph.sent[2].startswith("Run stopped: deadline")
         req = s.store.get(1)
-        assert req["run_id"] == "bureau-small-1-20261213-115912"
-        assert req["replies"] == 1 and s.store.replies()[0]["kind"] == "finish"
-        assert not await s._reply(req, "finish", "duplicate")
-        # Keep the independent store limit as a backstop for any future reply kinds.
-        for _ in range(svc.MAX_REPLIES - 1):
-            assert s.store.bump_replies(1) > 0
-        assert not await s._reply(req, "extra", "spam")
-        assert len(ph.sent) == 1
+        assert req["replies"] == 3
+        # a fourth send is refused by the store
+        assert await s._reply(req, "extra", "spam") is False
+        assert len(ph.sent) == 3
 
     asyncio.run(go())
 
 
-def test_second_request_waits_without_queue_texts():
+def test_second_request_says_queued_number():
     async def go():
         ph = FakePhoton()
         gate = asyncio.Event()
@@ -225,7 +224,7 @@ def test_second_request_waits_without_queue_texts():
         await asyncio.sleep(0.1)
         ph.handle_event(photon_event("second"))
         await asyncio.sleep(0.1)
-        assert not ph.sent and s.store.get(2)["status"] == "queued"
+        assert any(t.startswith("Got it — queued #2") for t in ph.sent)
         gate.set()
         await asyncio.sleep(0.2)
         await s.stop()
@@ -233,36 +232,32 @@ def test_second_request_waits_without_queue_texts():
     asyncio.run(go())
 
 
-def test_only_imessage_can_enqueue_and_replies_stay_out_of_the_feed():
+def test_ui_requests_get_no_texts_and_email_replies_go_to_approver():
     async def go():
         ph = FakePhoton()
         em = FakeEmailClient()
-        s = make(ok_runner(), photon=ph, email=em, approval="photon,ui")
-        assert s.cfg.approval == "photon"
-        for channel in ("ui", "email", "replay"):
-            assert await s.submit(channel, None, "from another channel") is None
-        assert not s.store.list() and not ph.sent and not em.sent
-        req = await s.submit("imessage", PHONE, "check bills")
-        it = s.sse_iter(heartbeat_s=0.01)
-        snap = json.loads((await it.__anext__())[6:])
-        assert "replies" not in snap and "sender" not in snap["requests"][0]
-        assert await s._reply(req, "finish", "personal message")
-        assert (await it.__anext__()).startswith(": ping")
-        await it.aclose()
-        assert ph.sent == ["personal message"] and not em.sent
-        assert "personal message" not in json.dumps(s.history())
-        assert s.store.replies()[0]["text"] == "personal message"
+        s = make(ok_runner(), photon=ph, email=em)
+        await s.submit("ui", None, "from the dashboard")
+        assert ph.sent == [] and em.sent == []
+        await s.submit("email", "kai@example.com", "from email", external_id="e1")
+        assert len(em.sent) == 1 and em.sent[0][0] == "kai@example.com" and "queued #2" in em.sent[0][2]
+        assert ph.sent == []
 
     asyncio.run(go())
 
 
-def test_retired_dashboard_queue_cannot_launch_work_after_restart():
+def test_email_intake_dedup_and_masking(monkeypatch):
+    from personalagents.bureau import email_channel as ec
+
+    objs = [ec.Objective(text="cancel gym", email_id="e1", subject="s", sender="kai@example.com")]
+    monkeypatch.setattr(ec, "intake", lambda client, since, approver=None, settings=None: objs)
+
     async def go():
-        s = make(runner=lambda *args: pytest.fail("ran a legacy dashboard request"))
-        req = s.store.add("ui", "dashboard", "old request", 1)
-        await s.run_one(req)
-        assert s.store.get(req["id"])["status"] == "failed"
-        assert not s.active and not s.replies_sent
+        s = make(email=FakeEmailClient())
+        assert await s.poll_email_once() == 1
+        assert await s.poll_email_once() == 0  # same email id: not queued twice
+        r = s.store.list()[0]
+        assert r["channel"] == "email" and r["sender"] == "k***@example.com"
 
     asyncio.run(go())
 
@@ -274,7 +269,7 @@ def test_sse_snapshot_then_events_on_status_change():
         it = s.sse_iter(heartbeat_s=5)
         first = json.loads((await it.__anext__())[6:])
         assert first["type"] == "snapshot" and first["requests"] == []
-        await s.submit("imessage", PHONE, "do the thing")
+        await s.submit("ui", None, "do the thing")
         seen = []
         for _ in range(12):
             ev = json.loads((await asyncio.wait_for(it.__anext__(), 2))[6:])
@@ -313,13 +308,13 @@ def test_http_api_and_page(tmp_path):
         page = c.get("/")
         assert page.status_code == 200 and "BUREAU LIVE" in page.text and "/api/events" in page.text
         assert "http://" not in page.text.replace("http://127.0.0.1:8790/", "").replace("http://www.w3.org", "")
-        assert c.post("/api/requests", json={"text": "cancel unused subscriptions"}).status_code == 405
-        assert not s.store.list()
-        c.portal.call(s.submit, "imessage", PHONE, "cancel unused subscriptions")
-        c.portal.call(s.submit, "imessage", PHONE, "pay rent")
+        assert c.post("/api/requests", json={"text": "  "}).status_code == 400
+        r = c.post("/api/requests", json={"text": "cancel unused subscriptions"})
+        assert r.status_code == 202 and r.json()["request"]["channel"] == "ui"
+        c.post("/api/requests", json={"text": "pay rent"})
         feed = c.get("/api/requests").json()
         assert [x["text"] for x in feed["requests"]] == ["pay rent", "cancel unused subscriptions"]  # newest first
-        assert feed["requests"][0]["channel"] == "imessage"
+        assert feed["requests"][0]["sender"] == "dashboard"
         assert c.get("/api/status").json()["gateway_url"].endswith(":8790/")
     # persisted; a restart marks the interrupted run failed instead of leaving it running
     con = sqlite3.connect(tmp_path / "service.db")
@@ -361,14 +356,20 @@ def test_post_csrf_guards(tmp_path):
     )
     with TestClient(svc.create_app(s), base_url="http://localhost:8800") as c:
         body = json.dumps({"text": "x"})
-        for headers in (
-            {"Content-Type": "text/plain"},
-            {"Origin": "https://evil.example"},
-            {"Origin": "http://localhost:8800"},
-            {"Origin": "https://bureau.example.org"},
-        ):
-            assert c.post("/api/requests", content=body, headers=headers).status_code == 405
-        assert not s.store.list()
+        # a CORS-"simple" text/plain POST is refused
+        assert c.post("/api/requests", content=body, headers={"Content-Type": "text/plain"}).status_code == 415
+        assert c.post("/api/requests", content=body).status_code == 415
+        evil = {"Origin": "https://evil.example"}
+        assert c.post("/api/requests", json={"text": "x"}, headers=evil).status_code == 403
+        assert c.post("/api/requests", json={"text": "x"}, headers={"Host": "evil.example"}).status_code == 403
+        assert s.store.list() == []
+        assert (
+            c.post("/api/requests", json={"text": "ok"}, headers={"Origin": "http://localhost:8800"}).status_code == 202
+        )
+        assert (
+            c.post("/api/requests", json={"text": "ok2"}, headers={"Origin": "https://bureau.example.org"}).status_code
+            == 202
+        )
 
 
 def test_loops_survive_exceptions():
@@ -412,45 +413,12 @@ def test_crash_keeps_announced_run_id():
 
         s = make(runner)
         await s.start()
-        await s.submit("imessage", PHONE, "a")
+        await s.submit("ui", None, "a")
         for _ in range(40):
             await asyncio.sleep(0.05)
             if s.active is None and s.store.count("failed"):
                 break
         await s.stop()
         assert s.store.get(1)["run_id"] == "bureau-small-1-20261213-115912"
-
-    asyncio.run(go())
-
-
-MEMBER = "+12025550196"
-
-
-class MemberPhoton(PhotonChannel):
-    def __init__(self):
-        super().__init__(SimpleNamespace(approver_phone=PHONE, member_phones=MEMBER, photon_project_id="p"))
-        self.sent: list[tuple[str | None, str]] = []
-
-    async def send(self, text, to=None):
-        self.sent.append((to, text))
-
-    async def start(self):
-        pass
-
-    async def stop(self):
-        pass
-
-
-def test_member_phone_reaches_the_hive_gets_its_own_reply_and_cannot_approve():
-    async def go():
-        ph = MemberPhoton()
-        s = make(ok_runner(), photon=ph)
-        await s.start()
-        ph.handle_event(photon_event("YES 1234", sender=MEMBER))
-        ph.handle_event(photon_event("cancel streaming", sender=MEMBER))
-        await asyncio.sleep(0.4)
-        await s.stop()
-        assert [r["text"] for r in s.store.list()] == ["cancel streaming"]
-        assert ph.sent == [(MEMBER, "I ran out of time before I could confirm the result.")]
 
     asyncio.run(go())

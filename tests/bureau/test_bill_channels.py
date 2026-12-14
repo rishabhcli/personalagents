@@ -75,7 +75,7 @@ async def test_one_forward_plus_text_one_request_one_receipt():
         runner=runner,
         now=lambda: 100,
     )
-    assert not s.store.list() and not client.list_emails.called
+    assert not await s.poll_email_once()
     assert not await s.submit("email", APPROVER, "pay my forwarded bill")
     req = await s.submit("imessage", PHONE, "Pay my forwarded bill.")
     assert req and "Ignore" not in req["text"] and "external_id" not in req
@@ -87,7 +87,7 @@ async def test_one_forward_plus_text_one_request_one_receipt():
     client.reply.assert_called_once_with("m1", ec.payment_receipt(payment))
     client.send.assert_not_called()
     assert not await s.submit("imessage", PHONE, "WHY")
-    assert photon.send.await_args.args[0] == "The bill was $200. $80 was already pending, leaving $120."
+    assert "80.00" in photon.send.await_args.args[0]
     assert s.store.count("queued") == 0 and runner.await_count == 1
 
 

@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 
 
@@ -15,7 +14,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--size", choices=["small", "stage", "full"], default="small")
     p.add_argument("--sandbox", choices=["host", "smol"], default="host")
     p.add_argument("--objective", default=None, help="default: the generated scenario's objective")
-    p.add_argument("--approval", help="default: photon. Use auto only with --eval")
+    p.add_argument("--approval", default="ui", help="comma list of ui,photon,email (or auto with --eval)")
     p.add_argument("--eval", action="store_true", help="eval mode (required for --approval auto)")
     p.add_argument("--eval-amounts", nargs=2, type=int, metavar=("TOTAL_CENTS", "PENDING_CENTS"))
     p.add_argument("--statement-cents", type=int, help="require the forwarded statement to match the portal")
@@ -39,14 +38,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     lessons = args.lessons
     if lessons == "auto":
         lessons = "runs/lessons.json" if Path("runs/lessons.json").exists() else None
-    photon_fd = os.environ.pop("BUREAU_PHOTON_FD", None)
     summary = asyncio.run(
         run_bureau(
             args.objective,
             size=args.size,
             swarm_policy=args.swarm_policy,
             sandbox=args.sandbox,
-            approval=args.approval or ("ui" if args.eval or args.resume else "photon"),
+            approval=args.approval,
             eval_mode=args.eval,
             tunnel=args.tunnel,
             bill_id=args.bill,
@@ -59,8 +57,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             resume=args.resume,
             lessons_path=lessons,
             receipt=args.receipt,
-            photon_fd=int(photon_fd) if photon_fd is not None else None,
-            on_run_id=lambda rid: print(f"run_id: {rid}", flush=True),
         )
     )
     print(json.dumps(summary, indent=2))

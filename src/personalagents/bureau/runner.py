@@ -169,8 +169,6 @@ async def run_bureau(
     lessons_path: str | None = None,
     receipt: bool = False,
     swarm_policy: str | None = None,
-    photon_fd: int | None = None,
-    on_run_id: Callable[[str], None] | None = None,
 ) -> dict:
     names = [n.strip() for n in approval.split(",") if n.strip()]
     if "auto" in names and (names != ["auto"] or not eval_mode):
@@ -192,8 +190,7 @@ async def run_bureau(
     s = settings or BureauSettings.from_env()
     s = replace(s, sandbox=sandbox, swarm_policy=swarm_policy or s.swarm_policy, run_mode="eval" if eval_mode else size)
     if bill_id:
-        sandbox = "smol"
-        tunnel = tunnel or s.executor_mode != "browser-payments"
+        tunnel, sandbox = True, "smol"
         if s.swarm_policy != "flat":
             raise SystemExit("--bill uses a fixed two-reader assignment. Select --swarm-policy flat")
         if min(s.max_vms, s.max_agents_alive) < 3 or s.max_browsers < 1:
@@ -201,21 +198,19 @@ async def run_bureau(
         if not s.traceroot_api_key or not s.openai_api_key or not s.bedrock_api_key:
             raise SystemExit("--bill requires traceroot, OpenAI and Bedrock configuration")
         s = replace(s, sandbox=sandbox)
-    if (tunnel or s.executor_mode == "browser-payments") and not s.notte_api_key:
-        raise SystemExit("Notte browser mode requires NOTTE_API_KEY")
     if tunnel:
+        if not s.notte_api_key:
+            raise SystemExit("Notte browser mode requires NOTTE_API_KEY")
         s = replace(s, executor_mode="browser")
     elif s.executor_mode == "browser":
         raise SystemExit("browser mode requires --tunnel")
-    elif s.executor_mode not in ("http", "browser-payments"):
-        raise SystemExit("unknown BUREAU_EXECUTOR_MODE")
     if eval_mode and set(names) & {"email", "photon"}:
         raise SystemExit("evaluation runs use ui or auto approval only")
     run_id = f"bureau-{size}-{seed}-{time.strftime('%Y%m%d-%H%M%S')}"
     if s.swarm_policy!="flat":
         import secrets
         run_id+=f"-{s.swarm_policy}-{secrets.token_hex(3)}"
-    if resume and (not run_dir or bill_id or eval_amounts or s.executor_mode != "http" or set(names) - {"ui", "auto"}):
+    if resume and (not run_dir or bill_id or eval_amounts or tunnel or set(names) - {"ui", "auto"}):
         raise SystemExit("resume requires --run-dir and simulated accounts with UI or eval approval")
     run_dir = Path(run_dir or Path("runs") / run_id).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -273,8 +268,6 @@ async def run_bureau(
             raise SystemExit("forwarded statement does not match the portal")
     objective = objective or (bill_flow.objective if bill_flow else key["objective"])
 
-    if on_run_id:
-        on_run_id(run_id)
     conn = db.connect(run_dir / "bureau.db")
     db.init(conn)
     from .objectives import spending_limit
@@ -303,18 +296,14 @@ async def run_bureau(
             if n == "ui":
                 channels.append(UIChannel())
             elif n == "photon":
-                if photon_fd is not None:
-                    from .photon_relay import RelayedPhotonChannel
-
-                    photon = RelayedPhotonChannel(photon_fd)
-                else:
-                    photon = PhotonChannel(s)
-                    photon.run_active = True
+                photon = PhotonChannel(s)
                 channels.append(photon)
             elif n == "email":
                 from personalagents.bureau import email_channel as ec
 
                 channels.append(ec.EmailChannel(s, ec.PrimitiveClient(s)))
+        if not any(isinstance(c, UIChannel) for c in channels):
+            channels.append(UIChannel())  # the operator UI is always available
     approvals = ApprovalService(broker, channels)
 
     sb: Any = None
@@ -358,11 +347,6 @@ async def run_bureau(
                 llm.settings = s
 
             state.browser, state.settings = browser, s
-        elif s.executor_mode == "browser-payments":
-            from .browser import BrowserPool
-            from .gateway import ProxyGate
-
-            browser = state.browser = BrowserPool(s, "https://bureau.test", payment_portal=ProxyGate(state))
         lessons_used: list[str] = []
         if lessons_path and Path(lessons_path).exists():
             lessons = improve.load_lessons(lessons_path)
@@ -396,6 +380,7 @@ async def run_bureau(
         if photon is not None:
             await photon.start()
             started_photon = True
+            photon.run_active = True
         bridge = improve.TraceBridge(broker, tracer)
         bridge.start()
         tracer.start_run(run_id, objective)
@@ -427,6 +412,7 @@ async def run_bureau(
             with contextlib.suppress(Exception):
                 await bridge.stop()
         if photon is not None:
+            photon.run_active = False
             if started_photon:
                 with contextlib.suppress(Exception):
                     await photon.stop()

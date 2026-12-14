@@ -31,12 +31,12 @@ def audit(directory: Path, scope="sweep"):
         first = c.execute("SELECT min(updated_at) FROM tasks WHERE kind='item' AND status='verified'").fetchone()[0]
         costs = dict(c.execute("SELECT tier,sum(cost_usd) FROM llm_usage GROUP BY tier"))
         claims = c.execute("""SELECT c.predicate,l.confirmation,r.confirmation AS receipt,c.status
-                FROM landed l LEFT JOIN commits c ON l.commit_id=c.id
-                LEFT JOIN receipts r ON r.commit_id=c.id""").fetchall()
+                FROM landed l LEFT JOIN commits c ON l.commit_id=c.id LEFT JOIN receipts r ON r.commit_id=c.id""").fetchall()
         unauth = c.execute("""SELECT count(*) FROM world_writes w LEFT JOIN commits c ON c.id=w.commit_id
                   LEFT JOIN approvals a ON a.id=c.batch_id WHERE w.accepted=1 AND
-                  (a.status IS NOT 'approved' OR w.agent_id IS NOT c.executor_id
-                   OR a.decided_at>w.created_at)""").fetchone()[0]
+                  (a.status IS NOT 'approved' OR w.agent_id IS NOT c.executor_id OR a.decided_at>w.created_at)""").fetchone()[
+            0
+        ]
         config = c.execute("SELECT cap_cents FROM budget").fetchone()
         status = c.execute("SELECT status FROM tasks WHERE kind='objective'").fetchone()[0]
         rejected = c.execute("SELECT count(*) FROM approvals WHERE status='rejected'").fetchone()[0]

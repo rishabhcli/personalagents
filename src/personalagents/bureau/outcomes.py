@@ -64,7 +64,6 @@ def payment(world, site, bill_id):
         raise ValueError("ambiguous pending payment")
     return dict(
         type="payment_posted",
-        display_name=brand["name"],
         site=site,
         entity=bill_id,
         method="bank",
@@ -100,7 +99,6 @@ def usage(world, site):
     return dict(
         receipts=receipts,
         type="subscription_status",
-        display_name=name,
         site=site,
         entity=sub["id"],
         status=sub["status"],
@@ -208,12 +206,7 @@ def compile_action(world, commit):
         ):
             raise ValueError("merchant has inbox evidence or needs investigation")
         return dict(
-            type="dispute_submitted",
-            display_name=tx["merchant"],
-            entity=tid,
-            site=site,
-            amount_cents=cents(tx["amount"]),
-            reason=form["reason"],
+            type="dispute_submitted", entity=tid, site=site, amount_cents=cents(tx["amount"]), reason=form["reason"]
         )
     raise ValueError("unsupported action")
 

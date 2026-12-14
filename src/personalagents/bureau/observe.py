@@ -18,47 +18,6 @@ QUIET = {"llm.call", "agent.status", "task.status", "subscribe", "dep.added", "b
 
 STAGES = ("received", "planning", "working", "approval", "executing", "verified", "replied")
 
-# Only public action names cross into the map. No tool arguments, model messages or browser capabilities.
-TOOL_LABELS = {
-    "read_board": "Reviewing progress",
-    "sql": "Checking records",
-    "announce": "Sharing the plan",
-    "delegate": "Assigning tasks",
-    "depend": "Linking tasks",
-    "reallocate": "Moving work",
-    "request_approval": "Preparing approval",
-    "note": "Sharing a finding",
-    "claim_task": "Picking up a task",
-    "publish": "Recording findings",
-    "reserve": "Checking the amount",
-    "propose_commit": "Preparing a proposal",
-    "http_get": "Reading the site",
-    "http_post": "Submitting the form",
-    "inbox_search": "Searching the inbox",
-    "calendar": "Checking the calendar",
-    "merchant_resolve": "Identifying a merchant",
-    "python": "Running a calculation",
-    "read_file": "Reading a file",
-    "browser_open": "Opening the browser",
-    "browser_act": "Using the browser",
-    "browser_observe": "Checking the page",
-    "browser_scrape": "Reading the page",
-    "browser_submit": "Submitting the payment",
-    "browser_close": "Closing the browser",
-    "report_executed": "Reporting the result",
-    "verify": "Checking the outcome",
-    "inspect_source": "Inspecting evidence",
-    "prepare_payment": "Checking the amount",
-    "propose_payment": "Proposing a payment",
-    "request_help": "Asking for help",
-    "offer_help": "Offering help",
-    "yield_for_children": "Waiting for results",
-    "handoff": "Handing off a task",
-    "escalate": "Requesting review",
-    "decide_payment": "Reconciling reports",
-    "report_source": "Reporting evidence",
-}
-
 
 def _usd(cents: Any) -> str:
     return f"${int(cents or 0) / 100:,.2f}"
@@ -93,7 +52,7 @@ def _short(text: Any, n: int = 160) -> str:
 def describe(ev: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, str] | None:
     """(tone, text) for one event, or None to hide it. tone: info|plan|act|gate|good|bad|warn."""
     t, p, aid = ev["type"], _j(ev.get("payload_json")), ev.get("agent_id") or ""
-    who = ctx["who"](aid) if aid else "Beehive Bureau"
+    who = ctx["who"](aid) if aid else "Bureau"
     label = ctx["label"]
     if t in QUIET:
         return None
@@ -192,145 +151,6 @@ def describe(ev: dict[str, Any], ctx: dict[str, Any]) -> tuple[str, str] | None:
     return "info", f"{t}" + (f" · {who}" if aid else "")
 
 
-def agent_activity(c: sqlite3.Connection, tasks: dict, labels: dict) -> dict[str, dict]:
-    """A bounded, per-agent timeline independent of the global feed's pagination.
-
-    A worker releases task_id between assignments, so keep its most recent claim for inspection.
-    The two dashboards share the same projection, including for runs predating tool labels.
-    """
-    details = {}
-    leads = {r["id"] for r in _rows(c, "SELECT id FROM agents WHERE role='lead'")}
-    for r in _rows(
-        c,
-        """SELECT agent_id, count(*) calls, sum(tokens_in) input_tokens,
-                         sum(tokens_out) output_tokens FROM llm_usage GROUP BY agent_id""",
-    ):
-        details[r.pop("agent_id")] = r
-
-    unavailable = c.execute("SELECT payload_json FROM events WHERE type='tier.unavailable' ORDER BY seq DESC LIMIT 1")
-    event = unavailable.fetchone()
-    if event:
-        reason = _j(event[0]).get("reason")
-        reason = {
-            "local retry": "The specialist could not verify the source. Luna took over the read-only check.",
-            "no Bedrock route or capacity": "GLM-5 has no available Bedrock route or specialist slot.",
-            "route or time budget": "The specialist check exceeded the routing, call or time allowance.",
-        }.get(reason, "A specialist check was unavailable. Review the recorded evidence.")
-        for lead in leads:
-            details.setdefault(lead, {})["review_limit"] = reason
-
-    # Explain an adjustment only when verified numbers reconcile. Keep the
-    # underlying account IDs and confirmation references out of the summary.
-    for row in _rows(c, "SELECT predicate FROM commits WHERE status='verified' ORDER BY rowid DESC"):
-        predicate = _j(row["predicate"])
-        pending = predicate.get("pending")
-        if predicate.get("type") != "payment_posted" or not isinstance(pending, dict):
-            continue
-        due, amount = predicate.get("due_cents"), predicate.get("amount_cents")
-        if not all(type(n) is int and n > 0 for n in (due, amount, *pending.values())):
-            continue
-        credit = sum(pending.values())
-        if credit and due - credit == amount:
-            for lead in leads:
-                details.setdefault(lead, {})["reconciliation"] = (
-                    f"Of the {_usd(due)} on the bill, {_usd(credit)} was already on the way. "
-                    f"That left {_usd(amount)} to pay."
-                )
-            break
-
-    # Walk newest first. Stop decoding payloads for an agent once we have its history and last task.
-    for event in c.execute(
-        """SELECT agent_id, ts, type, task_id, payload_json FROM events
-           WHERE agent_id IS NOT NULL AND type NOT IN ('agent.status','agent.spawned','agent.finished',
-           'task.status','subscribe','budget.update','digest') ORDER BY seq DESC"""
-    ):
-        aid, ts, kind, tid, raw = event
-        detail = details.setdefault(aid, {})
-        history = detail.setdefault("history", [])
-        # The sidebar contains only the lead's public plan and decisions. Keep them
-        # independent of the recent action window so tool activity can't bury the plan.
-        if aid in leads and kind in (
-            "announce",
-            "note",
-            "task.created",
-            "lead.review",
-            "payment.decision",
-            "payment.hold",
-        ):
-            p = _j(raw)
-            brief = detail.setdefault("brief", [])
-            if kind in ("announce", "note"):
-                text = _short(p.get("body"), 360)
-            elif kind == "task.created":
-                text = _short(p.get("title"), 120)
-            elif kind == "lead.review":
-                text = _short(p.get("reason"))
-            elif kind == "payment.decision":
-                text = f"After accounting for pending payments, {_usd(p.get('amount_cents'))} remains due."
-            else:
-                text = "The payment is on hold."
-            entry = {"kind": kind, "text": text}
-            if text and entry not in brief and len(brief) < 12:
-                brief.append(entry)
-        if kind == "task.claimed" and "last_task" not in detail:
-            detail["last_task"] = tasks.get(tid, {}).get("title")
-            detail["task_status"] = tasks.get(tid, {}).get("status")
-        if len(history) >= 8 and "route" in detail:
-            continue
-        p = _j(raw)
-        if kind == "llm.call" and p.get("model"):
-            detail.setdefault("route", str(p["model"]).split(":")[-1])
-        if len(history) >= 8:
-            continue
-        if kind == "llm.call":
-            text = TOOL_LABELS.get(str(p.get("action")))
-        elif kind == "task.claimed":
-            text = tasks.get(tid, {}).get("title") or p.get("title")
-        elif kind == "task.created":
-            text = f"Delegated · {p.get('title') or 'New task'}"
-        elif kind in ("note", "announce"):
-            text = p.get("body")
-        elif kind in ("commit.proposed", "commit.executing", "commit.executed", "verify.ok", "verify.failed"):
-            verb = {
-                "commit.proposed": "Proposed",
-                "commit.executing": "Executing",
-                "commit.executed": "Submitted",
-                "verify.ok": "Verified",
-                "verify.failed": "Verification failed",
-            }[kind]
-            if kind == "commit.executed" and not p.get("ok", True):
-                verb = "Execution failed"
-            text = f"{verb} · {labels.get(p.get('commit_id'), 'action')}"
-        elif kind == "landed":
-            text = f"Confirmed · {p.get('confirmation') or 'verified'}"
-        elif kind == "evidence.observed":
-            text = f"Read {p.get('source') or 'site'} evidence"
-        elif kind == "lead.review":
-            text = f"Review · {p.get('reason') or 'progress'}"
-        else:
-            text = {
-                "browser.checked": "Checked the page",
-                "browser.failed": "Browser action failed",
-                "reserve.ok": "Reserved funds",
-                "reserve.rejected": "Reservation refused",
-                "world.blocked": "Write blocked",
-                "world.write": "Sent site request",
-                "fact.published": "Recorded findings",
-                "payment.decision": "Reconciled payment",
-                "payment.hold": "Held payment",
-                "payment.source": "Read payment source",
-                "team.moved": "Changed teams",
-                "team.split": "Split the work",
-                "team.escalated": "Requested review",
-                "task.reused": "Reused prior work",
-                "commit.checks_failed": "Proposal refused",
-                "commit.uncertain": "Checking uncertain result",
-            }.get(kind)
-        if text and (not history or history[-1]["text"] != _short(text)):
-            history.append({"ts": ts, "text": _short(text)})
-    return details
-
-
 def run_view(db: Path, after: int = 0, limit: int = 400, now: float | None = None) -> dict[str, Any]:
     """Everything the dashboard shows for one run. `after` returns only feed lines with seq > after."""
     now = time.time() if now is None else now
@@ -351,7 +171,6 @@ def run_view(db: Path, after: int = 0, limit: int = 400, now: float | None = Non
         evs = _rows(c, "SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", (after, limit))
         counts = {r["type"]: r["n"] for r in _rows(c, "SELECT type, COUNT(*) n FROM events GROUP BY type")}
         max_seq = (_rows(c, "SELECT COALESCE(MAX(seq), 0) m FROM events") or [{"m": 0}])[0]["m"]
-        activity = agent_activity(c, tasks, {cm["id"]: cm.get("site") for cm in commits})
     finally:
         c.close()
 
@@ -453,18 +272,14 @@ def run_view(db: Path, after: int = 0, limit: int = 400, now: float | None = Non
         "agents": [
             {
                 "id": a["id"],
-                "parent_id": a.get("parent_id"),
-                "manager_id": a.get("manager_id"),
-                "team_id": a.get("team_id"),
                 "role": a.get("role"),
                 "tier": a.get("tier"),
                 "status": a.get("status"),
                 "model": models.get(a["id"], ""),
                 "vm": a.get("vm"),
                 "sandbox": "host" if not a.get("vm") or str(a["vm"]).startswith("host-") else "smol",
-                "task": (tasks.get(a.get("task_id") or "") or {}).get("title") or labels.get(a.get("commit_id")),
+                "task": (tasks.get(a.get("task_id") or "") or {}).get("title"),
                 "calls": calls.get(a["id"], 0),
-                **activity.get(a["id"], {}),
             }
             for a in agents
         ],

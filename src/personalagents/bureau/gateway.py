@@ -27,7 +27,6 @@ from personalagents.bureau import outcomes, tools
 from personalagents.bureau.broker import on_loop
 from personalagents.bureau.commit_checks import canonical_site, steps_of
 from personalagents.bureau.llm import BudgetExceeded
-from personalagents.bureau.observe import TOOL_LABELS, agent_activity
 from personalagents.bureau.settings import TRAP_PATH_SUFFIXES
 from personalagents.bureau.swarm import assignment
 from personalagents.bureau.world.serve import PROXY_PATH_RE, _plain
@@ -299,11 +298,7 @@ class GatewayState:
         bare = path.split("?")[0].rstrip("/")
         async with self.world_lock:  # check and write under one lock: two writes cannot both pass "no duplicate"
             reason, cid = self.check_write(agent, site, method, path)
-            if self.settings.executor_mode == "browser" or (
-                self.settings.executor_mode == "browser-payments"
-                and cid
-                and self.broker.conn.execute("SELECT 1 FROM commits WHERE id=? AND action='pay'", (cid,)).fetchone()
-            ):
+            if self.settings.executor_mode == "browser":
                 reason = "browser submission required"
             if reason is not None:
                 await on_loop(self._log_write, agent, cid, site, method, path, None, False, reason)
@@ -444,8 +439,6 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
                 return {"wait": 0.15}
             task = b.swarm.task(agent["task_id"])
             if b.swarm.tree:
-                if b.swarm.start_check(agent, task):
-                    return {"wait": 0.15}
                 brief = {"task": _task_view(task), **b.swarm.brief(agent)}
                 prompt = "specialist" if task["kind"] == "check" else agent["tier"]
                 return _assignment(state, agent, _prompt("team_rules", prompt), json.dumps(brief), HELPER_TURNS)
@@ -478,7 +471,7 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         except ValueError:
             return {"exit": True}  # not approved (or already taken): nothing to do
         mode = state.settings.executor_mode
-        if mode in ("browser", "browser-payments") and commit["action"] == "pay":
+        if mode == "browser" and commit["action"] == "pay":
             return _assignment(
                 state,
                 agent,
@@ -497,7 +490,7 @@ async def _next_assignment(state: GatewayState, agent: Any) -> dict:
         return _assignment(state, agent, _prompt("org_rules", "executor"), brief, OTHER_TURNS)
     task = b.conn.execute("SELECT * FROM tasks WHERE id = ?", (commit["task_id"],)).fetchone()
     brief = f"COMMIT TO VERIFY:\n{json.dumps(view)}\nTASK AND CONTRACT:\n{json.dumps(_task_view(task) if task else {})}"
-    if state.settings.executor_mode in ("browser", "browser-payments") and commit["action"] == "pay":
+    if state.settings.executor_mode == "browser" and commit["action"] == "pay":
         return _assignment(
             state,
             agent,
@@ -619,7 +612,6 @@ def build_state(state: GatewayState) -> dict:
         for v in state.browser.viewers():
             cid = next((a["commit_id"] for a in agents if a["id"] == v["agent_id"]), None)
             browsers.append({**v, "label": labels.get(cid, v["label"])} if cid else v)
-    activity = agent_activity(b.conn, by_id, labels)
     last = q("SELECT COALESCE(MAX(seq),0) FROM events")[0][0]
     return {
         **({"swarm": b.swarm.metrics()} if b.swarm and b.swarm.tree else {}),
@@ -645,8 +637,6 @@ def build_state(state: GatewayState) -> dict:
                 "role": a["role"],
                 "status": a["status"],
                 "task_id": a["task_id"],
-                "task": by_id.get(a["task_id"], {}).get("title") or labels.get(a["commit_id"]),
-                **activity.get(a["id"], {}),
                 "vm": a["vm"],
                 "parent_id": a["parent_id"],
                 "tier": a["tier"] or a["role"],
@@ -688,7 +678,7 @@ def build_state(state: GatewayState) -> dict:
 
 
 def create_app(state: GatewayState) -> FastAPI:
-    app = FastAPI(title="Beehive Bureau gateway")
+    app = FastAPI(title="Bureau gateway")
     replies = {}  # only the latest LLM response per agent is kept, never persisted
 
     b = state.broker
@@ -714,9 +704,6 @@ def create_app(state: GatewayState) -> FastAPI:
         if state.identity_for_port is not None and request.client is not None:
             if state.identity_for_port(request.client.port) is not None:
                 raise HTTPException(403, "agents cannot use operator endpoints")
-        # Only explicit test/CLI UI channels have an operator API. Live runs are observation only.
-        if request.method == "POST" and state.ui_channel() is None:
-            raise HTTPException(403, "read-only dashboard")
 
     async def body(request: Request) -> dict:
         try:
@@ -822,19 +809,10 @@ def create_app(state: GatewayState) -> FastAPI:
         state.tracer.llm(
             aid, model, {**(dict(usage) if usage else {}), "effort": effort, "tier": role, "team": agent["team_id"]}, dt
         )
-        # Only retain a recognized action, never the model response or tool arguments.
-        action = None
-        for call in msg.get("tool_calls") or []:
-            function = call.get("function") if isinstance(call, dict) else None
-            name = function.get("name") if isinstance(function, dict) else None
-            if isinstance(name, str) and name in TOOL_LABELS:
-                action = name
-                break
         await on_loop(
             b.emit,
             "llm.call",
             aid,
-            action=action,
             model=model,
             effort=effort,
             tier=role,
@@ -903,24 +881,6 @@ def create_app(state: GatewayState) -> FastAPI:
     async def get_state(request: Request) -> dict:
         operator_only(request)
         return await on_loop(build_state, state)
-
-    @app.get("/hive/{asset}")
-    async def hive_asset(asset: str, request: Request) -> FileResponse:
-        operator_only(request)
-        path = HERE / "ui" / "hive" / asset
-        if not path.is_file() or path.suffix not in {".css", ".js", ".webp"}:
-            raise HTTPException(404)
-        return FileResponse(path)
-
-    @app.get("/v1/viewers")
-    async def viewers(request: Request) -> JSONResponse:
-        """The live service only needs session ownership, never the rest of the operator state."""
-        operator_only(request)
-        run = state.run_row()
-        return JSONResponse(
-            {"run_id": run["id"] if run else None, "browsers": state.browser.viewers() if state.browser else []},
-            headers={"Cache-Control": "no-store"},
-        )
 
     @app.get("/v1/events")
     async def events(request: Request, after: int = 0, once: int = 0) -> StreamingResponse:

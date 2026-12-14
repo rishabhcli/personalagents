@@ -12,7 +12,7 @@ from personalagents.bureau.cli import register_group
 
 @register_group
 def _inbox_group(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("inbox", help="Beehive Bureau's Primitive email inbox")
+    p = sub.add_parser("inbox", help="Bureau's Primitive email inbox")
     s = p.add_subparsers(dest="inbox_cmd", required=True)
     s.add_parser("address", help="print the address to email (the approver must email it once)").set_defaults(
         func=_address

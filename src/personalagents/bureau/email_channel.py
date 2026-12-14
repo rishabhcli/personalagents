@@ -285,7 +285,7 @@ class EmailChannel:
         for e in await asyncio.to_thread(self._client.list_emails, 50):
             self._seen.add(e.id)  # anything already there can never approve this batch
         m = _CODE_RE.search(text)
-        subject = f"Beehive Bureau needs your OK{' [code ' + m.group(1) + ']' if m else ''}"
+        subject = f"Bureau needs your OK{' [code ' + m.group(1) + ']' if m else ''}"
         self._sent_at = self._now()
         await asyncio.to_thread(self._client.send, self._approver, subject, text)
 
@@ -387,7 +387,7 @@ def _usd(cents: Any) -> str:
 
 def receipt_text(summary: dict, landed: Iterable[dict], trace_url: str | None) -> str:
     landed = list(landed)
-    lines = [f"Beehive Bureau receipt for run {summary.get('run_id', '?')}", ""]
+    lines = [f"Bureau receipt for run {summary.get('run_id', '?')}", ""]
     if not landed:
         lines.append("Nothing landed (no verified chores).")
     for i, r in enumerate(landed, 1):
@@ -413,7 +413,7 @@ def receipt_text(summary: dict, landed: Iterable[dict], trace_url: str | None) -
 def send_receipt(client: Any, to: str, summary: dict, landed: list[dict], trace_url: str | None) -> dict:
     """Email one receipt, then read delivery back: via the inbox if it is ours, else the synchronous SMTP result."""
     sent_at = time.time()
-    subject = f"Beehive Bureau receipt: {len(landed)} chore(s) done, run {summary.get('run_id', '?')}"
+    subject = f"Bureau receipt: {len(landed)} chore(s) done, run {summary.get('run_id', '?')}"
     mid = client.send(to, subject, receipt_text(summary, landed, trace_url))
     delivered, via = False, "none"
     own = None
@@ -444,33 +444,23 @@ def run_receipt_data(db_path: str | Path, run_id: str | None = None) -> tuple[di
         landed: list[dict] = []
         savings = 0
         q = (
-            "SELECT l.confirmation, l.verifier_id, k.action, k.site, k.payload_json, k.predicate, k.status "
-            "FROM landed l LEFT JOIN commits k ON k.id = l.commit_id ORDER BY l.id"
+            "SELECT l.confirmation, l.verifier_id, k.action, k.site, k.payload_json FROM landed l "
+            "LEFT JOIN commits k ON k.id = l.commit_id ORDER BY l.id"
         )
         for r in c.execute(q):
             p = json.loads(r["payload_json"] or "{}")
-            proof = json.loads(r["predicate"] or "{}")
             monthly = int(p.get("monthly_cents") or 0) if r["action"] == "cancel" else 0
             savings += monthly
             landed.append(
                 {
                     "action": r["action"] or "other",
-                    "label": proof.get("display_name") or p.get("label") or r["site"] or "",
-                    "amount_cents": int(proof.get("amount_cents") or p.get("amount_cents") or 0),
+                    "label": p.get("label") or r["site"] or "",
+                    "amount_cents": int(p.get("amount_cents") or 0),
                     "monthly_cents": monthly,
                     "confirmation": r["confirmation"],
                     "verifier_id": r["verifier_id"],
                 }
             )
-            if r["action"] == "pay" and r["status"] == "verified" and r["confirmation"] and b:
-                if proof.get("type") == "payment_posted" and proof.get("method") == "bank":
-                    landed[-1]["payment"] = {
-                        "confirmation": r["confirmation"],
-                        "paid_cents": proof["amount_cents"],
-                        "pending_cents": sum(proof["pending"].values()),
-                        "due_cents": proof["due_cents"],
-                        "remaining_cap_cents": b["cap_cents"] - spent,
-                    }
         summary = {
             "run_id": run_id or (run["id"] if run else "?"),
             "status": run["status"] if run else None,

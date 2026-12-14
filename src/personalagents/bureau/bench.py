@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-LABEL = "bench tasks and grader, run through the Beehive Bureau harness, not Harbor"
+LABEL = "bench tasks and grader, run through the Bureau harness, not Harbor"
 BENCH_DIR = Path(__file__).resolve().parents[3] / "vendor" / "personal-agent-bench"
 CONF_RE = re.compile(r"\bBL-[A-Z0-9]{6}\b")
 MAX_HELPERS = 5
@@ -186,7 +186,7 @@ def render_markdown(results: list[dict], held_out: set[str] | None = None) -> st
     pub, held = split_results(results, held_out)
     return "\n".join(
         [
-            "# personal-agent-bench results (Beehive Bureau)",
+            "# personal-agent-bench results (Bureau)",
             "",
             f"_{LABEL}_",
             "",

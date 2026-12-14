@@ -1,0 +1,5 @@
+{
+  "name": "Bureau",
+  "description": "Contained multi-agent personal operations platform with per-agent microVMs, a single-egress gateway, and verified human approvals.",
+  "requestFramePermissions": []
+}

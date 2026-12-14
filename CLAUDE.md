@@ -15,7 +15,7 @@ Team repo for a one-day hackathon at Frontier Tower SF. **Code freeze and Builde
 Judges reward deep use of each host's newest primitives (smol egress allowlist, credential placeholders and branching; Notte vaults, live viewer and merchant resolution; traceroot Loops, Signals and evals) and **final-state verification** ("an agent saying 'done' isn't proof").
 
 ## Plan
-The team is building **Beehive Bureau** (supersedes the overnight "Receipts" plan): a personal agent that runs a lead plus many helper agents, each in its own smol microVM, with one host gateway as the only pipe out. Writes need an approved commit, a hard spend cap and a batched approval (Photon iMessage, Primitive email or the Mission Control button). Notte browsers execute, verifiers re-check the world's own state, and traceroot traces feed lessons back into the next run's prompts. Read `README.md` first, then the design spec `docs/superpowers/specs/2026-12-13-bureau-design.md`, the plan `docs/superpowers/plans/2026-12-13-bureau.md` and the ledger `.superpowers/sdd/2026-12-13-bureau/progress.md`. Code is in `src/personalagents/bureau/`; drive it with `uv run python -m personalagents.bureau.cli {world,run,improve,bench,inbox} --help` (or `make swarm`). The BuilderBase text is in `docs/submission.md`. The old Receipts design in `~/Documents/Personal-Agents-Hackathon-2026-12-13/` is reference only.
+The team is building **Bureau** (supersedes the overnight "Receipts" plan): a personal agent that runs a lead plus many helper agents, each in its own smol microVM, with one host gateway as the only pipe out. Writes need an approved commit, a hard spend cap and a batched approval (Photon iMessage, Primitive email or the Mission Control button). Notte browsers execute, verifiers re-check the world's own state, and traceroot traces feed lessons back into the next run's prompts. Read `README.md` first, then the design spec `docs/superpowers/specs/2026-12-13-bureau-design.md`, the plan `docs/superpowers/plans/2026-12-13-bureau.md` and the ledger `.superpowers/sdd/2026-12-13-bureau/progress.md`. Code is in `src/personalagents/bureau/`; drive it with `uv run python -m personalagents.bureau.cli {world,run,improve,bench,inbox} --help` (or `make swarm`). The BuilderBase text is in `docs/submission.md`. The old Receipts design in `~/Documents/Personal-Agents-Hackathon-2026-12-13/` is reference only.
 
 ## Commands
 ```bash
@@ -67,7 +67,7 @@ Python is **3.12** (`.python-version`). Notte's SDK does not support 3.14+, and 
 **Photon** (texting the user for approvals and receipts), `photonhq-api` 0.12.0 (`import photon_api`):
 - Send API: `https://api.photon.codes/v1/projects/{id}/...`, with `Authorization: Bearer` and `Photon-Version: 2026-07-01`.
 - Receive replies over Socket.IO at path `/v1/projects/{id}/events/ws` (`message.received`), or by webhook.
-- iMessage **shared line is set up** (free plan, $100 credit): line number(s) in `PHOTON_SHARED_LINE`; `APPROVER_PHONE` approves, and `MEMBER_PHONES` (each needs a Photon shared-line assignment, possibly on another line) can text the hive but never approve.
+- iMessage **shared line is set up** (free plan, $100 credit): line number in `PHOTON_SHARED_LINE`; only `APPROVER_PHONE` (in `.env`) can text it.
   Shared lines are 1:1, can't message first and can't take calls: the approver must text the line once before the agent can reply. Voice needs a paid SMS/dedicated number.
 
 **Primitive** (agent email inbox), REST `https://api.primitive.dev/v1/emails`:

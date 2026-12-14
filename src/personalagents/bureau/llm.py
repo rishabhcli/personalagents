@@ -208,10 +208,6 @@ class LLMRouter:
             self._sems[key] = asyncio.Semaphore(SEMAPHORES[key])
         return self._sems[key]
 
-    async def aclose(self):
-        for client in self._clients.values():
-            await client.close()
-
     # -- policy
     def _pick_model(self, role: str) -> str:
         spec = self.settings.model_for(role)
@@ -236,6 +232,8 @@ class LLMRouter:
 
     # -- public
     async def chat(self, agent_id: str, role: str, messages: list[dict], tools: list[dict]) -> dict:
+        if role == "specialist" and not self.settings.glm_high_verified:
+            raise ValueError("GLM high effort unavailable")
         spec = self._pick_model(role)
         provider, model = split_model(spec)
         self._check_budget(provider)
@@ -357,7 +355,7 @@ class LLMRouter:
             kw["tools"] = tools
         if provider == "bedrock":
             kw["max_completion_tokens"] = self.settings.profile(role)[1]
-            if role == "specialist" and self.settings.glm_high_verified:
+            if role == "specialist":
                 kw["reasoning_effort"] = "high"
             if tools:
                 kw["tool_choice"] = "auto"

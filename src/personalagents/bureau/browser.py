@@ -50,11 +50,7 @@ def _default_client(settings: Any) -> Any:
 
 
 class BrowserPool:
-    def __init__(
-        self, settings: Any, public_base_url: str, *, client: Any = None,
-        goto_retry_s: float = GOTO_RETRY_S, payment_portal: Any = None,
-    ):
-        self._payment_portal = payment_portal
+    def __init__(self, settings: Any, public_base_url: str, *, client: Any = None, goto_retry_s: float = GOTO_RETRY_S):
         self.settings = settings
         self.public_base_url = public_base_url.rstrip("/")
         self._client = client
@@ -183,12 +179,7 @@ class BrowserPool:
                 browser = await pw.chromium.connect_over_cdp(endpoint, timeout=20000)
                 context = browser.contexts[0]
                 page = context.pages[0] if context.pages else await context.new_page()
-                url = self.url_for(entry.cap, site, path)
-                if self._payment_portal is not None:
-                    from .payment_browser import route_portal
-
-                    await route_portal(page, self._payment_portal, url, writable=form is not None)
-                return await drive_page(page, url, form, self._goto_retry_s)
+                return await drive_page(page, self.url_for(entry.cap, site, path), form, self._goto_retry_s)
         finally:
             await self.close(agent_id)
 

@@ -30,7 +30,7 @@ class BureauSettings:
     swarm_policy: str = "flat"
     max_captains: int = 3
     max_workers: int = 6
-    max_specialists: int = 12
+    max_specialists: int = 2
     glm_high_verified: bool = False
     bedrock_run_ceiling_usd: float = 3.0
     bedrock_run_tokens: int = 2_000_000
@@ -50,7 +50,7 @@ class BureauSettings:
     model_executor: str = "bedrock:zai.glm-5"
     openai_day_ceiling_usd: float = 85.0
     run_mode: str = "small"  # key into RUN_CEILINGS_USD
-    executor_mode: str = "http"  # http | browser | browser-payments
+    executor_mode: str = "http"  # http | browser
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 8790
     public_base_url: str | None = None  # cloudflared URL for Notte browsers
@@ -64,7 +64,6 @@ class BureauSettings:
     photon_project_id: str | None = field(default=None, repr=False)
     photon_shared_line: str | None = field(default=None, repr=False)
     approver_phone: str | None = field(default=None, repr=False)
-    member_phones: str | None = field(default=None, repr=False)  # may message the hive, never approve
 
     @property
     def run_ceiling_usd(self) -> float:
@@ -81,7 +80,7 @@ class BureauSettings:
             swarm_policy=_env("BUREAU_SWARM_POLICY", "flat"),
             max_captains=int(os.getenv("BUREAU_MAX_CAPTAINS", "3")),
             max_workers=int(os.getenv("BUREAU_MAX_WORKERS", "6")),
-            max_specialists=int(os.getenv("BUREAU_MAX_SPECIALISTS", str(cls.max_specialists))),
+            max_specialists=int(os.getenv("BUREAU_MAX_SPECIALISTS", "2")),
             glm_high_verified=os.getenv("BUREAU_GLM_HIGH_VERIFIED") == "1",
             bedrock_run_tokens=int(os.getenv("BUREAU_BEDROCK_RUN_TOKENS", "2000000")),
             bedrock_run_ceiling_usd=float(os.getenv("BUREAU_BEDROCK_RUN_USD", "3")),
@@ -103,7 +102,6 @@ class BureauSettings:
             photon_project_id=_env("PHOTON_PROJECT_ID"),
             photon_shared_line=_env("PHOTON_SHARED_LINE"),
             approver_phone=_env("APPROVER_PHONE"),
-            member_phones=_env("MEMBER_PHONES"),
         )
         return replace(base, **overrides) if overrides else base
 
@@ -121,9 +119,9 @@ class BureauSettings:
         if self.swarm_policy != "flat":
             return {
                 "lead": ("xhigh", 6000, 100),
-                "captain": ("high", 4800, 75),
-                "worker": ("medium", 3200, 45),
-                "specialist": ("high" if self.glm_high_verified else None, 2400, 45),
+                "captain": ("medium", 3200, 60),
+                "worker": ("low", 2400, 45),
+                "specialist": ("high", 2400, 45),
                 "verifier": ("low", 1800, 45),
                 "executor": (None, 1200, 35),
             }[tier]

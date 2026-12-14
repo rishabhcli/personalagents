@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from personalagents.bureau.broker import is_leaf, on_loop
+from personalagents.bureau.broker import on_loop
 
 OUT_LIMIT = 6000
 LOCAL_TOOLS = ("python", "read_file", "finish")
@@ -238,8 +238,6 @@ def run_schemas(state: Any, agent: Any) -> list[dict]:
     if getattr(state, "bill_flow", None) and role in ("lead", "helper"):
         return [state.bill_flow.schema(role), SCHEMAS["finish"]]
     available = schemas(agent["tier"] or role, getattr(state, "bench_scenario", None) is not None)
-    if is_leaf(agent):
-        available = [t for t in available if t["function"]["name"] not in {"delegate", "reallocate", "request_help"}]
     if state.broker.swarm:
         if role == "helper" and agent["task_id"] and state.broker.swarm.task(agent["task_id"])["kind"] == "check":
             return schemas("specialist")
@@ -249,8 +247,7 @@ def run_schemas(state: Any, agent: Any) -> list[dict]:
         if agent["tier"] == "worker" and not state.broker.swarm.glm:
             hidden.add("delegate")
         available = [t for t in available if t["function"]["name"] not in hidden]
-    mode = getattr(state.settings, "executor_mode", "http")
-    if mode in ("browser", "browser-payments") and role in ("executor", "verifier"):
+    if getattr(state.settings, "executor_mode", "http") == "browser" and role in ("executor", "verifier"):
         row = state.broker.conn.execute("SELECT action FROM commits WHERE id=?", (agent["commit_id"],)).fetchone()
         if row and row[0] == "pay":
             step = (
@@ -259,8 +256,6 @@ def run_schemas(state: Any, agent: Any) -> list[dict]:
                 else SCHEMAS["verify"]
             )
             return [step, SCHEMAS["finish"]]
-        if mode == "browser-payments":
-            return [t for t in available if not t["function"]["name"].startswith("browser_")]
         return [t for t in available if t["function"]["name"] != "http_post"]
     return available
 
@@ -788,7 +783,7 @@ async def _run(state: Any, agent: Any, name: str, args: dict) -> Any:
         if commit is None:
             raise ValueError("unknown commit")
         task = b.conn.execute("SELECT contract_json FROM tasks WHERE id = ?", (commit["task_id"],)).fetchone()
-        if state.settings.executor_mode in ("browser", "browser-payments") and commit["action"] == "pay":
+        if state.settings.executor_mode == "browser" and commit["action"] == "pay":
             from .payment_browser import payment_step
 
             await payment_step(state, agent, commit)

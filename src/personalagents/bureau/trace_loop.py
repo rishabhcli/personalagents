@@ -44,7 +44,7 @@ def project_id(run: Callable) -> str:
     """Read the project from the newest trace, with the project API key (a Loop command cannot)."""
     rows = _cli(run, "list", "--since", "24h", "--limit", "1", group="traces").get("data") or []
     if not rows or not rows[0].get("project_id"):
-        raise RuntimeError("no recent trace to read the traceroot project from. Run Beehive Bureau once first")
+        raise RuntimeError("no recent trace to read the traceroot project from. Run Bureau once first")
     return rows[0]["project_id"]
 
 

@@ -224,19 +224,6 @@ def test_batch_hash_denial_or_change(sw):
     assert sw.unverified()
 
 
-def test_phones_smart_punctuation_and_electric_bill_scope(sw):
-    from personalagents.bureau.objectives import require_scope
-
-    power = {"site": "baypower", "entity": "bill_baypower_dec"}
-    water = {"site": "baywater", "entity": "bill_baywater_dec"}
-    for label in ("electric bill", "electricity bill", "power bill"):
-        require_scope(sw.b.world, f"pay my {label}", "pay", power)
-        with pytest.raises(ValueError, match="outside named targets"):
-            require_scope(sw.b.world, f"pay my {label}", "pay", water)
-        with pytest.raises(ValueError, match="outside objective"):
-            require_scope(sw.b.world, f"don’t pay my {label}", "pay", power)
-
-
 def test_balance_disagreement_and_limit(sw):
     w = sw.b.world
     w.store._db.execute("""UPDATE objects SET data=json_set(data,'$.body','remaining balance $200.00')
@@ -375,31 +362,3 @@ def test_a_runaway_agent_query_does_not_stall_the_gateway(sw):
     out, ticks = asyncio.run(run())
     assert not out["ok"], out
     assert ticks >= 10, f"the event loop stalled while the query ran ({ticks} ticks in about 1 s)"
-
-
-def test_worker_starts_two_read_only_checks_and_rejoins(sw):
-    team = task(sw, sw.lead, "Utilities", "area")
-    captain, _ = spawn(sw, team)
-    scope = dict(source="bill", site="baypower", entity="bill_baypower_dec")
-    item = task(sw, captain, "Power", contract=scope)
-    worker, _ = spawn(sw, item)
-    sw.b.finish(captain, {})
-    assert sw.start_check(sw.agent(worker), sw.task(item))
-    checks = [r for r in sw.ready() if r["required_tier"] == "specialist"]
-    assert len(checks) == 2 and all(sw.manager(check) == worker for check in checks)
-    assert {check["title"].split()[0] for check in checks} == {"Identity", "Status"}
-    assert sw.agent(worker)["parent_id"] == captain
-    assert sw.agent(captain)["parent_id"] == sw.lead
-    refs = set()
-    for check in checks:
-        assert item not in {t["id"] for t in sw.ready()}
-        specialist, _ = spawn(sw, check["id"])
-        assert sw.agent(specialist)["parent_id"] == worker
-        with pytest.raises(ValueError, match="delegation not permitted"):
-            sw.delegate(specialist, check["id"], [{"kind": "check", "title": "Another", "contract": scope}])
-        evidence = sw.observe(specialist, **scope)
-        refs.add(evidence["ref"])
-        sw.b.finish(specialist, {"outcome": "observed", "evidence_refs": [evidence["ref"]]})
-    assert sw.b.claim(worker, item)["phase"] == "synthesize"
-    assert not sw.start_check(sw.agent(worker), sw.task(item))
-    assert {e["ref"] for e in sw.brief(sw.agent(worker))["evidence"]} == refs

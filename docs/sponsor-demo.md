@@ -1,4 +1,4 @@
-# Beehive Bureau payment rehearsal
+# Bureau payment rehearsal
 
 The demo asks why the agent would pay $120 on a $200 statement. A transfer of $80 appears in the bank and a billing email. Paying the full statement would duplicate that money. All accounts and payments are simulated.
 
@@ -7,13 +7,13 @@ The demo asks why the agent would pay $120 on a $200 statement. A transfer of $8
 Use a configured checkout with local smol machines, cloudflared, Notte, traceroot, OpenAI and Bedrock. The gateway binds to loopback. Only the browser proxy is tunneled. Do not publish the private viewer or a tunnel URL.
 
 ```sh
-uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --seed 7 --approval photon --no-receipt --deadline 150
+uv run python -m personalagents.bureau.cli run --bill bill_baypower_dec --seed 7 --approval ui --no-receipt --deadline 150
 ```
 
 Open Mission Control on the configured gateway port, normally `http://127.0.0.1:8790/`. A new run uses a fresh simulator. The dashboard stops when the run ends. The printed run directory retains the proof.
 
 1. Show the two independent reader VMs and the lead's decision. The lead must cite both sources, the pending transfer and the billing message. The gateway recomputes the net payment in cents. Only this bill can be proposed.
-2. Pause on the request. Show $120 reserved and $0 spent. Reply by iMessage with `YES <code>` or `NO <code>`. A changed source invalidates the frozen proposal. Approval after an expired request cannot spend.
+2. Pause on the request. Show $120 reserved and $0 spent. Choose **Approve** or **Decline**. A changed source invalidates the frozen proposal. Approval after an expired request cannot spend.
 3. An executor in a fresh VM uses a Notte browser to select the bank and clear the monthly add-on. A verifier in another VM opens a fresh, read-only session. The portal shows **partial** until the earlier transfer settles. The broker matches the exact receipt, method, posted amount, fees and add-ons against the simulator.
 4. Open the run in traceroot. Show the statement, bank, decision, approval, browser submission, browser reread and verification. Leave time for the browser sessions, especially if the tunnel hostname is still propagating.
 
@@ -29,7 +29,7 @@ Use the configured test approver and an already opened direct Photon thread. Thi
 
 1. After the service starts, have the configured approver forward one message to the Primitive inbox. Set its subject to `Fwd: bill_baypower_dec`. Put `Statement total: $200.00` on its own line. Both the message listing and full message must identify the verified sender. Only the statement ID and amount enter the job.
 2. Within ten minutes text **Pay my forwarded bill** to the Photon line. Multiple matching statements or an amount that differs from the portal stop the request. The forward never starts a job on its own. Reusing its email ID cannot enqueue another payment.
-3. Reply `YES <code>` or `NO <code>` to the approval. Check the original email thread for one receipt after verification. API acceptance does not establish that the recipient saw the message. If sending fails, check the original thread before retrying a receipt. Never rerun a payment to recover an email.
+3. Reply `YES <code>` or `NO <code>` to the approval. A private operator button is also available. Check the original email thread for one receipt after verification. API acceptance does not establish that the recipient saw the message. If sending fails, check the original thread before retrying a receipt. Never rerun a payment to recover an email.
 4. Text **WHY** to read back the last verified breakdown while the service is running. This creates no new request.
 
 ## Check the evidence

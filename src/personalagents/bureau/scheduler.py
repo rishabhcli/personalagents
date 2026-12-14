@@ -127,8 +127,8 @@ class Scheduler:
                     self._assigned["executor", cid] = aid
                 self._recover_commit_agents()
             self.close_hold_s = min(self.close_hold_s, 1)
-            if sw.tree and not sw.glm:
-                self.broker.emit("tier.unavailable", tier="specialist", reason="no Bedrock route or capacity")
+            if s.swarm_policy != "flat" and not s.glm_high_verified:
+                self.broker.emit("tier.unavailable", tier="specialist", reason="high effort unconfirmed")
         if self.now() >= self.deadline:
             return self._finish_run("stopped: deadline")
         self.lead_id = await self._spawn("lead")
@@ -262,7 +262,7 @@ class Scheduler:
             await asyncio.gather(*(self._spawn("helper", parent_id=self.lead_id) for _ in range(n)))
 
     def _browser_room(self) -> int:
-        if self.settings.executor_mode not in ("browser", "browser-payments"):
+        if self.settings.executor_mode != "browser":
             return 1 << 30
         busy = self._count(
             f"SELECT COUNT(*) FROM agents WHERE role IN ('executor', 'verifier') AND status NOT IN {TERMINAL}"
@@ -277,14 +277,7 @@ class Scheduler:
         for commit_id, _ in todo:
             self._assigned[(role, commit_id)] = ""  # reserve the slot before awaiting
             self._attempts[(role, commit_id)] = self._attempts.get((role, commit_id), 0) + 1
-        # The scheduler owns execution and independent verification. A GLM proposer is always a leaf.
-        from .broker import is_leaf
-
-        def manager(proposer):
-            row = self.broker.conn.execute("SELECT tier,model FROM agents WHERE id=?", (proposer,)).fetchone()
-            return self.lead_id if is_leaf(row) else proposer
-
-        ids = await asyncio.gather(*(self._spawn(role, parent_id=manager(p), commit_id=cid) for cid, p in todo))
+        ids = await asyncio.gather(*(self._spawn(role, parent_id=proposer, commit_id=cid) for cid, proposer in todo))
         for (cid, _), aid in zip(todo, ids, strict=True):
             self._assigned[(role, cid)] = aid
 
