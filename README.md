@@ -156,3 +156,4 @@ The first real run (`runs/bureau-small-1-20261213-115912`, small world, 5 minute
 - The world client serializes world requests through one lane, which limits very large swarms.
 - The lessons are generic templates (optionally model-written with `--llm`); they improve the prompts, not the code, so gains are probabilistic and measured against a noise rerun.
 - smol local VMs are bounded by the Mac (`BUREAU_MAX_VMS`); the full-scale run is shown alongside the stage-size numbers.
+
