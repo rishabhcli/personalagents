@@ -464,6 +464,8 @@ class ServiceConfig:
 
 
 class Service:
+    MAX_MESSAGE_ATTEMPTS = 5  # then a sequenced iMessage that keeps failing is skipped (logged, never silently)
+
     def __init__(
         self,
         cfg: ServiceConfig,
@@ -489,14 +491,10 @@ class Service:
         self.store = store or RequestStore(cfg.db_path)
         self.relay = PhotonRelay(photon) if photon else None
         env_overrides = (
-            {"BUREAU_EXECUTOR_MODE": settings.executor_mode}
-            if getattr(settings, "executor_mode", None)
-            else None
+            {"BUREAU_EXECUTOR_MODE": settings.executor_mode} if getattr(settings, "executor_mode", None) else None
         )
         self.runner: Runner = runner or (
-            lambda r, a, cb: subprocess_runner(
-                r, a, cb, Path(cfg.runs_dir), self.relay, env_overrides=env_overrides
-            )
+            lambda r, a, cb: subprocess_runner(r, a, cb, Path(cfg.runs_dir), self.relay, env_overrides=env_overrides)
         )
         self.active: dict[str, Any] | None = None  # {request_id, run_id, started_at}
         self.last: dict[str, Any] | None = None  # {request_id, run_id, outcome, finished_at}
@@ -762,6 +760,7 @@ class Service:
         assert self.photon is not None
         phone = getattr(self.settings, "approver_phone", None)
         message = None
+        attempts = 0
         while not self.stopping:
             try:
                 if message is None:
@@ -783,14 +782,20 @@ class Service:
                     if req and member:
                         self.reply_to[req["id"]] = member
                 self.photon.acknowledge(message.seq)
-                message = None
+                message, attempts = None, 0
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning("photon loop error: %s", type(e).__name__)
                 # Retry durable deliveries in order. The unique message ID also covers a crash before checkpoint.
+                attempts = attempts + 1 if message else 0
                 if message and not message.seq:
-                    message = None
+                    message, attempts = None, 0
+                elif message and attempts >= self.MAX_MESSAGE_ATTEMPTS:
+                    # One message that always fails must not block every later text, including YES/NO replies.
+                    log.warning("photon: skipping message seq %s after %s failed attempts", message.seq, attempts)
+                    self.photon.acknowledge(message.seq)
+                    message, attempts = None, 0
                 await asyncio.sleep(self.loop_retry_s)
 
     # -- replies (at most MAX_REPLIES per request, enforced in the store)

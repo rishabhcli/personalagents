@@ -805,3 +805,30 @@ async def test_relay_rejects_malformed_prompt_without_hanging():
                 await asyncio.wait_for(channel.send("No code here"), 2)
         finally:
             await channel.stop()
+
+
+@pytest.mark.anyio
+async def test_poison_message_is_skipped_so_later_texts_still_arrive():
+    phone = Phone()
+    service = Service(ServiceConfig(db_path=":memory:"), settings=SETTINGS, photon=phone)
+    service.loop_retry_s = 0.01
+    real_submit = service.submit
+    attempts = []
+
+    async def submit(channel, sender, text, external_id=None, **kw):
+        if text == "poison":
+            attempts.append(text)
+            raise RuntimeError("always fails")
+        return await real_submit(channel, sender, text, external_id, **kw)
+
+    service.submit = submit
+    await service.start()
+    try:
+        phone.handle_event(event("poison", "poison"), 1)
+        phone.handle_event(event("Are you ready", "ready"), 2)
+        await until(lambda: phone.cursor == 2)
+        assert phone.sent == ["I’m ready."]
+        assert len(attempts) == service.MAX_MESSAGE_ATTEMPTS
+    finally:
+        await service.stop()
+        service.store.close()

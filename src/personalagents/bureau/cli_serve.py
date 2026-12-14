@@ -5,8 +5,31 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
+import shutil
+import subprocess
+import sys
 
 from personalagents.bureau import cli
+
+log = logging.getLogger(__name__)
+
+
+def keep_awake() -> subprocess.Popen | None:
+    """Hold a macOS idle-sleep assertion for as long as this process lives.
+
+    A sleeping Mac drops the Photon socket and pauses child runs mid-deadline, so texts go unanswered and
+    approvals time out. `-i` blocks idle sleep; `-s` also keeps a lid-closed Mac awake while on AC power
+    (macOS still sleeps a lid-closed Mac on battery). `-w <pid>` exits on its own when the listener exits.
+    """
+    if sys.platform != "darwin" or not (exe := shutil.which("caffeinate")):
+        return None
+    return subprocess.Popen(
+        [exe, "-i", "-s", "-w", str(os.getpid())],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 @cli.register_group
@@ -29,6 +52,7 @@ def _serve_group(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--gateway-url", help="where each run's Mission Control lives")
     p.add_argument("--public-url", default=None, help="dashboard URL for replies (omit to keep local links off phones)")
     p.add_argument("--db", default="runs/service.db")
+    p.add_argument("--allow-sleep", action="store_true", help="let macOS idle-sleep while listening")
     p.set_defaults(func=cmd_serve)
 
 
@@ -90,6 +114,8 @@ def cmd_serve(a: argparse.Namespace) -> int:
         db_path=a.db,
     )
     svc = Service(cfg, settings=s, photon=photon, email_client=email_client, approver_email=approver_email)
+    if photon and not getattr(a, "allow_sleep", False) and keep_awake():
+        log.info("holding an idle-sleep assertion while listening for iMessage")
     print(
         f"Beehive Bureau Live on http://{a.host}:{a.port}/  photon={'connecting' if photon else 'off'} "
         f"email={'on' if email_client else 'off'} approval={cfg.approval}"

@@ -12,7 +12,6 @@
     "traceroot": {
       "type": "http",
       "url": "https://mcp.traceroot.ai/mcp",
-      "headers": { "Authorization": "Bearer ${TRACEROOT_API_KEY}" },
       "headersHelper": ".venv/bin/python -IB -c 'import json; from dotenv import dotenv_values; key = dotenv_values(\".env\").get(\"TRACEROOT_API_KEY\"); print(json.dumps({\"Authorization\": \"Bearer \" + key} if key else {}))'"
     },
     "smol": {
