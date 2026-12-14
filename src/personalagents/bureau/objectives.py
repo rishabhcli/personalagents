@@ -25,7 +25,7 @@ def names(world, goal, action):
         if action == "pay":
             aliases.update(set(b["name"].lower().split()) & {"power", "water"})
             if b["id"] == "baypower":
-                aliases.update({"electric bill", "electricity bill"})
+                aliases.update({"electric", "electricity", "electric bill", "electricity bill"})
         for alias in aliases:
             for m in re.finditer(r"\b" + re.escape(alias) + r"\b", goal):
                 clause = re.split(r"[.,;]|\band\b", goal[: m.start()])[-1]

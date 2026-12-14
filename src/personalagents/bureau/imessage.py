@@ -31,7 +31,7 @@ def label(value: str) -> str:
     name = " ".join(value.split())
     # The simulator sometimes supplies the portal slug and a database key as the label.
     for slug, display in (("baypower", "Bay Power & Gas"), ("baywater", "Bay Water Utility")):
-        if name.casefold() in {slug, f"{slug} bill_{slug}_dec", f"bill_{slug}_dec"}:
+        if re.fullmatch(rf"(?:{slug}\s+)?(?:bill_{slug}(?:_[a-z0-9]+)?|{slug})", name, re.I):
             return display
     return name
 

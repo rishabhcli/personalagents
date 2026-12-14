@@ -29,7 +29,8 @@ class PhotonRelay:
         if not prompt:
             return False
         code, opened, writer = prompt
-        if created_at is None or created_at < opened or writer.is_closing():
+        # Allow 1s for minor clock skew between Photon's server timestamp and the local Mac clock.
+        if created_at is None or created_at < opened - 1.0 or writer.is_closing():
             return False
         if not (parse_reply(text, code) or parse_denial(text, code)):
             return False

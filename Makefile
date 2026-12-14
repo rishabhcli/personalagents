@@ -60,7 +60,7 @@ BUREAU = uv run python -m personalagents.bureau.cli
 personal: ## Private Beehive Bureau Live on this Mac, with iMessage and read-only account tasks
 	BUREAU_EXECUTOR_MODE=browser-payments $(BUREAU) serve --personal --no-email --sandbox smol --swarm-policy tree --approval photon --db runs/imessage-service.db
 
-site: ## landing page on http://localhost:3000 (its Dashboard button opens Bureau Live on :8800)
+site: ## landing page on http://localhost:3000 (its Dashboard button opens Beehive Bureau Live on :8800)
 	bun install --frozen-lockfile && bun run dev
 
 live: ## Beehive Bureau Live: request queue + dashboard on http://localhost:8800 (make live iMessage intake)

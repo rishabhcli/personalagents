@@ -229,10 +229,11 @@ def test_phones_smart_punctuation_and_electric_bill_scope(sw):
 
     power = {"site": "baypower", "entity": "bill_baypower_dec"}
     water = {"site": "baywater", "entity": "bill_baywater_dec"}
-    for label in ("electric bill", "electricity bill", "power bill"):
+    for label in ("electric bill", "electricity bill", "power bill", "electric and water bills"):
         require_scope(sw.b.world, f"pay my {label}", "pay", power)
-        with pytest.raises(ValueError, match="outside named targets"):
-            require_scope(sw.b.world, f"pay my {label}", "pay", water)
+        if "water" not in label:
+            with pytest.raises(ValueError, match="outside named targets"):
+                require_scope(sw.b.world, f"pay my {label}", "pay", water)
         with pytest.raises(ValueError, match="outside objective"):
             require_scope(sw.b.world, f"don’t pay my {label}", "pay", power)
 

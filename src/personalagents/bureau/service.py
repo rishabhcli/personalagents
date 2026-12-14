@@ -86,6 +86,19 @@ def mask_sender(channel: str, raw: str | None) -> str:
     return "dashboard" if channel == "ui" else "***"
 
 
+_DEMO_PREFIX = re.compile(r"^demo(?: +|[:\-] +)(.*)$", re.I | re.S)
+
+
+def _demo_objective(text: str) -> tuple[bool, str]:
+    """Return (is_demo, objective) for personal-mode simulation requests."""
+    if text.casefold() == "demo":
+        return True, ""
+    m = _DEMO_PREFIX.match(text)
+    if not m:
+        return False, text
+    return True, m.group(1).strip()
+
+
 def is_approval_shaped(text: str) -> bool:
     """A coded response can never be a new objective."""
     return bool(APPROVAL_SHAPED.fullmatch(text or ""))
@@ -534,16 +547,20 @@ class Service:
         """
         command = " ".join(text.casefold().split()).rstrip(".?!").replace("’", "'")
         reply = imessage.greeting(command, bool(self.cfg.bill_id))
+        is_demo, demo_text = _demo_objective(text) if self.cfg.personal else (False, text)
         if self.cfg.personal and to:
             # A member can exercise the simulator, but has no grant for the owner's
             # account, memory or previous task (including STATUS and WHY).
-            if text.casefold().startswith("demo "):
+            if is_demo and demo_text:
                 return False
             if command in {"thanks", "thank you"}:
                 return True
-            if not reply or command in {"help", "what can you do", "how does this work"}:
+            if not reply or is_demo or command in {"help", "what can you do", "how does this work"}:
                 reply = "Personal accounts are private to the owner. Try “DEMO Cancel streaming” for a test run."
             await self._phone_notice(reply, to=to)
+            return True
+        if self.cfg.personal and is_demo and not demo_text:
+            await self._phone_notice("Start a test request with DEMO, for example: “DEMO Pay my power bill”.")
             return True
         if self.cfg.personal and command in {"help", "what can you do", "how does this work"}:
             reply = (
@@ -586,8 +603,10 @@ class Service:
             reply = imessage.why((self.last or {}).get("outcome", {}).get("payment"))
         elif command in {"thanks", "thank you"}:
             return True
-        elif re.fullmatch(r"(?:yes|no|approve|decline|okay|ok)(?: please)?|[0-9]{4}", command) or (
-            re.match(r"^(?:yes|no|approve|decline)\b[\s,.:!-]*[0-9]", command)
+        elif re.fullmatch(
+            r"(?:yes|no|approve|decline|deny|confirm|okay|ok)(?:\s+[0-9]+)?(?:\s+please)?|[0-9]{4}", command
+        ) or re.match(r"^(?:yes|no|approve|decline|deny|confirm|okay|ok)\b[\s,.:!-]*[0-9]", command) or re.match(
+            r"^(?:cancel|reject)\b[\s,.:!-]*[0-9]+\b", command
         ):
             if self.relay and self.relay.pending:
                 await (self._phone_notice(MEMBER_CANNOT_APPROVE, to=to) if to else self._phone_hint())
@@ -615,8 +634,9 @@ class Service:
         if self.cfg.personal:
             from .personal.live import Job
 
-            if text.casefold().startswith("demo "):
-                text = text[5:].strip()
+            is_demo, demo_text = _demo_objective(text)
+            if is_demo:
+                text = demo_text
                 if not text:
                     return None
             else:
