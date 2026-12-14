@@ -22,7 +22,7 @@ from personalagents.bureau.settings import BureauSettings
 log = logging.getLogger("bureau.scheduler")
 
 TICK_S = 0.5
-APPROVAL_LEAD_S = 60.0  # ask for approval at the latest this long before the deadline
+APPROVAL_LEAD_S = 90.0  # ask at the latest this long before the deadline: reading, replying and the browsers
 APPROVAL_RETRY_S = 10.0  # after a failed send, wait this long before asking again
 CLOSE_HOLD_S = 15.0  # default: all work final and the lead idle for this long before the root is verified
 MAX_ATTEMPTS = 3  # agents spawned per commit and role before the commit is failed
@@ -465,11 +465,12 @@ class Scheduler:
             return
         if self._count("SELECT COUNT(*) FROM approvals WHERE status = 'pending'"):
             return  # one batch at a time (the lead may have asked already)
-        if self.broker.swarm and not self.broker.ready_to_batch():
+        late = self.now() >= self.deadline - APPROVAL_LEAD_S
+        if self.broker.swarm and not self.broker.ready_to_batch(late=late):
             return
-        if not self.settled() and self.now() < self.deadline - APPROVAL_LEAD_S:
+        if not self.settled() and not late:
             return
-        if self.broker.swarm and self.broker.swarm.review("before approval"):
+        if self.broker.swarm and not late and self.broker.swarm.review("before approval"):
             return
         timeout_s = max(self.deadline - self.now(), 5.0)
         self._approval = asyncio.create_task(self.approvals.request_and_wait(timeout_s))

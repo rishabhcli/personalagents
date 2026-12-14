@@ -455,3 +455,48 @@ def test_member_phone_reaches_the_hive_gets_its_own_reply_and_cannot_approve():
         assert ph.sent == [(MEMBER, "I ran out of time before I could confirm the result.")]
 
     asyncio.run(go())
+
+
+def test_subprocess_runner_inherits_settings_executor_mode(monkeypatch):
+    monkeypatch.delenv("BUREAU_EXECUTOR_MODE", raising=False)
+    captured: dict[str, str | None] = {}
+
+    class FakeProc:
+        returncode = 0
+        stdout = None
+
+    async def fake_exec(*argv, **kwargs):
+        captured["mode"] = kwargs["env"].get("BUREAU_EXECUTOR_MODE")
+        return FakeProc()
+
+    async def fake_read(proc, runs_dir, rid, cb):
+        return svc.RunResult(0, "")
+
+    monkeypatch.setattr(svc.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(svc, "_read_run", fake_read)
+
+    async def go():
+        s = svc.Service(
+            svc.ServiceConfig(db_path=":memory:"),
+            settings=SimpleNamespace(executor_mode="browser-payments"),
+        )
+        res = await s.runner({"id": 1}, ["python", "-V"], lambda _: None)
+        assert res.returncode == 0
+        assert captured["mode"] == "browser-payments"
+
+    asyncio.run(go())
+
+
+def test_demo_prefix_outside_personal_mode_runs_the_chore_not_the_word():
+    """17:13: a bare "DEMO" became a run's objective, started 18 agents and replied with a failure."""
+
+    async def go():
+        ph = FakePhoton()
+        s = make(ok_runner(), photon=ph)
+        assert await s.submit("imessage", PHONE, "DEMO") is None
+        assert not s.store.list()
+        assert ph.sent and "Pay my power bill" in ph.sent[-1]
+        req = await s.submit("imessage", PHONE, "DEMO Pay my power bill")
+        assert req is not None and s.store.list()[0]["text"] == "Pay my power bill"
+
+    asyncio.run(go())

@@ -15,7 +15,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import httpx
@@ -30,19 +30,23 @@ MAX_ACTION_LINES = 8
 
 # --------------------------------------------------------------------------- reply parsing
 
-_YES_RE = re.compile(r"\W*yes[\s,:;.!\-]*(\d+)\W*", re.I | re.A)
-_NO_RE = re.compile(r"\W*no[\s,:;.!\-]*(\d+)\W*", re.I | re.A)
+_YES_RE = re.compile(r"\W*yes[\s,:;.!\-]*([0-9]+)\W*", re.I)
+_NO_RE = re.compile(r"\W*no[\s,:;.!\-]*([0-9]+)\W*", re.I)
+
+
+def _norm_reply(text: str | None) -> str:
+    return " ".join((text or "").split())
 
 
 def parse_reply(text: str, code: str) -> bool:
     """True only for `YES <code>` (case-insensitive, optional punctuation and spaces)."""
-    m = _YES_RE.fullmatch(text or "")
+    m = _YES_RE.fullmatch(_norm_reply(text))
     return bool(m) and m.group(1) == str(code)
 
 
 def parse_denial(text: str, code: str) -> bool:
     """True only for `NO <code>`; a bare "no" is ignored (rejection is code-bound like approval)."""
-    m = _NO_RE.fullmatch(text or "")
+    m = _NO_RE.fullmatch(_norm_reply(text))
     return bool(m) and m.group(1) == str(code)
 
 
@@ -209,6 +213,21 @@ def _sender_phone(sent_by: Any) -> str:
     return str(sent_by or "")
 
 
+def _parse_ts(value: Any) -> float | None:
+    """Parse an ISO-8601 string or epoch seconds into a UTC timestamp, or None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
 def pick_thread(
     items: Sequence[Mapping[str, Any]], approver_phone: str, shared_line: str | None = None
 ) -> tuple[str, str] | None:
@@ -219,7 +238,7 @@ def pick_thread(
     """
     if not approver_phone:
         return None
-    best: tuple[str, tuple[str, str]] | None = None
+    best: tuple[tuple[float, str], tuple[str, str]] | None = None
     for m in items:
         sent_by = m.get("sentBy") or {}
         space_obj = m.get("space") or {}
@@ -230,15 +249,17 @@ def pick_thread(
             continue
         if not _on_our_line(receiver, shared_line):
             continue
-        if not (space and ours) or sent_by.get("kind") == "agent":
+        if not (space and ours) or sent_by.get("kind", "human") != "human":
             continue
         if space_obj.get("kind") != "direct":
             continue
         if not _same_phone(_sender_phone(sent_by), approver_phone):
             continue
-        stamp = str(m.get("createdAt") or "")
-        if best is None or stamp > best[0]:
-            best = (stamp, (space, ours))
+        raw_stamp = str(m.get("createdAt") or "")
+        ts = _parse_ts(m.get("createdAt"))
+        key = (ts if ts is not None else float("-inf"), raw_stamp)
+        if best is None or key > best[0]:
+            best = (key, (space, ours))
     return best[1] if best else None
 
 
@@ -340,8 +361,7 @@ class PhotonChannel:
             return None
         if seq and (not isinstance(mid, str) or not mid or obj.get("projectId") != self._s.photon_project_id):
             return None
-        stamp = obj.get("createdAt")
-        created_at = datetime.fromisoformat(stamp).timestamp() if stamp else None
+        created_at = _parse_ts(obj.get("createdAt"))
         if mid:
             if mid in self._seen:
                 return None
@@ -448,13 +468,23 @@ class PhotonChannel:
         headers = {"Authorization": f"Bearer {self._s.photon_api_key}", "Photon-Version": self._version}
         try:
             async with self._client() as http:
-                resp = await http.get(
-                    f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
-                    params={"direction": "received", "pageSize": 50},
-                    headers=headers,
-                )
-            resp.raise_for_status()
-            items = resp.json().get("items") or []
+                for attempt in range(3):
+                    try:
+                        resp = await http.get(
+                            f"{self._base}/v1/projects/{self._s.photon_project_id}/messages",
+                            params={"direction": "received", "pageSize": 50},
+                            headers=headers,
+                        )
+                        resp.raise_for_status()
+                        items = resp.json().get("items") or []
+                        break
+                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                        if attempt == 2 or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code not in (429, 500, 502, 503, 504)
+                        ):
+                            raise
+                        await asyncio.sleep(0.25 * 2**attempt)
         except Exception as e:  # network/shape trouble => caller raises the friendly error
             log.warning("photon: thread lookup failed: %s", type(e).__name__)
             return None
@@ -505,7 +535,7 @@ class PhotonChannel:
         if not result.get("ok") or result.get("projectId") != pid or result.get("apiVersion") != self._version:
             raise RuntimeError("Photon subscription rejected")
         if not self.cursor:
-            self.acknowledge(int(result["startSeq"]))
+            self.acknowledge(int(result.get("startSeq") or 0))
         self.connected = True
         log.info("photon: subscribed to iMessage")
         while (item := await deliveries.get()) is not None:

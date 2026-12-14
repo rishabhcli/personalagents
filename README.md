@@ -84,6 +84,12 @@ With `browser-payments`, the gateway serves the assigned payment page over the e
 
 The service owns one Photon subscription. It forwards a fresh coded answer to the active child over a private socket. Restart with the same queue database to resume from the saved Photon cursor. A repeated message ID cannot start another job. An interrupted running request is marked failed and needs review before retrying.
 
+To rehearse the full iMessage payment flow locally with real smol VMs, coded `YES` approval, and separate Notte browser submission and verification (without sending messages to a live phone):
+
+```sh
+uv run python scripts/rehearse_imessage.py
+```
+
 ## Rehearse one verified payment
 
 ```sh

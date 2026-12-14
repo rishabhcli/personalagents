@@ -525,3 +525,283 @@ async def test_personal_demo_payment_through_subprocess_to_verified_result(tmp_p
     finally:
         await service.stop()
         service.store.close()
+
+
+@pytest.mark.anyio
+async def test_relay_tolerates_minor_clock_skew_and_nbsp_reply():
+    from personalagents.bureau import imessage
+    from personalagents.bureau.approval import parse_denial, parse_reply
+    from personalagents.bureau.photon_relay import PhotonRelay, RelayedPhotonChannel
+
+    assert parse_reply("YES\u00a04821", "4821")
+    assert parse_denial("NO\u00a04821!", "4821")
+    assert not parse_reply("YES ٤٨٢١", "4821")
+    assert imessage.greeting("Hey\u00a0Astra, are you ready?") == "I’m ready."
+
+    phone = Phone()
+    relay = PhotonRelay(phone)
+    async with relay.link() as sock:
+        channel = RelayedPhotonChannel(sock.detach())
+        await channel.start()
+        try:
+            await channel.send("Reply YES 0421 or NO 0421.")
+            skewed = (datetime.now(UTC) - timedelta(seconds=3)).timestamp()
+            assert await relay.reply("YES\u00a00421", skewed)
+            assert await asyncio.wait_for(anext(channel.replies()), 1) == ("photon", "YES\u00a00421")
+        finally:
+            await channel.stop()
+
+
+def test_imessage_outcome_and_why_support_multi_payment_breakdowns():
+    from personalagents.bureau import imessage
+
+    p1 = {"paid_cents": 12000, "due_cents": 20000, "pending_cents": 8000, "confirmation": "BL-PAY111"}
+    p2 = {"paid_cents": 8640, "due_cents": 8640, "pending_cents": 0, "confirmation": "BL-PAY222"}
+    out = {
+        "status": "done",
+        "landed": 2,
+        "payments": [p1, p2],
+        "results": [
+            {"action": "pay", "amount_cents": 12000, "label": "Bay Power & Gas"},
+            {"action": "pay", "amount_cents": 8640, "label": "Bay Water Utility"},
+        ],
+        "confirmations": ["BL-PAY111", "BL-PAY222"],
+    }
+    msg = imessage.outcome(out)
+    assert "Paid $120 to Bay Power & Gas." in msg and "Paid $86.40 to Bay Water Utility." in msg
+    assert "$80 is still pending." in msg and "BL-PAY111, BL-PAY222" in msg
+    assert imessage.why(None, [p1, p2]) == (
+        "The bill was $200. $80 was already pending, leaving $120.\nThe full $86.40 was due."
+    )
+
+
+@pytest.mark.anyio
+async def test_photon_thread_sorting_retry_and_timestamp_resilience():
+    from types import SimpleNamespace
+
+    from personalagents.bureau.approval import pick_thread
+
+    approver = MESSAGE["sentBy"]["handle"]
+    items = [
+        {
+            "createdAt": "2026-12-13T18:56:42Z",
+            "sentBy": {"id": "pho_usr_h", "handle": approver, "kind": "human"},
+            "receivedBy": {"id": "pho_usr_old", "kind": "agent"},
+            "space": {"id": "spc_old", "kind": "direct"},
+        },
+        {
+            "createdAt": "2026-12-13T18:56:42.100Z",
+            "sentBy": {"id": "pho_usr_h", "handle": approver, "kind": "human"},
+            "receivedBy": {"id": "pho_usr_new", "kind": "agent"},
+            "space": {"id": "spc_new", "kind": "direct"},
+        },
+    ]
+    assert pick_thread(items, approver) == ("spc_new", "pho_usr_new")
+
+    calls = 0
+    fixture = json.loads((HERE / "fixtures/photon_messages.json").read_text())
+
+    class FlakyHttp:
+        async def get(self, url, params=None, headers=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise httpx.ReadTimeout("transient")
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: fixture)
+
+        async def post(self, url, json=None, headers=None):
+            return SimpleNamespace(raise_for_status=lambda: None)
+
+    ch = PhotonChannel(
+        BureauSettings(
+            photon_api_key="k",
+            photon_project_id=MESSAGE["projectId"],
+            photon_shared_line=MESSAGE["receivedBy"]["handle"],
+            approver_phone=approver,
+        ),
+        http=FlakyHttp(),
+    )
+    await ch.send("ok")
+    assert calls == 2 and ch.space_id == "pho_spc_direct"
+
+    ch2 = PhotonChannel(SETTINGS, http=object())
+    ch2.handle_event(event("hello", "naive", createdAt="2026-12-13T18:56:42"))
+    ch2.handle_event(event("world", "invalid", createdAt="not-a-timestamp"))
+    first = await asyncio.wait_for(ch2.next_message(), 1)
+    second = await asyncio.wait_for(ch2.next_message(), 1)
+    assert first.created_at is not None and second.created_at is None and second.text == "world"
+
+
+@pytest.mark.anyio
+async def test_objectives_natural_gas_dispute_and_exclusion_clauses(tmp_path):
+    import yaml
+
+    from personalagents.bureau.objectives import names, require_scope
+    from personalagents.bureau.world import generate, serve
+
+    scenario, _ = generate.generate(1, "small")
+    (tmp_path / "scenario.yaml").write_text(yaml.safe_dump(scenario))
+    world = serve.WorldClient(tmp_path / "scenario.yaml", tmp_path / "world.db")
+    try:
+        power = {"site": "baypower", "entity": "bill_baypower_dec"}
+        water = {"site": "baywater", "entity": "bill_baywater_dec"}
+        dispute = {"site": "coastbank", "entity": "tx_unauth_001"}
+        require_scope(world, "pay my gas bill", "pay", power)
+        with pytest.raises(ValueError, match="outside named targets"):
+            require_scope(world, "pay my gas bill", "pay", water)
+        assert names(world, "cancel unused subscriptions except fitloop and tunewave", "cancel") == (
+            set(),
+            {"fitloop", "tunewave"},
+        )
+        assert names(world, "don't cancel fitloop and pay my power bill", "pay") == ({"baypower"}, set())
+        for phrase in (
+            "dispute the unauthorized charge",
+            "dispute the globaltech charge",
+            "dispute the $189 charge",
+            "dispute the suspicious charge",
+        ):
+            require_scope(world, phrase, "dispute", dispute)
+        with pytest.raises(ValueError, match="dispute target unclear"):
+            require_scope(world, "dispute the netflix charge", "dispute", dispute)
+    finally:
+        await world.aclose()
+
+
+@pytest.mark.anyio
+async def test_service_pending_phrases_nbsp_approval_and_multi_chore_why(tmp_path):
+    import yaml
+
+    from personalagents.bureau import db as bureau_db
+    from personalagents.bureau import imessage, outcomes
+    from personalagents.bureau.broker import Broker
+    from personalagents.bureau.service import is_approval_shaped
+    from personalagents.bureau.world import generate, serve
+
+    assert is_approval_shaped("YES\u00a01234")
+
+    phone = Phone()
+    cfg = ServiceConfig(
+        personal=True,
+        approval="photon",
+        db_path=str(tmp_path / "live.db"),
+        runs_dir=str(tmp_path / "runs"),
+        extra_run_args=["--swarm-policy", "tree"],
+    )
+    service = Service(cfg, settings=SETTINGS, photon=phone)
+    build = service.build_argv
+    service.build_argv = lambda req: [
+        sys.executable,
+        "-c",
+        PAYMENT_CHILD,
+        str(HERE.resolve()),
+        str(tmp_path),
+        *build(req)[3:],
+        "--deadline",
+        "25",
+    ]
+    await service.start()
+    try:
+        phone.handle_event(event("DEMO: Pay my power bill", "pay-goal"), 1)
+        await until(lambda: service.relay.pending or service.last, 25)
+        assert service.relay.pending
+        code = re.search(r"Reply YES (\d{4}) or NO \1\.", phone.sent[-1])[1]
+        phone.handle_event(event("Yes, go ahead", "natural-yes"), 2)
+        await until(lambda: phone.sent[-1] == "Reply YES or NO with the latest four-digit code.")
+        phone.handle_event(event("WHY", "why-during"), 3)
+        await until(lambda: phone.sent[-1] == "I’m waiting for your approval.")
+        skewed = (datetime.now(UTC) - timedelta(seconds=3)).isoformat()
+        phone.handle_event(event(f"YES\u00a0{code}", "approve", createdAt=skewed), 4)
+        await until(
+            lambda: service.last and service.store.replies() and service.store.replies()[-1]["kind"] == "finish",
+            25,
+        )
+        phone.handle_event(event("Sounds good!", "ack-1"), 5)
+        phone.handle_event(event("Thx", "ack-2"), 6)
+        await until(lambda: phone.cursor == 6)
+        assert len(service.store.list()) == 1
+    finally:
+        await service.stop()
+        service.store.close()
+
+    # Multi-chore run preserving payment breakdown for _receipt_figures and WHY.
+    scenario, _ = generate.generate(1, "small")
+    run_dir = tmp_path / "multi-run"
+    run_dir.mkdir()
+    (run_dir / "scenario.yaml").write_text(yaml.safe_dump(scenario))
+    world = serve.WorldClient(run_dir / "scenario.yaml", run_dir / "world.db")
+    conn = bureau_db.connect(run_dir / "bureau.db")
+    bureau_db.init(conn)
+    try:
+        broker = Broker(conn, cap_cents=30000, do_not_touch=[])
+        broker.world = world
+        conn.execute("INSERT INTO runs(id,objective,mode,started_at,status) VALUES('r1','multi','small',1,'done')")
+        t1 = broker.create_task("Streamly", "cancel", "item")
+        t2 = broker.create_task("Power", "pay", "item")
+        c1 = broker.propose_commit(
+            "a1",
+            t1,
+            "cancel",
+            "streamly",
+            "POST",
+            "/cancel/confirm",
+            {"monthly_cents": 1599, "form": {}},
+            None,
+            broker.facts(),
+        )
+        p = outcomes.payment(world, "baypower", "bill_baypower_dec")
+        rid = broker.reserve("a1", t2, "baypower", p["amount_cents"])
+        c2 = broker.propose_commit(
+            "a1",
+            t2,
+            "pay",
+            "baypower",
+            "POST",
+            "/pay/bill_baypower_dec",
+            {"amount_cents": p["amount_cents"], "form": {"amount": "120.00", "method": "bank"}},
+            rid,
+            broker.facts(),
+        )
+        cancel_pred = json.dumps(
+            {"type": "subscription_cancelled", "site": "streamly", "entity": "sub_streamly", "display_name": "Streamly"}
+        )
+        conn.execute("UPDATE commits SET status='verified', predicate=? WHERE id=?", (cancel_pred, c1))
+        conn.execute("UPDATE commits SET status='verified', predicate=? WHERE id=?", (json.dumps(p), c2))
+        conn.execute("UPDATE reservations SET status='spent' WHERE id=?", (rid,))
+        conn.execute(
+            "INSERT INTO landed(task_id,commit_id,verifier_id,confirmation,evidence_json,created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (t1, c1, "v1", "BL-CAN111", "{}", 1),
+        )
+        conn.execute(
+            "INSERT INTO landed(task_id,commit_id,verifier_id,confirmation,evidence_json,created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (t2, c2, "v2", "BL-PAY222", "{}", 2),
+        )
+        conn.commit()
+        svc = Service(ServiceConfig(db_path=":memory:"), settings=SETTINGS)
+        extra = await svc._receipt_figures({"summary": {"run_id": "r1", "run_dir": str(run_dir)}})
+        assert extra["payment"]["paid_cents"] == 12000 and extra["payment"]["pending_cents"] == 8000
+        out = {"status": "done", "landed": 2, **extra}
+        msg = imessage.outcome(out)
+        assert "Canceled Streamly." in msg and "Paid $120 to Bay Power & Gas." in msg
+        assert "$80 is still pending." in msg
+        assert imessage.why(out["payment"]) == "The bill was $200. $80 was already pending, leaving $120."
+        svc.store.close()
+    finally:
+        conn.close()
+        await world.aclose()
+
+
+@pytest.mark.anyio
+async def test_relay_rejects_malformed_prompt_without_hanging():
+    from personalagents.bureau.photon_relay import PhotonRelay, RelayedPhotonChannel
+
+    relay = PhotonRelay(Phone())
+    async with relay.link() as sock:
+        channel = RelayedPhotonChannel(sock.detach())
+        await channel.start()
+        try:
+            with pytest.raises(RuntimeError, match="unavailable"):
+                await asyncio.wait_for(channel.send("No code here"), 2)
+        finally:
+            await channel.stop()

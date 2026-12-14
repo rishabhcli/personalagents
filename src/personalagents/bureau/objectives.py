@@ -8,6 +8,7 @@ from . import outcomes
 VERBS = {"pay": r"pay|settle", "cancel": r"cancel|terminate|unsubscribe", "dispute": "dispute"}
 NEG = r"(?:do not|don['’]t|never|avoid|no|except|exclude|excluding|without|skip|keep|leave|but not|not)"
 TYPES = {"pay": "payment_posted", "cancel": "subscription_cancelled", "dispute": "dispute_submitted"}
+_CLAUSE_SPLIT = re.compile(rf"[.,;]|\band\b(?=\s+(?:{'|'.join(VERBS.values())}|{NEG})\b)")
 
 
 def requested(goal, action):
@@ -23,12 +24,12 @@ def names(world, goal, action):
     for b in world.objects(kind):
         aliases = {b["id"], b["name"].lower()}
         if action == "pay":
-            aliases.update(set(b["name"].lower().split()) & {"power", "water"})
+            aliases.update(set(b["name"].lower().split()) & {"power", "water", "gas"})
             if b["id"] == "baypower":
                 aliases.update({"electric", "electricity", "electric bill", "electricity bill"})
         for alias in aliases:
             for m in re.finditer(r"\b" + re.escape(alias) + r"\b", goal):
-                clause = re.split(r"[.,;]|\band\b", goal[: m.start()])[-1]
+                clause = _CLAUSE_SPLIT.split(goal[: m.start()])[-1]
                 bucket = excluded if re.search(r"\b" + NEG + r"\b", clause) else targets
                 bucket.add(b["id"])
     return targets - excluded, excluded
@@ -48,7 +49,20 @@ def require_scope(world, goal, action, pred):
     if not requested(goal, action):
         raise ValueError("action outside objective")
     if action == "dispute":
-        if pred["entity"] not in goal and not re.search(r"unauthori[sz]ed|unrecogni[sz]ed|fraud", goal):
+        tx = outcomes.record(world, "transaction", pred["entity"])
+        merchant = str(tx.get("merchant") or "").lower()
+        merchant_words = [w for w in re.split(r"[^a-z0-9]+", merchant) if len(w) >= 4]
+        amount_str = str(tx.get("amount") or "")
+        amount_tokens = {f"${amount_str}", f"${amount_str.removesuffix('.00')}"} if amount_str else set()
+        if (
+            pred["entity"] not in goal
+            and not re.search(
+                r"\b(?:unauthori[sz]ed|unrecogni[sz]ed|fraud|suspicious|unknown|unfamiliar|scam|bogus)\b", goal
+            )
+            and not (merchant and merchant in goal)
+            and not any(re.search(rf"\b{re.escape(w)}\b", goal) for w in merchant_words)
+            and not any(re.search(re.escape(tok) + r"(?!\d)", goal) for tok in amount_tokens)
+        ):
             raise ValueError("dispute target unclear")
         return
     named, excluded = names(world, goal, action)

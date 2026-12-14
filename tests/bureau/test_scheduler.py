@@ -386,3 +386,41 @@ async def test_rejected_and_checks_failed_do_not_block_verified(broker):
     _commit(broker, "c2", item, "rejected")
     _set(broker, "UPDATE agents SET status='done' WHERE role='lead'")
     assert (await asyncio.wait_for(t, 10))["status"] == "done"
+
+
+def _swarm_scheduler(tmp_path, clock, deadline):
+    from personalagents.bureau.swarm import Swarm
+
+    conn = db.connect(tmp_path / "sw.db")
+    db.init(conn)
+    broker = Broker(conn, cap_cents=30000, do_not_touch=[], now=clock)
+    settings = BureauSettings(swarm_policy="tree")
+    root = broker.create_task("root", "cancel unused subscriptions", "objective")
+    sw = Swarm(broker, settings, root, deadline)
+    ap = FakeApprovals()
+    sch = Scheduler(broker, FakeSandbox(), settings, ap, "http://gw", now=clock)
+    sch.deadline, sch.root_id = deadline, root
+    sw.lead, _ = broker.register_agent("lead")
+    sch.lead_id = sw.lead
+    _set(broker, "UPDATE agents SET tier='lead', task_id=?, status='done', epoch=1 WHERE id=?", root, sw.lead)
+    ready = broker.create_task("streamly", "g", "item", parent_id=root)
+    stuck = broker.create_task("dispute", "g", "item", parent_id=root)
+    _set(broker, "UPDATE tasks SET status='done' WHERE id=?", ready)
+    _set(broker, "UPDATE tasks SET status='claimed' WHERE id=?", stuck)
+    _commit(broker, "c1", ready, "awaiting_approval")
+    return sch, ap
+
+
+@pytest.mark.anyio
+async def test_swarm_asks_for_approval_before_the_deadline_even_if_a_task_is_stuck(tmp_path):
+    """Demo run 17:19: five cancellations waited from 43 s while a dispute item kept the tree open until 296 s."""
+    clock = Clock()
+    sch, ap = _swarm_scheduler(tmp_path, clock, deadline=clock.t + 300)
+    sch._maybe_request_approval()
+    await asyncio.sleep(0)
+    assert ap.calls == 0  # early on, the batch still waits for the tree to settle
+    clock.t += 300 - 90  # 90 s left: inside the approval window
+    sch._maybe_request_approval()
+    await asyncio.sleep(0)
+    assert ap.calls == 1
+    await sch._cancel_approval()

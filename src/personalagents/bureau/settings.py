@@ -27,6 +27,7 @@ class BureauSettings:
     max_agents_alive: int = 300
     max_vms: int = 100  # S1: hypervisor cap ~128 VMs at 128 MB / 1 CPU
     max_browsers: int = 20
+    browser_linger_s: float = 12.0  # keep a finished payment's browser on screen this long (0: close at once)
     swarm_policy: str = "flat"
     max_captains: int = 3
     max_workers: int = 6
@@ -78,6 +79,7 @@ class BureauSettings:
             max_agents_alive=int(_env("BUREAU_MAX_AGENTS_ALIVE", str(cls.max_agents_alive)) or cls.max_agents_alive),
             max_vms=int(_env("BUREAU_MAX_VMS", str(cls.max_vms)) or cls.max_vms),
             max_browsers=int(_env("BUREAU_MAX_BROWSERS", str(cls.max_browsers)) or cls.max_browsers),
+            browser_linger_s=float(_env("BUREAU_BROWSER_LINGER_S", str(cls.browser_linger_s)) or 0),
             swarm_policy=_env("BUREAU_SWARM_POLICY", "flat"),
             max_captains=int(os.getenv("BUREAU_MAX_CAPTAINS", "3")),
             max_workers=int(os.getenv("BUREAU_MAX_WORKERS", "6")),

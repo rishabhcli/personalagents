@@ -82,7 +82,19 @@ class FactView:
         return bool(self._one("SELECT 1 FROM world_writes WHERE site = ? AND path = ? AND accepted = 1", (site, path)))
 
     def transaction(self, txn_id: str):
-        return self._one("SELECT * FROM transactions WHERE id = ?", (txn_id,))
+        row = self._one("SELECT * FROM transactions WHERE id = ?", (txn_id,))
+        if row is not None:
+            return row
+        # Tree workers read a charge with inspect_source: the broker's own read of the bank record, which agents
+        # cannot write. A charge the bank marks as recognized is not a dispute candidate.
+        obs = self._one(
+            "SELECT data_json FROM observations WHERE source = 'charge' AND entity = ? ORDER BY created_at DESC",
+            (txn_id,),
+        )
+        data = json.loads(obs[0] or "{}") if obs else {}
+        if not data.get("descriptor") or data.get("recognized") is True:
+            return None
+        return {"id": txn_id, "descriptor": data["descriptor"]}
 
     def merchant(self, descriptor: str):
         row = self._one("SELECT * FROM merchants WHERE descriptor = ?", (descriptor,))

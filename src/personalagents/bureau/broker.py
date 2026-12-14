@@ -706,10 +706,14 @@ class Broker:
         self._set_task(row["task_id"], "failed")
         self._emit("approval.stale", task_id=row["task_id"], commit_id=row["id"])
 
-    def ready_to_batch(self):
-        if self.swarm and self.swarm.agent(self.swarm.lead)["status"] in ("working", "starting"):
-            return False
+    def ready_to_batch(self, late=False):
+        """One batch per run, once planning settles. Late in the run (`late`), ask with what is ready rather than
+        let one stuck item or a busy lead hold every finished action past the deadline."""
         if self.stopped or self.conn.execute("SELECT 1 FROM approvals WHERE status!='expired'").fetchone():
+            return False
+        if late:
+            return True
+        if self.swarm and self.swarm.agent(self.swarm.lead)["status"] in ("working", "starting"):
             return False
         # Planning may be complete while its action outcomes are still waiting on approval.
         return not self.conn.execute(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextvars import ContextVar
 
 from . import outcomes
@@ -10,6 +11,13 @@ from .broker import CycleError, DepthExceeded, FanoutExceeded, _j
 
 # Set per request by the gateway. Broker work runs inline in that context. The agent cannot choose the identity.
 assignment = ContextVar("assignment", default=None)
+
+
+def outcome_label(result) -> str:
+    """The outcome's leading word. Models often write "Observed: $86.40 owed" where the label "observed" is meant;
+    the proof itself still rests on the evidence refs matching the world."""
+    m = re.match(r"\s*([a-z_]+)", str(result.get("outcome") or "").lower())
+    return m[1] if m else ""
 
 
 class Swarm:
@@ -424,6 +432,7 @@ class Swarm:
         if not isinstance(contract, dict):
             return False
         refs = result.get("evidence_refs", [])
+        label = outcome_label(result)
         for ref in refs:
             r = self.row("SELECT * FROM observations WHERE ref=? AND task_id=?", ref, t["id"])
             if not r:
@@ -434,17 +443,17 @@ class Swarm:
             if _j(data) != r["data_json"]:
                 continue
             if t["kind"] == "check":
-                return bool(contract.get("site") and contract.get("source") and result.get("outcome") == "observed")
-            if r["source"] == "charge" and result.get("outcome") == "leave" and data["recognized"] is True:
+                return bool(contract.get("site") and contract.get("source") and label == "observed")
+            if r["source"] == "charge" and label == "leave" and data["recognized"] is True:
                 return True
             if (
-                result.get("outcome") in ("keep", "leave")
+                label in ("keep", "leave")
                 and r["source"] == "subscription"
                 and data["status"] == "active"
                 and (data["active"] or data["sessions"])
             ):
                 return True
-            if contract.get("type") == "observation" and result.get("outcome") == "observed":
+            if contract.get("type") == "observation" and label == "observed":
                 return True
         return False
 
@@ -575,6 +584,22 @@ class Swarm:
                 lease_until=None,
                 attempts=1,
                 checkpoint="Recheck still_owed_after_pending_cents with prepare_payment. Escalate conflicts.",
+            )
+            return
+        if status == "failed" and not failed and t["attempts"] < 2 and a["tier"] == "worker":
+            # One slip (a ref copied wrong, "escalate" written as an outcome) must not sink the whole team.
+            self.b._set_task(
+                tid,
+                "open",
+                owner_id=None,
+                lease_until=None,
+                attempts=t["attempts"] + 1,
+                checkpoint=_j({
+                    "previous_finish_rejected": result,
+                    "why": "The finish did not prove the task. Copy evidence_refs exactly as inspect_source returned "
+                    "them for this task, and set outcome to one word: observed, keep or leave. To report a "
+                    "blocker use the escalate tool, not an outcome.",
+                })[:2000],
             )
             return
         self.b._set_task(tid, status, phase=phase, result_json=_j(result), lease_until=None)

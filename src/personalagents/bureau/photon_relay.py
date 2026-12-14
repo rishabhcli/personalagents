@@ -29,8 +29,8 @@ class PhotonRelay:
         if not prompt:
             return False
         code, opened, writer = prompt
-        # Allow 1s for minor clock skew between Photon's server timestamp and the local Mac clock.
-        if created_at is None or created_at < opened - 1.0 or writer.is_closing():
+        # Allow 5s for minor clock skew between Photon's server timestamp and the local Mac clock.
+        if created_at is None or created_at < opened - 5.0 or writer.is_closing():
             return False
         if not (parse_reply(text, code) or parse_denial(text, code)):
             return False
@@ -67,7 +67,11 @@ class PhotonRelay:
             text = json.loads(line)
             match = re.fullmatch(r"Reply YES ([0-9]{4})(?: to approve all| or NO \1)\.", text.splitlines()[-1])
             if not match:
-                raise ValueError("missing approval instruction")
+                log.warning("iMessage approval rejected: missing approval instruction")
+                self._sent.set()
+                writer.write(b"false\n")
+                await writer.drain()
+                continue
             self._sent.clear()
             self.pending = (match[1], time.time(), writer)
             try:

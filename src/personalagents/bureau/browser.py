@@ -61,6 +61,8 @@ class BrowserPool:
         self._goto_retry_s = goto_retry_s
         self._entries: dict[str, _Entry] = {}
         self._reserved: set[str] = set()  # agent ids whose session is starting (counts against the cap)
+        self._lingering: dict[str, asyncio.Task] = {}  # finished steps kept on screen, oldest first
+        self.linger_s = float(getattr(settings, "browser_linger_s", 0) or 0)
         self._lock = threading.Lock()
 
     def _get_client(self) -> Any:
@@ -100,6 +102,10 @@ class BrowserPool:
     # ------------------------------------------------------------------ lifecycle
 
     async def open(self, agent_id: str, site: str, path: str = "/", *, navigate: bool = True) -> dict[str, str]:
+        if self._lingering and len(self._entries) + len(self._reserved) >= self.settings.max_browsers:
+            oldest = next(iter(self._lingering))  # a finished step on display gives way to new work
+            self._lingering.pop(oldest).cancel()
+            await self.close(oldest)
         with self._lock:
             if agent_id in self._entries or agent_id in self._reserved:
                 raise RuntimeError(f"agent {agent_id} already has a browser open")
@@ -176,6 +182,7 @@ class BrowserPool:
         from .payment_browser import drive_page
 
         await self.open(agent_id, site, path, navigate=False)
+        ok = False
         try:
             entry = self._entry(agent_id)
             async with async_playwright() as pw:
@@ -188,9 +195,27 @@ class BrowserPool:
                     from .payment_browser import route_portal
 
                     await route_portal(page, self._payment_portal, url, writable=form is not None)
-                return await drive_page(page, url, form, self._goto_retry_s)
+                result = await drive_page(page, url, form, self._goto_retry_s)
+            ok = True
+            return result
         finally:
+            await self.finish_step(agent_id, ok=ok)
+
+    async def finish_step(self, agent_id: str, *, ok: bool) -> None:
+        """Close the session. After a successful step, first leave it on screen for `linger_s` seconds so the live
+        viewer shows the result, with its capability revoked at once so the page can no longer reach the world."""
+        e = self._entries.get(agent_id)
+        if not ok or e is None or self.linger_s <= 0:
             await self.close(agent_id)
+            return
+        e.expires = 0.0
+
+        async def later() -> None:
+            await asyncio.sleep(self.linger_s)
+            self._lingering.pop(agent_id, None)
+            await self.close(agent_id)
+
+        self._lingering[agent_id] = asyncio.get_running_loop().create_task(later())
 
     async def act(self, agent_id: str, instruction: str) -> dict[str, Any]:
         s = self._entry(agent_id).session
@@ -215,6 +240,9 @@ class BrowserPool:
             await asyncio.to_thread(self._stop_quietly, e.session)
 
     async def close_all(self) -> None:
+        for task in self._lingering.values():
+            task.cancel()
+        self._lingering.clear()
         await asyncio.gather(*(self.close(a) for a in list(self._entries)))
 
 

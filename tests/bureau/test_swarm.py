@@ -274,6 +274,48 @@ def test_escalate_split_and_resume_worker(sw):
     assert sw.task(tid)["phase"] == "synthesize"
 
 
+def test_check_outcome_written_as_a_sentence_still_counts_as_observed(sw):
+    """Demo run 17:19: both bill checks found the right amounts but wrote "Observed: ..." and failed the team."""
+    _, _, tid, aid, _ = setup(sw)
+    contract = dict(source="bank", site="baypower", entity="bill_baypower_dec")
+    child = task(sw, aid, "read bank", "check", contract=contract)
+    sw.help(aid, "yield_for_children", {"checkpoint": "compare"})
+    specialist, _ = spawn(sw, child)
+    obs = sw.observe(specialist, **contract)
+    sw.b.finish(specialist, dict(outcome="Observed: $200.00 billed, $80.00 pending.", evidence_refs=[obs["ref"]]))
+    assert sw.task(child)["status"] == "verified"
+    assert sw.glm  # no fallback: the specialist did its job
+    assert sw.b.claim(aid, tid)["phase"] == "synthesize"
+
+
+def test_check_without_matching_evidence_still_fails_whatever_it_says(sw):
+    _, _, _, aid, _ = setup(sw)
+    contract = dict(source="bank", site="baypower", entity="bill_baypower_dec")
+    child = task(sw, aid, "read bank", "check", contract=contract)
+    sw.help(aid, "yield_for_children", {"checkpoint": "compare"})
+    specialist, _ = spawn(sw, child)
+    sw.b.finish(specialist, dict(outcome="Observed: looks fine", evidence_refs=["made-up-ref"]))
+    assert sw.task(child)["status"] != "verified"
+
+
+def test_unproven_worker_finish_gets_one_retry_with_the_reason(sw):
+    """Rerun 17:38: a check copied its evidence ref with one character missing and sank the whole card team."""
+    _, _, _, aid, _ = setup(sw)
+    contract = dict(source="inbox", site="baypower", entity="bill_baypower_dec")
+    child = task(sw, aid, "inbox", "check", contract=contract)
+    sw.help(aid, "yield_for_children", {"checkpoint": "verify"})
+    glm, _ = spawn(sw, child)
+    sw.b.finish(glm, {"note": "llm error 502"})  # specialists off; the check falls back to a worker
+    luna, _ = spawn(sw, child)
+    obs = sw.observe(luna, **contract)
+    sw.b.finish(luna, dict(outcome="observed", evidence_refs=[obs["ref"][:-1]]))
+    t = sw.task(child)
+    assert t["status"] == "open" and "evidence_refs" in t["checkpoint"]
+    luna2, _ = spawn(sw, child)
+    sw.b.finish(luna2, dict(outcome="observed", evidence_refs=["still-wrong"]))
+    assert sw.task(child)["status"] == "failed"  # one retry, not a loop
+
+
 def test_unavailable_specialist_uses_local_read(sw):
     _, _, _, aid, _ = setup(sw)
     child = task(sw, aid, "inbox", "check", contract=dict(source="inbox", site="baypower", entity="bill_baypower_dec"))

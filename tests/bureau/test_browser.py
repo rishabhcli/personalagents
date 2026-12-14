@@ -294,3 +294,37 @@ def test_live_tunnel_end_to_end():
             break
         time.sleep(1)
     assert status == "closed"
+
+
+def test_finished_step_stays_visible_briefly_without_write_access():
+    """Demo 17:39: payment sessions opened and closed within 2 s, so no one saw a browser in Mission Control."""
+
+    async def go():
+        c = FakeClient()
+        p = BrowserPool(
+            SimpleNamespace(max_browsers=2, browser_linger_s=0.2), "https://bureau.test", client=c, goto_retry_s=0
+        )
+        await p.open("ex", "baypower", "/pay/bill", navigate=False)
+        cap = p.cap_for("ex")
+        assert p.agent_for_cap(cap) == "ex" and p.permits("ex", "baypower", "/pay/bill", "POST")
+        await p.finish_step("ex", ok=True)
+        assert [v["agent_id"] for v in p.viewers()] == ["ex"]  # still on screen
+        assert p.agent_for_cap(cap) is None  # but its capability is gone
+        assert not p.permits("ex", "baypower", "/pay/bill", "POST")
+        await asyncio.sleep(0.3)
+        assert p.viewers() == [] and c.sessions[0].stopped
+
+        await p.open("v1", "baypower", "/bill/x", navigate=False)
+        await p.finish_step("v1", ok=False)  # a failed step closes at once
+        assert p.viewers() == [] and c.sessions[1].stopped
+
+        await p.open("a", "s", "/", navigate=False)
+        await p.open("b", "s", "/", navigate=False)
+        await p.finish_step("a", ok=True)
+        await p.open("c", "s", "/", navigate=False)  # at the cap, the lingering viewer gives way
+        assert sorted(v["agent_id"] for v in p.viewers()) == ["b", "c"]
+        await p.finish_step("b", ok=True)
+        await p.close_all()
+        assert all(s.stopped for s in c.sessions)
+
+    asyncio.run(go())

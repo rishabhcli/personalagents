@@ -11,7 +11,8 @@ _READY = re.compile(rf"(?:(?:are )?(?:you|u) )?(?:ready|there|online|listening)(
 
 
 def greeting(command: str, forwarded: bool = False) -> str | None:
-    clean = _GREETING.sub("", command)
+    normalized = " ".join(command.casefold().split()).rstrip(".?! ").replace("’", "'")
+    clean = _GREETING.sub("", normalized)
     if not clean:
         return "Hey!"
     if _READY.fullmatch(clean) or clean in {"ping", "test"}:
@@ -36,8 +37,10 @@ def label(value: str) -> str:
     return name
 
 
-def why(payment: dict | None) -> str:
+def why(payment: dict | None, payments: list[dict] | None = None) -> str:
     if not payment:
+        if payments:
+            return "\n".join(why(p) for p in payments)
         return "I don’t have a payment breakdown for that request."
     due, pending = _money(payment["due_cents"]), payment["pending_cents"]
     if not pending:
@@ -68,11 +71,18 @@ def outcome(o: dict[str, Any]) -> str:
         return "What would you like me to do?"
     count = int(o.get("landed") or 0)
     if not count:
-        if status == "stopped: deadline":
-            return "I ran out of time before I could confirm the result."
-        if status == "done":
-            return "I couldn’t confirm any changes."
-        return "I couldn’t confirm the result. Check the account before trying again."
+        from .progress import lines as progress_lines
+        from .progress import nothing_submitted
+
+        if status == "stopped: deadline" and nothing_submitted(o):
+            head = "I ran out of time before I could ask for your approval. Nothing was submitted."
+        elif status == "stopped: deadline":
+            head = "I ran out of time before I could confirm the result."
+        elif status == "done":
+            head = "I couldn’t confirm any changes."
+        else:
+            head = "I couldn’t confirm the result. Check the account before trying again."
+        return "\n".join([head, *progress_lines(o)])
 
     results = o.get("results") or []
     payment = o.get("payment")
@@ -86,6 +96,10 @@ def outcome(o: dict[str, Any]) -> str:
         lines = ["Confirmed." if count == 1 else f"Confirmed {count} changes."]
     if payment and payment.get("pending_cents"):
         lines.append(f"{_money(payment['pending_cents'])} is still pending.")
+    elif o.get("payments"):
+        pending_total = sum(int(p.get("pending_cents") or 0) for p in o["payments"])
+        if pending_total:
+            lines.append(f"{_money(pending_total)} is still pending.")
     if status != "done":
         lines.append("I couldn’t confirm the rest.")
     codes = o.get("confirmations") or ([payment["confirmation"]] if payment and payment.get("confirmation") else [])

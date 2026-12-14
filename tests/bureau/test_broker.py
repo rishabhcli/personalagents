@@ -301,6 +301,33 @@ def test_dispute_evidence(tmp_path):
     assert run("x1") == "block"
 
 
+def test_dispute_evidence_accepts_the_brokers_own_charge_read(tmp_path):
+    """Demo run 17:19: the tree worker read the charge with inspect_source (an observation, not a transactions row),
+    published the unknown merchant, and found no receipt, yet the check could only see published transactions."""
+    conn = facts_conn(tmp_path)
+    b = Broker(conn, cap_cents=30000, do_not_touch=[])
+    b.publish("a", "merchants", [{"descriptor": "GLOBALTECH SUPPORT", "known_vendor": 0}], "e")
+
+    def observe(txn, recognized):
+        data = {"entity": txn, "descriptor": "GLOBALTECH SUPPORT", "recognized": recognized, "source": "charge"}
+        conn.execute(
+            "INSERT INTO observations(ref, source, site, entity, data_json) VALUES (?, 'charge', 'coastbank', ?, ?)",
+            (f"ref-{txn}", txn, json.dumps(data)),
+        )
+
+    def run(txn):
+        c = {"action": "dispute", "site": "coastbank", "path": f"/dispute/{txn}", "payload": {"txn_id": txn}}
+        return verdicts(commit_checks.check(c, commit_checks.FactView(conn), []))["dispute_evidence"]
+
+    observe("tx_unauth_001", False)
+    observe("tx_known", True)
+    assert run("tx_unauth_001") == "pass"
+    assert run("tx_known") == "block"  # the bank's own record says the cardholder recognized it
+    assert run("tx_never_read") == "block"
+    b.publish("a", "facts", [{"kind": "receipt", "key": "tx_unauth_001", "data": {}}], "e")
+    assert run("tx_unauth_001") == "block"
+
+
 def test_propose_commit_statuses(broker):
     a, _ = broker.register_agent("helper")
     t = broker.create_task("p", "g", "item")

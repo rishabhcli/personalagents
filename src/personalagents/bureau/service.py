@@ -40,7 +40,51 @@ MAX_REPLIES = 3
 MEMBER_CANNOT_APPROVE = "Only the approver's phone can approve payments. Your message reached the hive."
 RUN_ID_RE = re.compile(r"\bbureau-(?:small|stage|full)-\d+-\d{8}-\d{6}(?:-(?:tree|adaptive)-[a-f0-9]{6})?\b(?!-)")
 PRIVATE_RUN = re.compile(r"personal-[0-9a-f]{24}")
-APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*\d+\W*", re.I | re.A)
+APPROVAL_SHAPED = re.compile(r"\W*(?:yes|no)[\s,:;.!\-]*[0-9]+\W*", re.I)
+_ACK_COMMANDS = frozenset(
+    {
+        "thanks",
+        "thank you",
+        "thanks so much",
+        "thx",
+        "ty",
+        "got it",
+        "sounds good",
+        "cool",
+        "great",
+        "awesome",
+        "perfect",
+        "nice",
+        "k",
+        "no thanks",
+        "never mind",
+        "nevermind",
+    }
+)
+_PENDING_APPROVAL_PHRASES = frozenset(
+    {
+        "yes go ahead",
+        "yes, go ahead",
+        "go ahead",
+        "do it",
+        "approve it",
+        "approved",
+        "sounds good",
+        "sure",
+        "ok go ahead",
+        "okay go ahead",
+        "cancel it",
+        "cancel that",
+        "never mind",
+        "nevermind",
+        "don't pay it",
+        "do not pay it",
+        "hold on",
+        "wait",
+        "stop",
+        "no thanks",
+    }
+)
 STATUSES = ("queued", "running", "done", "failed")
 
 SCHEMA = """
@@ -101,7 +145,7 @@ def _demo_objective(text: str) -> tuple[bool, str]:
 
 def is_approval_shaped(text: str) -> bool:
     """A coded response can never be a new objective."""
-    return bool(APPROVAL_SHAPED.fullmatch(text or ""))
+    return bool(APPROVAL_SHAPED.fullmatch(" ".join((text or "").split())))
 
 
 def parse_run_output(stdout: str) -> dict[str, Any]:
@@ -154,7 +198,7 @@ def build_outcome(parsed: dict[str, Any], returncode: int | None, extra: dict[st
 def outcome_line(o: dict[str, Any]) -> str:
     if o.get("personal"):
         return o["summary"]
-    if o.get("payment") and o.get("status") == "done":
+    if o.get("payment") and o.get("status") == "done" and int(o.get("landed") or 0) == 1:
         from .email_channel import payment_receipt
 
         line = "Simulation complete. " + payment_receipt(o["payment"])
@@ -337,14 +381,19 @@ async def subprocess_runner(
     on_run_id: Callable[[str], None],
     runs_dir: Path = Path("runs"),
     relay: PhotonRelay | None = None,
+    env_overrides: dict[str, str] | None = None,
 ) -> RunResult:
     """Each service-launched Photon run gets its own socket, closed before the next job starts."""
     async with relay.link() if relay else contextlib.nullcontext() as child:
         env = os.environ.copy()
+        if env_overrides:
+            env.update(env_overrides)
         pass_fds = ()
         if child:
             pass_fds = (child.fileno(),)
             env["BUREAU_PHOTON_FD"] = str(child.fileno())
+        else:
+            env.pop("BUREAU_PHOTON_FD", None)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.PIPE,
@@ -439,7 +488,16 @@ class Service:
         self.now = now
         self.store = store or RequestStore(cfg.db_path)
         self.relay = PhotonRelay(photon) if photon else None
-        self.runner: Runner = runner or (lambda r, a, cb: subprocess_runner(r, a, cb, Path(cfg.runs_dir), self.relay))
+        env_overrides = (
+            {"BUREAU_EXECUTOR_MODE": settings.executor_mode}
+            if getattr(settings, "executor_mode", None)
+            else None
+        )
+        self.runner: Runner = runner or (
+            lambda r, a, cb: subprocess_runner(
+                r, a, cb, Path(cfg.runs_dir), self.relay, env_overrides=env_overrides
+            )
+        )
         self.active: dict[str, Any] | None = None  # {request_id, run_id, started_at}
         self.last: dict[str, Any] | None = None  # {request_id, run_id, outcome, finished_at}
         self._subs: set[asyncio.Queue] = set()
@@ -545,7 +603,7 @@ class Service:
 
         `to` is a MEMBER_PHONES sender: answers go to their thread, and they never get the approval hint.
         """
-        command = " ".join(text.casefold().split()).rstrip(".?!").replace("’", "'")
+        command = " ".join(text.casefold().split()).rstrip(".?! ").replace("’", "'")
         reply = imessage.greeting(command, bool(self.cfg.bill_id))
         is_demo, demo_text = _demo_objective(text) if self.cfg.personal else (False, text)
         if self.cfg.personal and to:
@@ -600,16 +658,25 @@ class Service:
             else:
                 reply = "Nothing in progress."
         elif command == "why":
-            reply = imessage.why((self.last or {}).get("outcome", {}).get("payment"))
-        elif command in {"thanks", "thank you"}:
+            if self.active:
+                reply = "I’m waiting for your approval." if self.relay and self.relay.pending else "I’m still on it."
+            else:
+                last_outcome = (self.last or {}).get("outcome") or {}
+                reply = imessage.why(last_outcome.get("payment"), last_outcome.get("payments"))
+        elif command in {"thanks", "thank you", "thanks so much", "thx", "ty"}:
             return True
-        elif re.fullmatch(
-            r"(?:yes|no|approve|decline|deny|confirm|okay|ok)(?:\s+[0-9]+)?(?:\s+please)?|[0-9]{4}", command
-        ) or re.match(r"^(?:yes|no|approve|decline|deny|confirm|okay|ok)\b[\s,.:!-]*[0-9]", command) or re.match(
-            r"^(?:cancel|reject)\b[\s,.:!-]*[0-9]+\b", command
+        elif (
+            re.fullmatch(
+                r"(?:yes|no|approve|decline|deny|confirm|okay|ok)(?:\s+[0-9]+)?(?:\s+please)?|[0-9]{4}", command
+            )
+            or re.match(r"^(?:yes|no|approve|decline|deny|confirm|okay|ok)\b[\s,.:!-]*[0-9]", command)
+            or re.match(r"^(?:cancel|reject)\b[\s,.:!-]*[0-9]+\b", command)
+            or (self.relay and self.relay.pending and command in _PENDING_APPROVAL_PHRASES)
         ):
             if self.relay and self.relay.pending:
                 await (self._phone_notice(MEMBER_CANNOT_APPROVE, to=to) if to else self._phone_hint())
+            return True
+        elif command in _ACK_COMMANDS:
             return True
         else:
             return False
@@ -631,6 +698,14 @@ class Service:
             return None
         if self.photon and await self._phone_command(text, to=reply_to):
             return None
+        if not self.cfg.personal:
+            # Only personal mode needs the DEMO prefix. Here every request is simulated, so drop the prefix rather
+            # than run the word itself as an objective.
+            is_demo, demo_text = _demo_objective(text)
+            if is_demo and not demo_text:
+                await self._phone_notice("Text the chore itself, for example “Pay my power bill”.", to=reply_to)
+                return None
+            text = demo_text if is_demo else text
         if self.cfg.personal:
             from .personal.live import Job
 
@@ -647,6 +722,8 @@ class Service:
                     channel, mask_sender(channel, raw_sender), job.kind, self.now(), external_id, run_id=run_id
                 )
                 if req:
+                    if reply_to:
+                        self.reply_to[req["id"]] = reply_to
                     self.personal_jobs[run_id] = job
                     self._emit_request(req)
                     self._wake.set()
@@ -674,6 +751,8 @@ class Service:
         req = self.store.add(channel, mask_sender(channel, raw_sender), text, self.now(), external_id)
         if req is None:
             return None
+        if reply_to:
+            self.reply_to[req["id"]] = reply_to
         log.info("request #%s queued via %s from %s", req["id"], channel, req["sender"])
         self._emit_request(req)
         self._wake.set()
@@ -883,8 +962,18 @@ class Service:
             {key: row.get(key) for key in ("action", "label", "amount_cents", "monthly_cents")} for row in landed[:3]
         ]
         extra["confirmations"] = [r["confirmation"] for r in landed if r.get("confirmation")][:8]
-        if not self.cfg.bill_id and len(landed) == 1 and landed[0].get("payment"):
-            extra["payment"] = landed[0]["payment"]
+        payments = [r["payment"] for r in landed if r.get("payment")]
+        if not self.cfg.bill_id and len(payments) == 1:
+            extra["payment"] = payments[0]
+        elif not self.cfg.bill_id and len(payments) > 1:
+            extra["payments"] = payments
+        if not landed:
+            from .progress import unfinished
+
+            try:
+                extra.update(await asyncio.to_thread(unfinished, run_dir))
+            except Exception as e:  # the reply still goes out, just without the breakdown
+                log.warning("run progress unavailable: %s", type(e).__name__)
         return extra
 
     async def _worker(self) -> None:
