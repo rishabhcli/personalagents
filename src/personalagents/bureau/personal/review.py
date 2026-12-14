@@ -228,6 +228,9 @@ CROSS_CHECKS = {
     },
 }
 CROSS_CHECKS["Inbox"] = CROSS_CHECKS["Brief"]
+# Team rules. Any agent that spawns subagents spawns at least two, never a lone child.
+# A parent reports done only after every child returned a verified finding.
+MIN_CHILDREN = 2
 FINAL = (
     "Answer in a short conversational text. Lead with the action worth doing first, then explain why. "
     "Use the branch findings. Leave checklist coverage and process details to the dashboard. "
@@ -378,9 +381,10 @@ class Team:
         agent["history"].insert(0, {"text": text, "ts": time.time()})
         self.notify()
 
-    async def _spawn(self, tier, name, parent, task):
+    async def _spawn(self, tier, name, parent, task, *, retry=False):
         aid = name.lower() if tier != "lead" else "lead"
         self.tokens[aid] = secrets.token_urlsafe(32)
+        previous = self.agents.get(aid) if retry else None
         agent = self.agents[aid] = {
             "id": aid,
             "job": name,
@@ -389,11 +393,11 @@ class Team:
             "role": "lead" if tier == "lead" else "helper",
             "parent_id": parent,
             "model": self.settings.model_for(tier),
-            "history": [],
-            "calls": 0,
+            "history": previous["history"] if previous else [],
+            "calls": previous["calls"] if previous else 0,
             "machine": "smol microVM",
         }
-        self._update(aid, task, "starting")
+        self._update(aid, "Retrying on a fresh machine. " + task if previous else task, "starting")
         try:
             agent["vm"] = await self.sandbox.spawn(aid, self.tokens[aid], f"http://127.0.0.1:{self.port}")
         except Exception:
@@ -423,14 +427,29 @@ class Team:
         self.tracer.end_agent(aid)
         return update
 
+    def _incomplete(self, aid, done, total):
+        # Never summarize partial evidence as a finished result.
+        self._update(aid, f"Incomplete · {done} of {total} subtasks verified. No finding reported.", "failed")
+        self.problem = "Incomplete review · some subtasks returned no verified finding."
+        self.tracer.end_agent(aid)
+        return None
+
     async def _check(self, parent, name, question):
-        async with self.specialists:
-            leaf = await self._spawn("specialist", name, parent, question)
-            if leaf:
+        # A failed leaf gets one more attempt on a fresh machine instead of being skipped.
+        # A failure that the retry repairs must not leave a stale warning behind.
+        problem = self.problem
+        for attempt in range(2):
+            async with self.specialists:
+                leaf = await self._spawn("specialist", name, parent, question, retry=attempt > 0)
+                if not leaf:
+                    continue
                 try:
-                    return await self._finish(leaf, {})
+                    if update := await self._finish(leaf, {}):
+                        self.problem = problem
+                        return update
                 finally:
                     await self.sandbox.kill(leaf)
+        return None
 
     async def _worker(self, parent, spec):
         name, task, check, audit = spec
@@ -443,16 +462,22 @@ class Team:
             async with asyncio.TaskGroup() as group:
                 jobs = {label: group.create_task(self._check(aid, label, question)) for label, question in checks}
             evidence = {label: task.result() for label, task in jobs.items() if task.result()}
+            if len(evidence) < len(checks):
+                return self._incomplete(aid, len(evidence), len(checks))
         return await self._finish(aid, evidence)
 
-    async def _branch(self, spec, workers):
+    async def _branch(self, spec):
         name, question, tasks = spec
         captain = await self._spawn("captain", name, "lead", question)
         if not captain:
             return
+        assigned = tasks[:MIN_CHILDREN]
         async with asyncio.TaskGroup() as group:
-            jobs = {t[0]: group.create_task(self._worker(captain, t)) for t in tasks[:workers]}
+            jobs = {t[0]: group.create_task(self._worker(captain, t)) for t in assigned}
         evidence = {k: j.result() for k, j in jobs.items() if j.result()}
+        if len(evidence) < len(assigned):
+            self._incomplete(captain, len(evidence), len(assigned))
+            return
         result = await self._finish(captain, evidence)
         if result:
             self.outputs[name] = result
@@ -461,25 +486,31 @@ class Team:
         settings = self.settings
         self.cross_checks = CROSS_CHECKS[category]
         room = min(settings.max_vms, settings.max_agents_alive)
-        branches = min(settings.max_captains, 3, max(0, (room - 1) // 3))
-        if not branches and room >= 2:
-            branches = 1
-        reserved = int(settings.max_specialists > 0 and room > branches + 2)
-        workers = min(2 * branches, settings.max_workers, max(0, room - 1 - branches - reserved))
-        slots = min(2 * workers, settings.max_specialists, room - 1 - branches - workers)
+        # Every spawner gets MIN_CHILDREN or more: the lead two or three captains, each captain
+        # two workers and each worker two checks. Without room for that, spawn no team at all.
+        branches = min(settings.max_captains, 3, settings.max_workers // MIN_CHILDREN, (room - 1) // 3)
+        if branches < MIN_CHILDREN:
+            self.problem = f"Team review needs {1 + 3 * MIN_CHILDREN} machines. {room} available."
+            return
+        workers = MIN_CHILDREN * branches
+        slots = min(MIN_CHILDREN * workers, settings.max_specialists, room - 1 - branches - workers)
         self.specialists = asyncio.Semaphore(slots) if slots else None
-        if branches < 3 or workers < 6 or slots == 0:
+        if branches < 3 or slots == 0:
             self.problem = "Review scoped to available machines."
         plan = "Compare the evidence across teams and identify the first decision."
         if not await self._spawn("lead", "Planning", None, plan):
             return
         async with asyncio.TaskGroup() as group:
             initial = group.create_task(self._ask("lead", plan, {}))
-            for i, spec in enumerate(BRANCHES[category][:branches]):
-                group.create_task(self._branch(spec, int(i < workers) + int(i + branches < workers)))
+            for spec in BRANCHES[category][:branches]:
+                group.create_task(self._branch(spec))
             if update := await initial:
                 self._update("lead", update, "working")
         self.agents["lead"].update(job="Summary", assignment=FINAL)
+        if len(self.outputs) < branches:
+            self._incomplete("lead", len(self.outputs), branches)
+            self.problem = f"Incomplete review · {len(self.outputs)} of {branches} teams verified."
+            return
         self._update("lead", "Combining the branch findings and checking the totals.", "working")
         self.digest = await self._finish("lead", self.outputs) or ""
 

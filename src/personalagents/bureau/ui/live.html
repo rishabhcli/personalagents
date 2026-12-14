@@ -15,6 +15,7 @@
   </aside>
 </main>
 <div id="conn" role="status"></div>
+<button id="reset" type="button" title="Clear the dashboard. New messages still appear." aria-label="Reset dashboard"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>
 <script type="module">
 import {dashboard} from './hive/dashboard.js';
 const render=dashboard({live:true});
@@ -27,6 +28,14 @@ let reportFetch;
 let requestedRun=new URLSearchParams(location.search).get('run');
 let openReport=location.hash==='#report'&&requestedRun;
 let received=false, pending=false;
+// Reset hides every request received up to this time. A newer message shows again at once.
+// Time, not id: a fresh queue database restarts its ids.
+const CLEARED='bureau.cleared';
+let cleared=0;
+try{cleared=Number(localStorage.getItem(CLEARED))||0}catch{}
+const newest=()=>Math.max(0,...requests.keys());
+const latest=()=>Math.max(0,...[...requests.values()].map(r=>r.received_at||0));
+const visible=r=>!!r&&(!cleared||(r.received_at||0)>cleared);
 function clearReport(){
   reportFetch?.abort();
   report.open=false;
@@ -86,14 +95,15 @@ function refresh(force=false){
     if(target){selected=target.id;follow=false}
     requestedRun=null;
   }
-  if(follow)selected=active?.request_id??list[0]?.id??null;
+  // Follow the newest message: a new request replaces the previous task on screen.
+  if(follow)selected=visible(list[0])?list[0].id:null;
   $('follow').hidden=follow;
   $('history').hidden=!list.length;
   $('requests').replaceChildren(...list.map(r=>{
     const b=document.createElement('button');
     b.textContent='#'+r.id+' · '+r.text;
     b.setAttribute('aria-pressed',String(selected===r.id));
-    b.onclick=()=>choose(r.id,r.id===(active?.request_id??list[0]?.id));
+    b.onclick=()=>choose(r.id,r.id===list[0].id&&visible(r));
     return b;
   }));
   const run=current()?.run_id||null;
@@ -129,19 +139,34 @@ async function poll(run){
   }
 }
 $('follow').onclick=()=>choose(null,true);
+$('reset').onclick=()=>{
+  cleared=latest();
+  try{localStorage.setItem(CLEARED,String(cleared))}catch{}
+  follow=true;selected=null;requestedRun=openReport=null;
+  history.replaceState(null,'',location.pathname);
+  $('recent').hidePopover();
+  refresh(true);
+};
 refresh();
 const es=new EventSource("/api/events");
 es.onopen=()=>$('conn').textContent='';
 es.onerror=()=>$('conn').textContent='Reconnecting…';
 es.onmessage=e=>{
   const ev=JSON.parse(e.data);
+  const seen=received?newest():Infinity;
   if(ev.type==='snapshot')received=true;
   if(ev.type==='snapshot')requests=new Map(ev.requests.map(r=>[r.id,r]));
   if(ev.type==='request')requests.set(ev.request.id,ev.request);
   if(ev.type==='snapshot'||ev.type==='status'){
     active=ev.active;
   }
-  refresh(ev.type==='snapshot'||(ev.type==='request'&&ev.request.id===selected)||
+  // A new message resets the dashboard to that task, even if an older one was open.
+  if(newest()>seen&&!follow){
+    follow=true;requestedRun=openReport=null;
+    history.replaceState(null,'',location.pathname);
+    $('recent').hidePopover();
+  }
+  refresh(ev.type==='snapshot'||newest()>seen||(ev.type==='request'&&ev.request.id===selected)||
     (ev.type==='progress'&&ev.id===selected));
 };
 </script>

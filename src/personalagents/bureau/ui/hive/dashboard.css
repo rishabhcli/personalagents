@@ -167,3 +167,9 @@ header {grid-area:1/1;padding:4px clamp(10px,1.5vw,28px) 0;min-width:0}
   #browser .browser-head .expand {display:none}
   #notes:has(#browser:not([hidden])) {max-height:none}
 }
+
+#reset {position:fixed;left:14px;bottom:12px;z-index:5;display:flex;align-items:center;gap:5px;
+  padding:4px 9px;border-radius:12px;font-size:11px;font-weight:600;color:#3d5650;background:#ffffff55;
+  opacity:.55;transition:opacity .15s,background .15s}
+#reset:hover,#reset:focus-visible {opacity:1;background:#fffffff0}
+@media(max-width:800px){#reset{position:static;margin:0 0 12px 14px;align-self:flex-start}}

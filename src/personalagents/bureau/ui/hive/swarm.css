@@ -207,3 +207,27 @@
 .h-finding p {margin:5px 0 11px}
 .h-grid .h-machine.h-finding b {color:#2b6b57;font-size:11px;text-transform:uppercase;letter-spacing:.07em}
 .h-grid .h-machine.h-finding small {margin-top:auto;color:#536f64;font-size:12px}
+
+/* Computers view: machines first, then every browser as its own card. */
+.h-section {grid-column:1/-1;margin:6px 2px 0;font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:#3f5e55}
+.h-section[data-kind=computers] {order:-2}
+.h-section[data-kind=browsers] {order:1;margin-top:14px}
+.h-grid .h-webcard {order:2;display:flex;flex-direction:column;gap:6px;cursor:zoom-in}
+.h-grid .h-webcard.h-open {grid-column:1/-1;cursor:zoom-out}
+.h-webcard .h-identity {display:flex;align-items:center}
+.h-webcard .h-identity button {width:30px;height:30px;border-radius:9px;justify-content:center}
+.h-webcard .h-identity button:hover {background:#e9eddf}
+.h-webcard .h-identity svg {width:18px;height:18px}
+.h-webid {display:flex;align-items:center;gap:9px;min-width:0}
+.h-webid>svg {width:24px;height:24px;color:#2f6a57;flex:none}
+.h-webid b {font-size:15px}
+.h-webid small {display:block;color:#526465;font-size:12px}
+.h-webcard[data-state=live] .h-webid small:before {content:'';display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:#169767}
+.h-webcard .h-view {display:grid;place-items:center;aspect-ratio:29/19;overflow:hidden;background:#f4f6f1;
+  border:1px solid #dde4df;border-radius:8px;color:#637167;font-size:12px}
+.h-webcard .h-view>img {width:100%;height:100%;max-height:none;object-fit:contain;border-radius:0}
+.h-webcard.h-open .h-view {aspect-ratio:auto;max-height:70vh}
+.h-pages {display:flex;flex-wrap:wrap;gap:5px}
+.h-pages button {font-size:11px;font-weight:600;color:#33594f;background:#e8f1eb;border-radius:7px;padding:3px 8px}
+.h-pages button[aria-pressed=true],.h-pages button:hover {color:white;background:#245846}
+.hive:not(.h-grid) .h-section,.hive:not(.h-grid) .h-webcard {display:none}

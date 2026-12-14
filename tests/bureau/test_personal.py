@@ -348,6 +348,75 @@ def test_parallel_review_rolls_each_finding_up_its_own_branch(tmp_path, category
         assert node["status"] == "done"
 
 
+def _fake_team(tmp_path, settings, answer):
+    from personalagents.bureau.personal.review import Team
+
+    team = Team(settings, "personal-" + "3" * 24, tmp_path, 8800)
+    spawns = []
+
+    async def spawn(aid, token, url):
+        spawns.append(aid)
+        return "vm-" + aid
+
+    async def kill(aid):
+        return None
+
+    async def ask(aid, question, evidence):
+        await asyncio.sleep(0)
+        return answer(aid, spawns)
+
+    team.sandbox = SimpleNamespace(spawn=spawn, kill=kill)
+    team.tracer = SimpleNamespace(agent=lambda *_: None, end_agent=lambda *_: None)
+    team.notify = lambda: None
+    team._ask = ask
+    return team, spawns
+
+
+@pytest.mark.parametrize("machines", [3, 6, 7, 9, 12, 40])
+def test_every_spawner_gets_at_least_two_subagents(tmp_path, machines):
+    from personalagents.bureau.personal.review import MIN_CHILDREN
+    from personalagents.bureau.settings import BureauSettings
+
+    team, _ = _fake_team(tmp_path, BureauSettings(max_vms=machines), lambda aid, _: f"Finding from {aid}")
+    asyncio.run(team._tree("Billing"))
+    parents = {a["parent_id"] for a in team.agents.values() if a["parent_id"]}
+    if machines < 7:
+        assert not team.agents and not team.digest and "needs 7 machines" in team.problem
+        return
+    assert parents
+    for parent in parents:
+        assert sum(a["parent_id"] == parent for a in team.agents.values()) >= MIN_CHILDREN
+    assert team.digest == "Finding from lead"
+
+
+def test_failed_check_is_retried_on_a_fresh_machine(tmp_path):
+    from personalagents.bureau.settings import BureauSettings
+
+    def answer(aid, spawns):
+        # The first machine for this check never returns a finding.
+        return None if aid == "scope" and spawns.count("scope") == 1 else f"Finding from {aid}"
+
+    team, spawns = _fake_team(tmp_path, BureauSettings(), answer)
+    asyncio.run(team._tree("Billing"))
+    assert spawns.count("scope") == 2
+    assert team.agents["scope"]["status"] == "done"
+    assert any("fresh machine" in h["text"] for h in team.agents["scope"]["history"])
+    assert team.digest == "Finding from lead" and not team.problem
+
+
+def test_parents_never_report_done_on_partial_evidence(tmp_path):
+    from personalagents.bureau.settings import BureauSettings
+
+    team, spawns = _fake_team(tmp_path, BureauSettings(), lambda aid, _: None if aid == "scope" else f"Found {aid}")
+    asyncio.run(team._tree("Billing"))
+    assert spawns.count("scope") == 2
+    for aid in ("scope", "sources", "discovery", "lead"):
+        assert team.agents[aid]["status"] == "failed", aid
+    assert team.agents["sources"]["history"][0]["text"].startswith("Incomplete · 1 of 2")
+    assert team.agents["statements"]["status"] == "done"
+    assert not team.digest and team.problem == "Incomplete review · 2 of 3 teams verified."
+
+
 def test_review_duration_does_not_authorize_invented_counts():
     from personalagents.bureau.personal.review import supported_numbers
 

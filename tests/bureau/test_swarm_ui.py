@@ -1,5 +1,6 @@
 """Exercise the production map module offline with Playwright's request interception."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -389,24 +390,83 @@ def test_cloud_browser_stays_beside_the_hive_and_verified_links_open_in_report()
             }
             for i in range(1, 21)
         ]
-        wall = page.locator("#browser .browser-wall")
-        # Page 1 was pinned above, and stays selected across updates.
-        page.get_by_role("button", name="All pages").click(timeout=5000)
-        expect(wall.locator("button")).to_have_count(20)
-        expect(page.locator("#browser strong")).to_contain_text("20 live")
-        expect(wall.locator("img")).to_have_count(20)
-        wall.get_by_role("button", name="Page 19 Live").click()
-        selected = page.locator("#browser .browser-view img")
-        expect(selected).to_have_attribute("src", src + "19")
-        view["browsers"][18].update(frame=40)
-        view["browsers"][0].update(live=False, status="closed", captures={"1": 21})
-        expect(selected).to_have_attribute("src", src + "40")
-        view["browsers"][18].update(live=False, status="closed", captures={"19": 41})
-        expect(selected).to_have_attribute("src", src + "41")
-        page.get_by_role("button", name="All pages").click()
-        expect(page.locator("#browser strong")).to_contain_text("18 live · 2 verified")
-        expect(wall.locator("button[data-state=verified]")).to_have_count(2)
-        assert not page.locator("#browser iframe").count()
-        assert "invalid.test" not in page.locator("#browser").inner_html()
+        # The sidebar keeps the main agent's browser. Every browser is a card in Computers.
+        expect(page.locator("#browser strong")).to_contain_text("Browser 1 · Live")
+        expect(page.locator("#browser .browser-view img")).to_have_attribute("src", src + "1")
+        expect(page.locator("#machines")).to_contain_text("Browsers · 20")
+        page.get_by_role("button", name=re.compile("All 20 browsers")).click()
+        cards = page.locator("#swarm .h-webcard")
+        expect(cards).to_have_count(20)
+        expect(page.locator(".h-section[data-kind=browsers]")).to_have_text("Browsers · 20")
+        expect(page.locator(".h-section[data-kind=computers]")).to_have_text("Computers · 1")
+        expect(cards.locator("img")).to_have_count(20)
+        card = page.locator(".h-webcard[data-browser=browser-19]")
+        expect(card.locator("small")).to_contain_text("Live · Page 19 of 20")
+        view["browsers"][18].update(live=False, status="closed", captures={"19": 41, "7": 30})
+        expect(card.locator("small")).to_contain_text("Verified · Page 19")
+        expect(card.locator("img")).to_have_attribute("src", src + "41")
+        card.get_by_role("button", name="Page 7 ✓").click()
+        expect(card.locator("img")).to_have_attribute("src", src + "30")
+        card.get_by_role("button", name="Enlarge browser").click()
+        expect(card).to_have_class(re.compile("h-open"))
+        assert not page.locator("#browser iframe,.h-webcard iframe").count()
+        assert "invalid.test" not in page.locator("#app").inner_html()
+        assert not errors
+        browser.close()
+
+
+def test_new_message_replaces_the_task_and_reset_clears_the_dashboard():
+    import json
+
+    runs = {n: "personal-" + c * 24 for n, c in ((1, "b"), (2, "c"), (3, "d"))}
+    titles = {1: "Find the next priority", 2: "Prepare a regression test plan", 3: "Triage requested reviews"}
+    reqs = {n: {"id": n, "run_id": runs[n], "status": "done", "text": "GitHub", "received_at": 100.0 * n} for n in runs}
+    known = [reqs[1]]
+    views = {
+        runs[n]: {"run": {"id": runs[n], "status": "done", "mode": "personal", "objective": titles[n]}, "agents": []}
+        for n in runs
+    }
+
+    def events(route):
+        body = "retry: 200\n\ndata: " + json.dumps({"type": "snapshot", "requests": known[:1]}) + "\n\n"
+        for req in known[1:]:
+            body += "data: " + json.dumps({"type": "request", "request": req}) + "\n\n"
+        route.fulfill(content_type="text/event-stream", body=body)
+
+    with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Playwright Chromium is not installed")
+        browser = p.chromium.launch()
+        page = browser.new_page(reduced_motion="reduce")
+        errors = []
+        page.on("pageerror", lambda e: errors.append(e))
+        page.route(re.compile(r"http://local\.test/(\?.*)?$"), lambda r: r.fulfill(path=UI / "live.html"))
+        page.route("http://local.test/hive/*", lambda r: r.fulfill(path=UI / "hive" / r.request.url.split("/")[-1]))
+        page.route("http://local.test/api/events", events)
+        page.route(
+            "http://local.test/api/runs/*",
+            lambda r: r.fulfill(json=views[r.request.url.split("/")[-1].split("?")[0]]),
+        )
+        # An older task was opened explicitly. A new message still takes over the screen.
+        page.goto("http://local.test/?run=" + runs[1])
+        expect(page.locator("#objective")).to_have_text(titles[1])
+        known.append(reqs[2])
+        expect(page.locator("#objective")).to_have_text(titles[2])
+        assert "?run=" not in page.url
+        reset = page.get_by_role("button", name="Reset dashboard")
+        box = reset.bounding_box()
+        assert box["x"] < 60 and box["y"] > page.viewport_size["height"] - 60
+        reset.click()
+        expect(page.locator("#state")).to_have_text("Standby")
+        expect(page.locator("#objective")).to_be_hidden()
+        expect(page.locator(".h-idle strong")).to_have_text("Astra’s hive")
+        page.reload()
+        expect(page.locator("#state")).to_have_text("Standby")
+        known.append(reqs[3])
+        expect(page.locator("#objective")).to_have_text(titles[3])
+        # Recent tasks still open a cleared task on request.
+        page.get_by_role("button", name="Recent tasks").click()
+        page.locator("#requests button").last.click()
+        expect(page.locator("#objective")).to_have_text(titles[1])
         assert not errors
         browser.close()

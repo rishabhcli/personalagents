@@ -157,12 +157,11 @@ class Job:
                 summary = await self._github(step, notify)
             else:
                 summary = await self._brief(step)
-            step("Planner", summary, "done")
             if review:
                 if not facts.done():
                     facts.set_result(self.counts)
-                self.summary = summary
-                notify()
+                # Work is done only once it is complete: the planner waits for every team first.
+                step("Planner", "Report verified. Waiting for every team to finish before replying.")
                 try:
                     await review
                 except Exception:
@@ -171,6 +170,7 @@ class Job:
                     summary = team.digest
                     if self.kind in {INBOX, BILLS}:
                         summary += " Confirm against the latest inbox records."
+            step("Planner", summary, "done")
             self.status = "done"
             self.summary = summary
             notify()

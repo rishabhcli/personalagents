@@ -1,4 +1,5 @@
 // Shared by the persistent dashboard and the per-run operator console.
+import {browserSessions,showImage} from './browsers.js';
 const icons = {
   map: '<path d="M8 12h3c3 0 2-6 5-6m-5 6c3 0 2 6 5 6"/><circle cx="5" cy="12" r="2.5"/><circle cx="18.5" cy="6" r="2.5"/><circle cx="18.5" cy="18" r="2.5"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>',
@@ -223,6 +224,9 @@ export class Swarm {
     this.dock = this.get('dock');
     this.items = new Map();
     this.cards = new Map();
+    this.webcards = new Map();
+    this.web = [];
+    this.autoOpen = true;
     this.nodes = new Map();
     this.roots = [];
     this.media = matchMedia('(prefers-reduced-motion: reduce)');
@@ -253,6 +257,8 @@ export class Swarm {
     this.items.forEach(i=>{ i.el.remove();i.line.remove() });
     this.items.clear();
     this.cards.clear();
+    this.webcards.clear();
+    this.web = [];
     this.get('cards').replaceChildren();
     this.zoom = 1;
     this.mode = 'map';
@@ -277,6 +283,14 @@ export class Swarm {
   }
   click(e) {
     const b=e.target.closest('button');
+    const web=e.target.closest('.h-webcard');
+    if(web) {
+      // A browser card opens wide on click. A page chip switches its picture.
+      if(b?.dataset.page) {web.choice=b.dataset.page;this.views()}
+      else if(!b) web.classList.toggle('h-open');
+      else if(b.dataset.action==='wide') web.classList.toggle('h-open');
+      return;
+    }
     if(!b) {
       const card=e.target.closest('.h-card');
       if(card && !this.selected && !e.target.closest('a')) this.select(card.dataset.id);
@@ -359,6 +373,7 @@ export class Swarm {
         if(url.protocol==='https:' && !url.username && !url.password) viewers.set(v.agent_id,url.href);
       } catch { /* missing viewer */ }
     }
+    this.web=browserSessions(data).filter(s=>!s.viewer&&!nodes.has(s.key));
     let i=0;
     for(const n of nodes.values()) {
       n.viewer=viewers.get(n.id);
@@ -395,11 +410,14 @@ export class Swarm {
     set(idle.querySelector('p'),data?'Waiting for activity.':'Waiting for an iMessage.');
     this.el.classList.toggle('h-empty',!i);
     const count=this.get('count');
-    const label=viewers.size?`<button data-action="grid" title="Show all views">${icon('browser')}${viewers.size} live</button>`:i>4?`<b>${i} bees</b>`:'';
+    const browsing=this.web.length;
+    const label=viewers.size?`<button data-action="grid" title="Show all views">${icon('browser')}${viewers.size} live</button>`:
+      browsing?`<button data-action="grid" title="Computers and browsers">${icon('browser')}${browsing} ${browsing===1?'browser':'browsers'}</button>`:
+      i>4?`<b>${i} bees</b>`:'';
     if(count.innerHTML!==label)count.innerHTML=label;
     if(this.selected&&!nodes.has(this.selected)) this.selected=null;
     const key=[...viewers.keys()].sort().join(',');
-    if(!this.selected && this.mode!=='grid' && key && key!==this.autoKey) this.mode='browsers';
+    if(this.autoOpen && !this.selected && this.mode!=='grid' && key && key!==this.autoKey) this.mode='browsers';
     if(!key && this.mode==='browsers') this.mode='map';
     this.autoKey=key;
     this.views();
@@ -508,6 +526,51 @@ export class Swarm {
     }
     if(moving)this.frame=requestAnimationFrame(t=>this.draw(t));
   }
+  // Computers lists each agent's machine, then every browser as its own card.
+  sections(grid) {
+    const cards=this.get('cards');
+    const heads=[['computers','Computers',this.nodes.size],['browsers','Browsers',this.web.length]];
+    for(const [kind,title,count] of heads) {
+      let head=cards.querySelector('.h-section[data-kind='+kind+']');
+      if(!head) {
+        head=document.createElement('h3');
+        head.className='h-section';
+        head.dataset.kind=kind;
+        cards.prepend(head);
+      }
+      head.hidden=!grid||!count;
+      set(head,title+' · '+count);
+    }
+    const keys=new Set(this.web.map(s=>s.key));
+    for(const [key,card] of this.webcards) {
+      if(!keys.has(key)){card.remove();this.webcards.delete(key)}
+    }
+    for(const s of this.web) {
+      let card=this.webcards.get(s.key);
+      if(!card) {
+        card=document.createElement('article');
+        card.className='h-card h-webcard';
+        card.dataset.browser=s.key;
+        card.innerHTML='<div class="h-identity"><span class="h-webid">'+icon('browser')+'<span><b></b><small></small></span></span>'+
+          '<button type="button" data-action="wide" title="Enlarge browser" aria-label="Enlarge browser">'+icon('open')+'</button>'+
+          '</div><div class="h-view"></div><div class="h-pages"></div>';
+        this.webcards.set(s.key,card);
+        cards.append(card);
+      }
+      card.hidden=!grid;
+      card.dataset.state=s.state;
+      if(!grid)continue;
+      const screen=s.screens.find(x=>x.name===card.choice)||s.current;
+      set(card.querySelector('b'),s.name);
+      const where=screen.connecting?'Starting':screen.live?'Live · '+screen.name+(s.total?' of '+s.total:''):'Verified · '+screen.name;
+      set(card.querySelector('small'),'Notte cloud · '+where);
+      showImage(card.querySelector('.h-view'),screen,s.name+' · '+screen.name);
+      const chips=card.querySelector('.h-pages');
+      const markup=s.screens.map(x=>`<button type="button" data-page="${escape(x.name)}" aria-pressed="${x===screen}">${escape(x.name)}${x.live?'':' ✓'}</button>`).join('');
+      if(chips.markup!==markup){chips.innerHTML=markup;chips.markup=markup}
+      chips.hidden=s.screens.length<2;
+    }
+  }
   views() {
     const {mode,nodes,selected,dock,el}=this;
     const grid=mode==='grid', auto=mode==='browsers';
@@ -522,6 +585,7 @@ export class Swarm {
     for(const [id,card] of this.cards) {
       if(!nodes.has(id)){card.remove();this.cards.delete(id)}
     }
+    this.sections(grid);
     for(const n of nodes.values()) {
       const show=grid||selected===n.id||(auto&&n.viewer);
       const old=this.cards.get(n.id);

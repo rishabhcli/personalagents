@@ -1,4 +1,4 @@
-import {browserPanel} from './browsers.js';
+import {browserPanel,browserSessions} from './browsers.js';
 import {Swarm,job} from './swarm.js';
 
 const $ = id => document.getElementById(id);
@@ -66,6 +66,8 @@ function notes(data,lead,ended) {
 
 export function dashboard({live=false,preview=false}={}) {
   const swarm=new Swarm($('swarm'));
+  // The sidebar already shows the main browser. Every other view opens on request.
+  swarm.autoOpen=false;
   const sidebar=$('notes');
   const header=document.createElement('header');
   header.innerHTML=`
@@ -87,7 +89,7 @@ export function dashboard({live=false,preview=false}={}) {
     <div id="thoughts" aria-live="polite"></div>
     <div id="team" hidden></div>
     <div id="receipts"></div>`);
-  const browser=browserPanel($('browser'));
+  const browser=browserPanel($('browser'),{onAll:()=>swarm.select(null,'grid')});
   $('toggle').onclick=()=>{
     sidebar.hidden=!sidebar.hidden;
     $('toggle').setAttribute('aria-expanded',String(!sidebar.hidden));
@@ -159,8 +161,9 @@ export function dashboard({live=false,preview=false}={}) {
     }
     if(!prevHadTeam&&reviewers.length)sidebar.scrollTop=0;
     browser(data);
-    $('machines').hidden=!agents.length;
-    text($('machines'),'Computers · '+agents.length+' ›');
+    const browsers=browserSessions(data).length;
+    $('machines').hidden=!agents.length&&!browsers;
+    text($('machines'),'Computers · '+agents.length+(browsers?' · Browsers · '+browsers:'')+' ›');
     text(state,label);
     state.dataset.mood=pending?'wait':failed?'error':ended?'done':!request&&!data?'idle':'busy';
     const title=(data?.run?.objective||request?.text||'').trim();
@@ -219,6 +222,6 @@ export function dashboard({live=false,preview=false}={}) {
       }
     }
     const empty=!data&&!request?'Astra’s hive':ended?'Activity summary':status==='queued'?'Waiting to start':'Gathering the swarm…';
-    swarm.update(data?{...data,agents,browsers:[]}:null,empty);
+    swarm.update(data?{...data,agents}:null,empty);
   };
 }
