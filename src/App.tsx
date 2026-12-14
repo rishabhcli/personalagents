@@ -7,6 +7,9 @@ import { DossierDrawer } from './components/DossierDrawer';
 
 type IntroSurface = 'dark' | 'white' | 'past-intro';
 
+// Bureau Live (`make personal` or `make live`). Override with VITE_DASHBOARD_URL.
+const DASHBOARD_URL = import.meta.env.VITE_DASHBOARD_URL || 'http://127.0.0.1:8800/';
+
 const NAV_LINKS = [
   { href: '#approach', label: 'Approach' },
   { href: '#process', label: 'Process' },
@@ -168,11 +171,7 @@ export function App() {
               {item.label}
             </a>
           ))}
-          <button
-            type="button"
-            onClick={() => setDashboardOpen(true)}
-            className="header-dashboard cursor-pointer"
-          >
+          <a href={DASHBOARD_URL} className="header-dashboard cursor-pointer">
             <span>Dashboard</span>
             <svg
               width="15"
@@ -187,7 +186,7 @@ export function App() {
             >
               <path d="M3 8h10M9 4l4 4-4 4" />
             </svg>
-          </button>
+          </a>
         </nav>
       </header>
 

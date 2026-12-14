@@ -946,12 +946,21 @@ def create_app(service: Service):
                     return JSONResponse({"error": "review unavailable"}, status_code=exc.status_code)
             host = request.headers.get("host")
             allowed = {f"{name}:{service.cfg.port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+            # The landing page links here. A top-level visit to the static page carries no private
+            # data, and every API call it then makes is same-origin. Everything else stays local.
+            opening = (
+                request.method == "GET"
+                and request.url.path == "/"
+                and request.headers.get("sec-fetch-mode") == "navigate"
+                and request.headers.get("sec-fetch-dest") == "document"
+            )
+            sites = {"same-origin", "none", "same-site", "cross-site"} if opening else {"same-origin", "none"}
             if (
                 host not in allowed
                 or not request.client
                 or request.client.host not in {"127.0.0.1", "::1"}
                 or any(k in request.headers for k in ("forwarded", "x-forwarded-for", "cf-connecting-ip"))
-                or request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}
+                or request.headers.get("sec-fetch-site", "same-origin") not in sites
                 or request.headers.get("origin", f"http://{host}") != f"http://{host}"
                 or (request.method == "POST" and request.headers.get("origin") != f"http://{host}")
             ):

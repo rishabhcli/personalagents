@@ -190,6 +190,13 @@ def test_private_service_rejects_external_requests_and_never_returns_file(monkey
         assert c.get(url).status_code == 404
         headers = {"X-Bureau": "report"}
         assert c.get(url, headers={**headers, "sec-fetch-site": "cross-site"}).status_code == 403
+        # Only a top-level visit to the page itself may come from the landing page's link.
+        link = {"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"}
+        assert c.get("/", headers=link).status_code == 200
+        assert c.get("/", headers={**link, "sec-fetch-dest": "iframe"}).status_code == 403
+        assert c.get("/api/runs/" + run, headers=link).status_code == 403
+        assert c.get(url, headers={**headers, **link}).status_code == 403
+        assert c.get("/", headers={**link, "host": "external.invalid"}).status_code == 403
         response = c.get(url, headers=headers)
         assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
         assert response.json()["report"] == job.result.read_text()

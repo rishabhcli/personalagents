@@ -5,7 +5,7 @@ MODEL ?= openai/gpt-6.3-astra
 TASK ?= pay-rent
 LOAD_ENV := set -a; [ -f .env ] && . ./.env; set +a;
 
-.PHONY: personal live swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
+.PHONY: personal site live swarm world ui bench eval help setup smoke smoke-full lint fmt test bench-setup bench-oracle bench-task bench-public traces signals clean-vms
 
 help: ## list targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-14s %s\n", $$1, $$2}'
@@ -59,6 +59,9 @@ BUREAU = uv run python -m personalagents.bureau.cli
 
 personal: ## Private Beehive Bureau Live on this Mac, with iMessage and read-only account tasks
 	BUREAU_EXECUTOR_MODE=browser-payments $(BUREAU) serve --personal --no-email --sandbox smol --swarm-policy tree --approval photon --db runs/imessage-service.db
+
+site: ## landing page on http://localhost:3000 (its Dashboard button opens Bureau Live on :8800)
+	bun install --frozen-lockfile && bun run dev
 
 live: ## Beehive Bureau Live: request queue + dashboard on http://localhost:8800 (make live iMessage intake)
 	$(LOAD_ENV) $(BUREAU) serve --swarm-policy $${BUREAU_SWARM_POLICY:-tree} --port $${PORT:-8800} --size $${SIZE:-small} --sandbox $${SANDBOX:-host} --approval photon --lessons auto
